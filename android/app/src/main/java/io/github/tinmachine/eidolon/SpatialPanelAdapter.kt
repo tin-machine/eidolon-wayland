@@ -78,6 +78,7 @@ class SpatialPanelAdapter internal constructor(
         val next: SummonTarget? = null,
         val completed: ((String) -> Unit)? = null,
         var started: Long? = null,
+        var commandAccepted: Boolean = false,
     )
     private val summonInput = RightTouchSummonInput<SummonTarget>()
     private var summonIntent: Long? = null
@@ -1169,6 +1170,8 @@ class SpatialPanelAdapter internal constructor(
         val current = summonBinding(input)
         val state = summonSnapshots[input.runtime]
         val response = NativeSessionHost.poseCompletion(operation.request)
+        // The completion is consumed once, while SDK geometry can arrive on a later frame.
+        if (response == "ACCEPTED") operation.commandAccepted = true
         val key = JSONObject(input.target)
         val placement = state?.let { WindowRecenterWire.placement(it, key) }
         val temporary = state?.let { WindowRecenterWire.summoned(it, key) } == true
@@ -1179,14 +1182,14 @@ class SpatialPanelAdapter internal constructor(
                 it.optString("group") == group.id && it.optString("request") == operation.request
             }
         }
-        if (response == "ACCEPTED" && groupFinished?.optBoolean("completed") == true && current != null) {
+        if (operation.commandAccepted && groupFinished?.optBoolean("completed") == true && current != null) {
             val confirmed = operation.group?.let { group -> summonGroupReport(input.runtime, group.id) }
             if (operation.returning || confirmed?.optBoolean("summoned") == true) {
                 finishSummonApplied(operation, confirmed?.let { SummonGroup(it.getString("id"), it.getString("revision")) })
                 return
             }
         }
-        if (operation.group == null && response == "ACCEPTED" && current != null && state != null &&
+        if (operation.group == null && operation.commandAccepted && current != null && state != null &&
             placement?.optString("pose_command") == operation.request &&
             temporary != operation.returning
         ) {
