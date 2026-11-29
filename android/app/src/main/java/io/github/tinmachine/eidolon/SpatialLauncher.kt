@@ -77,6 +77,11 @@ internal class SpatialLauncher(
     private val visibility = WristVisibility()
     private val press = WristPress()
     private val hands = WristHandTracking()
+    private val handTap = HandTapLauncher(preferences)
+    private val handTapGuide = HandTapGuide()
+    private val appContext = context.applicationContext
+    private var handTapPanel: Entity? = null
+    private var handTapKeyboard: PanelKeyboardBridge? = null
     private var input = mutableStateOf(readSetting("wristInput", WristInput.AUTO))
     private var side = mutableStateOf(readSetting("wristSide", WristSide.LEFT))
     private val skin = mutableStateOf(readSetting("wristSkin", WristSkin.CIRCLE))
@@ -147,6 +152,8 @@ internal class SpatialLauncher(
                 if (lastInputFrameMs != 0L && now - lastInputFrameMs > 150L) {
                     cancelAppPlacement()
                     resetWrist()
+                    handTapGuide.close()
+                    handTap.reset()
                 }
                 lastInputFrameMs = now
                 scene?.let { sdk -> shelfAnchor.tick(sdk) { restored ->
@@ -160,14 +167,35 @@ internal class SpatialLauncher(
                 if (!reportedInputError) android.util.Log.w("EidolonWrist", e.javaClass.simpleName)
                 reportedInputError = true
                 wristStatus.value = "手首の入力を確認できません"
+                handTap.reset()
+                runCatching { handTapGuide.close() }
                 runCatching { resetWrist() }
             }
-            val searching = actualInput == null && placement.value == null && !movingShelf.value && !shelfAnchor.busy
+            val searching = actualInput == null && placement.value == null && !movingShelf.value &&
+                !shelfAnchor.busy && !handTap.needsTracking
             handler.postDelayed(this, if (searching) 75L else 25L)
         }
     }
 
     val registrations = listOf(
+        ComposeViewPanelRegistration(
+            R.id.spatial_hand_tap_settings,
+            composeViewCreator = { _, context -> ComposeView(context).apply { setContent {
+                MaterialTheme { HandTapSettings(handTap, ::closeHandTapSettings) }
+            } } },
+            settingsCreator = { settings(1.44f, 1.02f, 540f) },
+            panelSetupWithComposeView = { view, obj, _ ->
+                val owner = obj.entity?.id
+                view.post {
+                    if (owner != null && handTapPanel?.id == owner && live()) {
+                        obj.display?.presentation?.window?.let {
+                            handTapKeyboard?.close()
+                            handTapKeyboard = setupKeyboard(view, it)
+                        }
+                    }
+                }
+            },
+        ),
         ComposeViewPanelRegistration(
             R.id.spatial_app_shelf,
             composeViewCreator = { _, context ->
@@ -318,6 +346,7 @@ internal class SpatialLauncher(
             Text(preset.value.title, color = Color.White)
         }
         WristSettings()
+        OutlinedButton(onClick = ::openHandTapSettings, colors = colors) { Text("手のタップランチャー") }
         if (expanded.value) {
             for (row in LauncherPreset.entries.chunked(2)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -464,6 +493,7 @@ internal class SpatialLauncher(
         lastInputFrameMs = 0L
         if (value) {
             shelf?.setComponent(Visible(true))
+            handTapPanel?.setComponent(Visible(true))
             shortcuts.values.forEach { it.entity.setComponent(Visible(true)) }
             handler.post(frame)
         } else {
@@ -473,6 +503,9 @@ internal class SpatialLauncher(
             finishShelfMove(save = false)
             shelf?.setComponent(Visible(false))
             shortcuts.values.forEach { it.entity.setComponent(Visible(false)) }
+            handTapGuide.close()
+            handTapPanel?.setComponent(Visible(false))
+            handTap.reset()
             resetWrist()
         }
     }
@@ -499,6 +532,39 @@ internal class SpatialLauncher(
         } else {
             summon()
         }
+    }
+
+    private fun openHandTapSettings() {
+        if (!active || !live() || handTapPanel != null) return
+        val eye = viewer() ?: return
+        val pose = ViewerPanelPlacement.facing(eye.t, (eye * Pose(Vector3(0f, -.08f, 1.42f))).t) ?: return
+        handTap.edit(true)
+        handTapPanel = Entity.create(listOf(Panel(R.id.spatial_hand_tap_settings), Transform(pose)))
+        NativeSessionHost.spatialShelfOpen = true
+        NativeSessionHost.refreshLauncherMenu()
+    }
+
+    private fun closeHandTapSettings() {
+        handTapGuide.close()
+        handTapKeyboard?.close()
+        handTapKeyboard = null
+        handTapPanel?.destroy()
+        handTapPanel = null
+        NativeSessionHost.spatialShelfOpen = shelf != null
+        handTap.edit(false)
+    }
+
+    private fun launchHandTap(slot: HandTapSlot) {
+        if (!active || !live() || handTap.editing) return
+        val app = handTap.assignments[slot] ?: return
+        val state = NativeSessionHost.shelfState(app.source)
+        val entry = state.entries.singleOrNull(app::matches)
+        val refusal = app.launchRefusal(state, entry)
+        val message = if (refusal != null) "${app.label} · $refusal" else {
+            NativeSessionHost.launchShelfApp(app.source, state, checkNotNull(entry))
+            "${app.label} · 起動をリクエストしました"
+        }
+        android.widget.Toast.makeText(appContext, message, android.widget.Toast.LENGTH_SHORT).show()
     }
 
     private fun summon(force: Boolean = false) {
@@ -542,7 +608,7 @@ internal class SpatialLauncher(
         shelfKeyboard = null
         shelf?.destroy()
         shelf = null
-        NativeSessionHost.spatialShelfOpen = false
+        NativeSessionHost.spatialShelfOpen = handTapPanel != null
     }
 
     private fun moveShelf() {
@@ -612,7 +678,8 @@ internal class SpatialLauncher(
         val canSampleHands = "XR_FB_hand_tracking_aim" in extensions && "XR_EXT_hand_tracking" in extensions
         // With the wrist off, the shelf can still provide a controller placement handle.
         val mode = if (selectedInput == WristInput.OFF && placement.value != null) WristInput.CONTROLLERS else selectedInput
-        var handPair: WristHandTracking.Pair? = null
+        val unobstructed = "XR_EXT_hand_tracking_data_source" in extensions
+        var handPair = if (canSampleHands && handTap.needsTracking) hands.sample(sdk, unobstructed, contacts = true) else null
         var supportController: Pose? = null
         val next = selectTrackedWristInput(mode, actualInput) { source ->
             if (source == WristInput.CONTROLLERS) {
@@ -622,7 +689,7 @@ internal class SpatialLauncher(
                 }
             } else {
                 canSampleHands && traceWrist("Eidolon.wrist.hands") {
-                    val pair = hands.sample(sdk, "XR_EXT_hand_tracking_data_source" in extensions)
+                    val pair = handPair ?: hands.sample(sdk, unobstructed)
                     handPair = pair
                     pair.get(menuSide) != null && pair.get(menuSide.opposite)?.aim != null
                 }
@@ -641,6 +708,18 @@ internal class SpatialLauncher(
             selectedInput == WristInput.CONTROLLERS -> "両方のコントローラーを追跡できません"
             else -> "両手を追跡できる位置で呼び出してください"
         }
+        val now = SystemClock.elapsedRealtime()
+        if (!handTap.needsTracking) handTapGuide.close()
+        val handTapOwns = handTap.update(handPair, now,
+            busy = movingShelf.value || placement.value != null || press.held || handDragOrigin != null ||
+                handPinching || NativeSessionHost.isLayoutEditing() || TerminalImeController.activeState.value ||
+                NativeSessionHost.appDialog.value != null,
+            guide = { side, reading, stage, selectedIndex ->
+                handTapGuide.draw(side, reading, stage, now, selectedIndex)
+            },
+            launch = ::launchHandTap,
+        )
+        if (handTapOwns) WristInputOwnership.handTailUntil = now + 100L
         if (next == null) return
         val view = viewer() ?: run { resetWrist(); return }
         val handMode = next == WristInput.HANDS
@@ -648,9 +727,8 @@ internal class SpatialLauncher(
         val relativeUp = if (handMode) Vector3(0f, -1f, 0f) else configuredUp() ?: Vector3(0f, 1f, 0f)
         val trackedPosition = support.t + Vector3(0f, .14f, .025f)
         val menuPose = Pose(trackedPosition, view.q)
-        val now = SystemClock.elapsedRealtime()
         val holding = press.held || handleOrigin != null || handDragOrigin != null
-        val shown = selectedInput != WristInput.OFF && visibility.update((support.q * relativeUp).y, now, holding)
+        val shown = !(handMode && handTap.previewing.value) && selectedInput != WristInput.OFF && visibility.update((support.q * relativeUp).y, now, holding)
         if (shown) {
             if (!holding || wristPose == null) wristPose = menuPose
             val pose = checkNotNull(wristPose)
@@ -676,7 +754,7 @@ internal class SpatialLauncher(
         }
         if (home != null) updateHandle(home, handMode)
         else clearHandle()
-        if (handMode) {
+        if (handMode && !handTapOwns) {
             val hand = checkNotNull(handPair?.get(menuSide.opposite))
             updateHandInput(sdk, checkNotNull(hand.aim), hand.pinching, view)
         }
@@ -932,6 +1010,7 @@ internal class SpatialLauncher(
     override fun close() {
         setActive(false)
         hands.close()
+        closeHandTapSettings()
         hideShelf()
         dropWrist()
         shortcuts.values.forEach { it.entity.destroy() }

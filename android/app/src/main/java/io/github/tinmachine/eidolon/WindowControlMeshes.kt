@@ -30,6 +30,9 @@ object WindowControlMeshes {
     fun register(activity: AppSystemActivity) {
         for((uri,color) in listOf(OUTLINE to 0xff27354b.toInt(),FOCUS to 0xffb6efd9.toInt(),CLOSE to 0xffffb2d0.toInt(),MOVE to 0xffffdf9e.toInt(),MENU to 0xffd2c5f6.toInt(),PIN_ACTIVE to 0xff76dfa0.toInt()))
             activity.registerMeshCreator(uri) { _:Entity -> SceneMesh.sphere(.5f,material(color)) }
+        for (ink in HandTapInk.entries) {
+            activity.registerMeshCreator(ink.uri.toString()) { _: Entity -> handPad(ink) }
+        }
         activity.registerMeshCreator(MOVE_ICON) { _:Entity -> icon(false,true) }
         activity.registerMeshCreator(FOCUS_ICON) { _:Entity -> icon(false) }
         activity.registerMeshCreator(CLOSE_ICON) { _:Entity -> icon(true) }
@@ -37,6 +40,34 @@ object WindowControlMeshes {
         for((uri,kind) in listOf(MENU_ICON to "menu",SIZE_UP_ICON to "larger",SIZE_DOWN_ICON to "smaller",MENU_BACK_ICON to "back",PIN_ICON to "pin"))
             activity.registerMeshCreator(uri) { _:Entity -> smallIcon(kind) }
     }
+    /** Radius one is the touch boundary. A stitched rim leaves the real skin visible. */
+    private fun handPad(ink: HandTapInk): SceneMesh {
+        val vertices = mutableListOf<Float>()
+        val indices = mutableListOf<Int>()
+        fun band(inner: Float, outer: Float, step: Int = 1) {
+            for (i in 0 until 36 step step) {
+                val start = vertices.size / 3
+                for ((r, j) in listOf(inner to i, outer to i, outer to i + 1, inner to i + 1)) {
+                    val angle = j * (2.0 * Math.PI / 36)
+                    vertices.addAll(listOf((r * cos(angle)).toFloat(), 0f, (r * sin(angle)).toFloat()))
+                }
+                indices.addAll(listOf(start, start+1, start+2, start, start+2, start+3))
+            }
+        }
+        band(.95f, 1f)
+        val dark = indices.size
+        band(.78f, .95f)
+        band(.64f, .71f, 2)
+        if (ink == HandTapInk.SUCCESS) {
+            band(.30f, .42f)
+            band(0f, .17f)
+        }
+        val count = vertices.size / 3
+        return SceneMesh.meshWithMaterials(vertices.toFloatArray(), FloatArray(count * 3) { if (it % 3 == 1) 1f else 0f },
+            FloatArray(count * 2), IntArray(count) { -1 }, indices.toIntArray(), intArrayOf(0, dark, dark, indices.size - dark),
+            arrayOf(material(0xff26313d.toInt()), material(ink.color)), true)
+    }
+
     private fun mouseCursor(): SceneMesh {
         // The tip is the local origin. A dark outline keeps it visible on white editor pages.
         val vertices = floatArrayOf(

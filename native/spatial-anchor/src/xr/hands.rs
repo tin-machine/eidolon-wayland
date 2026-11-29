@@ -97,10 +97,6 @@ impl Tracking {
         };
         if unsafe { (self.locate)(tracker, &info, &mut locations) } != xr::Result::SUCCESS
             || !bool::from(locations.is_active)
-            || aim.status.intersects(
-                xr::HandTrackingAimFlagsFB::SYSTEM_GESTURE
-                    | xr::HandTrackingAimFlagsFB::MENU_PRESSED,
-            )
         {
             return;
         }
@@ -109,22 +105,60 @@ impl Tracking {
             | xr::SpaceLocationFlags::POSITION_TRACKED
             | xr::SpaceLocationFlags::ORIENTATION_VALID
             | xr::SpaceLocationFlags::ORIENTATION_TRACKED;
-        if !palm.location_flags.contains(valid) {
-            return;
+        if palm.location_flags.contains(valid) {
+            out[0] = 1.0;
+            out[1..8].copy_from_slice(&sdk_pose(palm.pose));
+            out[35] = palm.radius;
         }
-        out[0] = 1.0;
-        out[1..8].copy_from_slice(&sdk_pose(palm.pose));
-        if aim.status.contains(xr::HandTrackingAimFlagsFB::VALID) {
-            out[8] = if aim
-                .status
-                .contains(xr::HandTrackingAimFlagsFB::INDEX_PINCHING)
+        // Report joints independently. A missing palm must not hide the tapping index tip.
+        let positions = [
+            xr::HandJointEXT::WRIST,
+            xr::HandJointEXT::MIDDLE_PROXIMAL,
+            xr::HandJointEXT::INDEX_TIP,
+            xr::HandJointEXT::INDEX_INTERMEDIATE,
+            xr::HandJointEXT::MIDDLE_INTERMEDIATE,
+            xr::HandJointEXT::RING_INTERMEDIATE,
+        ];
+        let position_flags =
+            xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::POSITION_TRACKED;
+        let mut tracked = 0u8;
+        for (index, id) in positions.into_iter().enumerate() {
+            let joint = joints[id.into_raw() as usize];
+            let p = joint.pose.position;
+            if joint.location_flags.contains(position_flags)
+                && [p.x, p.y, p.z].iter().all(|value| value.is_finite())
             {
-                2.0
-            } else {
-                1.0
-            };
+                let start = 17 + index * 3;
+                out[start..start + 3].copy_from_slice(&[p.x, p.y, -p.z]);
+                // Keep the index tip and finger surface radii together after the palm radius.
+                if index >= 2 {
+                    out[34 + index] = joint.radius;
+                }
+                tracked |= 1 << index;
+            }
+        }
+        out[16] = f32::from(tracked);
+        // Slot 8 carries aim and system ownership independently of joint validity.
+        // Keep passive joints available when the runtime reserves this hand's input.
+        let flags = aim.status;
+        let mut state: u8 = 0;
+        if flags.contains(xr::HandTrackingAimFlagsFB::VALID) {
+            state |= 1;
             out[9..16].copy_from_slice(&sdk_pose(aim.aim_pose));
         }
+        if flags.contains(xr::HandTrackingAimFlagsFB::INDEX_PINCHING) {
+            state |= 2;
+        }
+        if flags.contains(xr::HandTrackingAimFlagsFB::MIDDLE_PINCHING) {
+            state |= 4;
+        }
+        if flags.contains(xr::HandTrackingAimFlagsFB::SYSTEM_GESTURE) {
+            state |= 8;
+        }
+        if flags.contains(xr::HandTrackingAimFlagsFB::MENU_PRESSED) {
+            state |= 16;
+        }
+        out[8] = f32::from(state);
     }
 }
 
@@ -155,7 +189,7 @@ pub(crate) fn sample(
     session: u64,
     proc_addr: usize,
     unobstructed: bool,
-    out: &mut [f32; 32],
+    out: &mut [f32; 80],
 ) -> bool {
     if instance == 0 || session == 0 || proc_addr == 0 {
         return false;
@@ -196,8 +230,8 @@ pub(crate) fn sample(
         {
             return true;
         }
-        current.sample(current.left, time, &mut out[..16]);
-        current.sample(current.right, time, &mut out[16..]);
+        current.sample(current.left, time, &mut out[..40]);
+        current.sample(current.right, time, &mut out[40..]);
         true
     })
 }
