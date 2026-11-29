@@ -533,7 +533,7 @@ internal class SpatialLauncher(
     private fun openHandTapSettings() {
         if (!active || !live() || handTapPanel != null) return
         val eye = viewer() ?: return
-        val pose = ViewerPanelPlacement.facing(eye.t, (eye * Pose(Vector3(0f, -.08f, 1.42f))).t)
+        val pose = ViewerPanelPlacement.facing(eye.t, (eye * Pose(Vector3(0f, -.08f, 1.42f))).t) ?: return
         handTap.edit(true)
         handTapPanel = Entity.create(listOf(Panel(R.id.spatial_hand_tap_settings), Transform(pose)))
         NativeSessionHost.spatialShelfOpen = true

@@ -98,7 +98,7 @@ fun LauncherStrip(open: () -> Unit = NativeSessionHost::showLauncher) {
                     NativeSessionHost.guardAppLaunch(source, state, entry) { launch(state, entry.id) }
                 },
                 colors=ButtonDefaults.buttonColors(containerColor=Color(0xFFD6C6FF),contentColor=Color(0xFF28203D))) {
-                Text("${icon(entry.icon)} ${entry.label}",maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                Text("${launcherIcon(entry.icon)} ${entry.label}",maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             }
         }
         Button(modifier=Modifier.weight(1f),onClick=open,colors=ButtonDefaults.buttonColors(containerColor=Color(0xFFFFDF9E),contentColor=Color(0xFF28203D))) {
