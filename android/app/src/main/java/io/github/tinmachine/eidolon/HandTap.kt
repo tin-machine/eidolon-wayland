@@ -36,11 +36,24 @@ internal data class HandTapSurface(
     val fingers: List<HandTapJoint?>,
 )
 
-internal data class HandTapPose(val surface: HandTapSurface?, val tip: HandTapJoint?, val pinching: Boolean)
+/** Bit layout shared with native/spatial-anchor/src/xr/hands.rs, slot 8 of each hand. */
+@JvmInline
+internal value class HandAimState(val bits: Int) {
+    val valid get() = bits and 1 != 0
+    val indexPinch get() = bits and 2 != 0
+    val middlePinch get() = bits and 4 != 0
+    val systemGesture get() = bits and 8 != 0
+    val menuPressed get() = bits and 16 != 0
+    val reserved get() = systemGesture || menuPressed
+    val pausesTap get() = indexPinch || middlePinch || menuPressed
+}
+
+internal data class HandTapPose(val surface: HandTapSurface?, val tip: HandTapJoint?, val aim: HandAimState)
 
 internal enum class HandTapStage(val label: String) {
     TRACKING("手の姿勢か反対側の指先が未追跡"),
     PAUSED("別の操作中"),
+    SYSTEM("反対の手はQuestのシステム操作中"),
     TILT("手のひらか手の甲を上に向ける"),
     AIM("指先を指側か中央に合わせる"),
     DEPTH("指先を手の上に近づける"),
@@ -60,7 +73,7 @@ internal data class HandTapPad(
     }
 }
 
-internal data class HandTapTargets(val normal: HandTapPoint, val pads: List<HandTapPad>) {
+internal data class HandTapTargets(val face: HandTapFace, val normal: HandTapPoint, val pads: List<HandTapPad>) {
     companion object {
         fun from(side: WristSide, surface: HandTapSurface, show: (HandTapSlot) -> Boolean = { true }): HandTapTargets {
             val palmUp = surface.palmNormal.y >= 0f
@@ -85,7 +98,7 @@ internal data class HandTapTargets(val normal: HandTapPoint, val pads: List<Hand
                     }
                 }
             }
-            return HandTapTargets(normal, pads)
+            return HandTapTargets(face, normal, pads)
         }
     }
 }
@@ -114,6 +127,14 @@ internal class HandTapReading(
     }
 
     companion object {
+        fun fromHands(side: WristSide, support: HandTapPose?, pointer: HandTapPose?, show: (HandTapSlot) -> Boolean): HandTapReading {
+            // The stationary palm supplies geometry. Only the opposite hand supplies the input.
+            if (pointer?.aim?.reserved == true) {
+                return HandTapReading(HandTapStage.SYSTEM, support?.surface?.let { HandTapTargets.from(side, it, show) })
+            }
+            return read(side, support?.surface, pointer?.tip, show)
+        }
+
         fun read(side: WristSide, surface: HandTapSurface?, tip: HandTapJoint?,
                  show: (HandTapSlot) -> Boolean = { true }): HandTapReading {
             val targets = surface?.let { HandTapTargets.from(side, it, show) }

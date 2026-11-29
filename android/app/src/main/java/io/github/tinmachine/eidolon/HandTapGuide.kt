@@ -98,6 +98,6 @@ internal class HandTapGuide : AutoCloseable {
     }
 
     private companion object {
-        val mutedStages = setOf(HandTapStage.TRACKING, HandTapStage.TILT, HandTapStage.PAUSED, HandTapStage.AMBIGUOUS)
+        val mutedStages = setOf(HandTapStage.TRACKING, HandTapStage.SYSTEM, HandTapStage.TILT, HandTapStage.PAUSED, HandTapStage.AMBIGUOUS)
     }
 }

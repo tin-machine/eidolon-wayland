@@ -30,6 +30,45 @@ class HandTapTest {
         return if (side.left) HandTapHands(reading, untracked) else HandTapHands(untracked, reading)
     }
 
+    @Test fun aSystemPoseCanBeThePassivePalmForTheOtherIndexOnEitherHand() {
+        for (side in WristSide.entries) {
+            val support = HandTapPose(hand, null, HandAimState(8))
+            fun hands(point: HandTapPoint): HandTapHands {
+                val pointer = HandTapPose(null, HandTapJoint(point, .006f), HandAimState(1))
+                val active = HandTapReading.fromHands(side, support, pointer) { true }
+                val status = HandTapHandStatus.from(active, support)
+                assertEquals(HandTapFace.PALM, status.face)
+                assertEquals(4, status.pads)
+                assertTrue(status.reserved)
+                return if (side.left) HandTapHands(active, untracked) else HandTapHands(untracked, active)
+            }
+            val recognizer = HandTapRecognizer()
+            recognizer.update(0, hands(away))
+            recognizer.update(25, hands(middle))
+            assertEquals(center.copy(side = side), recognizer.update(50, hands(away))?.slot)
+        }
+    }
+
+    @Test fun reservedInputOrMenuDuringACrossingKeepsTheGuideAndCancelsSelection() {
+        for ((supportBits, pointerBits) in listOf(1 to 8, 1 to 16, 24 to 1, 10 to 1, 1 to 4)) {
+            val recognizer = HandTapRecognizer()
+            fun step(t: Long, point: HandTapPoint, s: Int, p: Int): HandTapPad? {
+                val support = HandTapPose(hand, null, HandAimState(s))
+                val pointer = HandTapPose(null, HandTapJoint(point, .006f), HandAimState(p))
+                val reading = HandTapReading.fromHands(WristSide.LEFT, support, pointer) { true }
+                assertEquals(4, reading.targets?.pads?.size)
+                if (pointer.aim.reserved) assertEquals(HandTapStage.SYSTEM, reading.stage)
+                return recognizer.update(t, HandTapHands(reading, untracked), support.aim.pausesTap || pointer.aim.pausesTap)
+            }
+            step(0, away, 1, 1)
+            step(25, middle, 1, 1)
+            assertEquals(center, recognizer.inside?.slot)
+            assertNull(step(50, away, supportBits, pointerBits))
+            assertNull(recognizer.inside)
+            assertNull(step(75, away, 1, 1))
+        }
+    }
+
     @Test fun sharedPadDiametersAreDoubledIncludingFallbackAndLimits() {
         fun central(surface: HandTapSurface) = HandTapTargets.from(WristSide.RIGHT, surface).pads.first().radius * 2f
         assertEquals(.112f, central(hand), .00001f)

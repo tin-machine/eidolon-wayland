@@ -54,9 +54,10 @@ internal class WristHandTracking : AutoCloseable {
     private fun wrist(offset: Int, toScene: Pose): Hand? {
         if (output[offset] != 1f) return null
         val palm = pose(offset + 1) ?: return null
-        val aimState = output[offset + 8].toInt()
-        val aim = if (aimState != 0) pose(offset + 9)?.let { toScene * it } else null
-        return Hand(toScene * palm, aim, aimState and 3 == 2)
+        val state = HandAimState(output[offset + 8].toInt())
+        if (state.reserved) return null
+        val aim = if (state.valid) pose(offset + 9)?.let { toScene * it } else null
+        return Hand(toScene * palm, aim, state.valid && state.indexPinch)
     }
 
     private fun tapPose(offset: Int, toScene: Pose): HandTapPose {
@@ -77,9 +78,7 @@ internal class WristHandTracking : AutoCloseable {
                 joint(0), joint(1), (3..5).map(::contactJoint),
             )
         }
-        // Index or middle pinch belongs to the SDK gesture even when its palm pose is absent.
-        val pinching = output[offset + 8].toInt() and 6 != 0
-        return HandTapPose(surface, contactJoint(2), pinching)
+        return HandTapPose(surface, contactJoint(2), HandAimState(output[offset + 8].toInt()))
     }
 
     private fun pose(i: Int): Pose? {

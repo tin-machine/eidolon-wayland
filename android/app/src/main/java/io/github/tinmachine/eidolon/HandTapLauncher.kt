@@ -36,12 +36,23 @@ internal class HandTapAssignment(
     }
 }
 
+internal data class HandTapHandStatus(
+    val face: HandTapFace? = null, val pads: Int = 0, val tip: Boolean = false,
+    val reserved: Boolean = false, val menu: Boolean = false,
+) {
+    companion object {
+        fun from(reading: HandTapReading, pose: HandTapPose?) = HandTapHandStatus(
+            reading.targets?.face, reading.targets?.pads?.size ?: 0, pose?.tip != null,
+            pose?.aim?.systemGesture == true, pose?.aim?.menuPressed == true,
+        )
+    }
+}
+
 internal data class HandTapTracking(
-    val leftPalm: Boolean = false, val leftTip: Boolean = false,
-    val rightPalm: Boolean = false, val rightTip: Boolean = false,
+    val left: HandTapHandStatus = HandTapHandStatus(), val right: HandTapHandStatus = HandTapHandStatus(),
     val busy: Boolean = false,
 ) {
-    val available get() = leftPalm && rightTip || rightPalm && leftTip
+    val available get() = left.face != null && right.tip || right.face != null && left.tip
 }
 
 internal data class HandTapProgress(
@@ -61,6 +72,7 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
     val progress = mutableStateOf(HandTapProgress())
     private var lastProgressLog = 0L
     private var lastTrackingLog = 0L
+    private var loggedTracking: HandTapTracking? = null
     var editing = false
         private set
 
@@ -111,13 +123,15 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         recognizer.reset()
         detected.value = null
         tracking.value = HandTapTracking()
+        loggedTracking = null
         progress.value = HandTapProgress()
     }
 
     private fun observation(now: Long, status: HandTapTracking) {
-        if (status != tracking.value && previewing.value && BuildConfig.DEBUG && now - lastTrackingLog >= 750L) {
+        if (status != loggedTracking && previewing.value && BuildConfig.DEBUG && now - lastTrackingLog >= 750L) {
             android.util.Log.d("EidolonHandTap", status.toString())
             lastTrackingLog = now
+            loggedTracking = status
         }
         tracking.value = status
     }
@@ -142,16 +156,15 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         if (!needsTracking) return false
         val left = pair?.leftTap
         val right = pair?.rightTap
-        val paused = busy || left?.pinching == true || right?.pinching == true
-        val status = HandTapTracking(
-            left?.surface != null, left?.tip != null, right?.surface != null, right?.tip != null, paused,
-        )
-        observation(now, status)
+        val paused = busy || left?.aim?.pausesTap == true || right?.aim?.pausesTap == true
         fun show(slot: HandTapSlot) = previewing.value || slot in assignments
         val readings = HandTapHands(
-            HandTapReading.read(WristSide.LEFT, left?.surface, right?.tip, ::show),
-            HandTapReading.read(WristSide.RIGHT, right?.surface, left?.tip, ::show),
+            HandTapReading.fromHands(WristSide.LEFT, left, right, ::show),
+            HandTapReading.fromHands(WristSide.RIGHT, right, left, ::show),
         )
+        observation(now, HandTapTracking(
+            HandTapHandStatus.from(readings.left, left), HandTapHandStatus.from(readings.right, right), paused,
+        ))
         val exited = recognizer.update(now, readings, paused)
         val selected = exited ?: recognizer.inside
         detected.value = selected?.slot

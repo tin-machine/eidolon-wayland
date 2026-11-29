@@ -76,9 +76,9 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
                             else -> "操作面の手と、反対の手の人差し指をカメラに向けてください"
                         })
                         val progress = launcher.progress.value
-                        Text(trackingLine("左手", tracking.leftPalm, tracking.leftTip))
+                        Text(trackingLine("左手", tracking.left))
                         Text(progress.left.label, style = MaterialTheme.typography.bodySmall)
-                        Text(trackingLine("右手", tracking.rightPalm, tracking.rightTip))
+                        Text(trackingLine("右手", tracking.right))
                         Text(progress.right.label, style = MaterialTheme.typography.bodySmall)
                         launcher.confirmed.value?.let { Text("タップを確認　${it.label}", color = Color(0xFF8DEBD0)) }
                     } else {
@@ -129,8 +129,10 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
     }
 }
 
-private fun trackingLine(side: String, palm: Boolean, tip: Boolean): String =
-    "$side　手の姿勢 ${if (palm) "○" else "—"}　人差し指 ${if (tip) "○" else "—"}"
+private fun trackingLine(side: String, hand: HandTapHandStatus): String {
+    val system = if (hand.menu) "・Questメニュー" else if (hand.reserved) "・システム姿勢" else ""
+    return "$side　${hand.face?.label ?: "手の姿勢 —"}・輪${hand.pads}　人差し指 ${if (hand.tip) "○" else "—"}$system"
+}
 
 @Composable
 private fun HandTapDiagram(

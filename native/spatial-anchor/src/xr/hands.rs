@@ -97,10 +97,6 @@ impl Tracking {
         };
         if unsafe { (self.locate)(tracker, &info, &mut locations) } != xr::Result::SUCCESS
             || !bool::from(locations.is_active)
-            || aim.status.intersects(
-                xr::HandTrackingAimFlagsFB::SYSTEM_GESTURE
-                    | xr::HandTrackingAimFlagsFB::MENU_PRESSED,
-            )
         {
             return;
         }
@@ -142,17 +138,27 @@ impl Tracking {
             }
         }
         out[16] = f32::from(tracked);
-        if aim.status.contains(xr::HandTrackingAimFlagsFB::VALID) {
-            out[8] = if aim
-                .status
-                .contains(xr::HandTrackingAimFlagsFB::INDEX_PINCHING)
-            {
-                2.0
-            } else {
-                1.0
-            };
+        // Slot 8 carries aim and system ownership independently of joint validity.
+        // Keep passive joints available when the runtime reserves this hand's input.
+        let flags = aim.status;
+        let mut state: u8 = 0;
+        if flags.contains(xr::HandTrackingAimFlagsFB::VALID) {
+            state |= 1;
             out[9..16].copy_from_slice(&sdk_pose(aim.aim_pose));
         }
+        if flags.contains(xr::HandTrackingAimFlagsFB::INDEX_PINCHING) {
+            state |= 2;
+        }
+        if flags.contains(xr::HandTrackingAimFlagsFB::MIDDLE_PINCHING) {
+            state |= 4;
+        }
+        if flags.contains(xr::HandTrackingAimFlagsFB::SYSTEM_GESTURE) {
+            state |= 8;
+        }
+        if flags.contains(xr::HandTrackingAimFlagsFB::MENU_PRESSED) {
+            state |= 16;
+        }
+        out[8] = f32::from(state);
     }
 }
 
