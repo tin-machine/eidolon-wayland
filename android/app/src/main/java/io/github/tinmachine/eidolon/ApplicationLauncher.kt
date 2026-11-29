@@ -69,7 +69,10 @@ private fun launchUnavailableReason(code: String?): String? = when (code) {
 
 /** The visible snapshot's immutable identity travels with the click, including across delayed UI dispatch. */
 private fun launch(state: LauncherUi, id: String) {
-    if (state.v3) NativeSessionHost.launchRegistered(state.runtime, state.capture, state.session, state.revision, id)
+    if (state.systemd) state.entries.firstOrNull { it.id == id }?.let {
+        NativeSessionHost.launchShelfApp(LauncherSource.UBUNTU, state, it)
+    }
+    else if (state.v3) NativeSessionHost.launchRegistered(state.runtime, state.capture, state.session, state.revision, id)
     else NativeSessionHost.launchRegistered(state.session, state.revision, id)
 }
 
@@ -129,6 +132,7 @@ fun LauncherSettings(
     var query by remember { mutableStateOf("") }
     var favoritesOnly by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
+    var clipboard by remember { mutableStateOf(false) }
     var detail by remember { mutableStateOf<LauncherSource?>(null) }
     DisposableEffect(Unit) { onDispose { ShelfReasonFocus.clear() } }
     LaunchedEffect(ShelfReasonFocus.request.intValue) {
@@ -136,13 +140,17 @@ fun LauncherSettings(
     }
     LaunchedEffect(NativeSessionHost.launcherFocusReset.value) { focus.clearFocus(force = true) }
     val hosts = LauncherSource.entries.associateWith { NativeSessionHost.shelfState(it) }
-    val rows = hosts.flatMap { (source, state) ->
-        val entries = if (state.entries.isNotEmpty() || state.catalogComplete) state.entries
+    val entriesByHost = hosts.mapValues { (source, state) ->
+        if (state.entries.isNotEmpty() || state.catalogComplete) state.entries
             else NativeSessionHost.shelfCatalogs[launcherSourceKey(source)]?.entries.orEmpty()
+    }
+    val ubuntuLabelCounts = entriesByHost.getValue(LauncherSource.UBUNTU)
+        .groupingBy { it.label.lowercase() }.eachCount()
+    val search = query.trim()
+    val rows = entriesByHost.flatMap { (source, entries) ->
         entries.filter { entry ->
             (!favoritesOnly || launcherFavoriteKey(source, entry) in NativeSessionHost.launcherFavorites) &&
-                listOfNotNull(entry.label, entry.desktopId, source.title, hostName(source))
-                    .any { it.contains(query.trim(), ignoreCase = true) }
+                entry.matchesShelfQuery(search, source.linux, hostName(source), source.title)
         }.map { entry -> source to entry }
     }.sortedBy { it.second.label.lowercase() }
     MaterialTheme(colorScheme = launcherColors) {
@@ -158,12 +166,19 @@ fun LauncherSettings(
                     if (toggleFix != null) TextButton(onClick = toggleFix) {
                         Text(if (fixed) "◆ 固定を解除" else "◇ ここに固定")
                     }
-                    TextButton(onClick = { settings = !settings }) { Text("設定") }
+                    TextButton(onClick = {
+                        focus.clearFocus(force = true)
+                        clipboard = !clipboard
+                        settings = false
+                    }) { Text(if (clipboard) "アプリ一覧" else "クリップボード") }
+                    TextButton(onClick = { clipboard = false; settings = !settings }) { Text("設定") }
                     TextButton(onClick = close) { Text("閉じる") }
                 }
                 if (anchorStatus.isNotEmpty()) Text(anchorStatus, color = candy)
                 NativeSessionHost.launcherPlacementMessage.value.takeIf { it.isNotEmpty() }?.let { Text(it, color = candy) }
-                if (settings) {
+                if (clipboard) {
+                    ClipboardShelfPanel(Modifier.weight(1f))
+                } else if (settings) {
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                         launcherControls?.invoke()
                         openConnectionSettings?.let { TextButton(onClick = it) { Text("接続設定") } }
@@ -239,7 +254,8 @@ fun LauncherSettings(
                                 verticalArrangement = Arrangement.spacedBy(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(rows, key = { (host, entry) -> launcherSourceKey(host) + ":" + entry.id }) { (host, entry) ->
                                     val state = hosts.getValue(host)
-                                    ShelfAppCard(host, entry, state, placeApp)
+                                    val showDesktopId = host.linux && ubuntuLabelCounts.getValue(entry.label.lowercase()) > 1
+                                    ShelfAppCard(host, entry, state, showDesktopId, placeApp)
                                 }
                             }
                         }
@@ -328,7 +344,7 @@ internal fun hostName(source: LauncherSource) = if (source.linux)
 
 @Composable
 private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: LauncherUi,
-    place: ((LauncherUi, LauncherEntry, Boolean) -> Unit)?) {
+    showDesktopId: Boolean, place: ((LauncherUi, LauncherEntry, Boolean) -> Unit)?) {
     var menu by remember { mutableStateOf(false) }
     val host = launcherSourceKey(source)
     val key = remember(host, state.path, entry.id, entry.desktopId) { launcherAppKey(source, state, entry) }
@@ -349,6 +365,9 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                 Text(entry.label, color = Color.White, style = MaterialTheme.typography.titleMedium)
                 Text(hostName(source), color = Color(0xFFBBF2DC))
+                if (showDesktopId) entry.desktopId?.let {
+                    Text(it, color = Color.White, style = MaterialTheme.typography.bodySmall)
+                }
             }
             Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
                 if (failure != null) Box(Modifier.fillMaxSize().background(Color(0xFFFFCE71), CircleShape)

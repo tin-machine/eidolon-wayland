@@ -44,6 +44,14 @@ object NativeSessionHost {
     internal data class ThemeUi(val selection: String = "off", val reduced: Boolean = false, val imported: Boolean = false,
         val loading: Boolean = false, val message: String = "装飾なし", internal val importedHud: HudTheme? = null)
     internal val themeUi = mutableStateOf(ThemeUi())
+    internal val summonPreferences = mutableStateOf(SummonPreferences())
+    private var summonStorage: android.content.SharedPreferences? = null
+    internal fun setSummonPreferences(value: SummonPreferences) {
+        if (!value.valid) return
+        val storage = summonStorage ?: return
+        storage.edit().putInt("distance_cm", value.distanceCm).putInt("below_eye_cm", value.belowEyeCm).apply()
+        summonPreferences.value = value
+    }
     private var importedHudJson: String? = null
     private var importedHud: HudTheme? = null
     private val themeRequests = linkedMapOf<String, (String) -> Unit>()
@@ -127,7 +135,9 @@ object NativeSessionHost {
             LauncherCapacity.terminalApps(windows, terminalOpen != null || termuxShelf.borrowed && termuxShelf.occupiesApp ||
                 LauncherCapacity.appOccupiesRuntime(primary), terminalAdding?.windows)
         }
-        val ubuntuNeedsWorkspace = if (ubuntuPrimary) linuxV3Active() && state == "running" else companionLinux.occupiesApp
+        val ubuntuNeedsWorkspace = if (ubuntuPrimary) {
+            (linuxV3Active() || linuxSystemdActive()) && state == "running"
+        } else companionLinux.occupiesApp
         return LauncherCapacity.observe(main, !termuxShelf.borrowed && termuxShelf.occupiesApp,
             ubuntuPrimary, ubuntuNeedsWorkspace, termuxShelf.occupiesApp) { number ->
             val linux = linuxSessions[number - 2]
@@ -182,6 +192,16 @@ object NativeSessionHost {
             val issue = LauncherUi(linux = true, firstFailure = "UNCONFIGURED", message = "Ubuntu の接続設定が必要です")
             if (selectedProfileId == LinuxConnectionProfile.ID) linuxMessage = issue.message
             ui.post { secondaryUbuntu.value = issue }
+        } else if (linuxSystemdActive()) {
+            if (selectedProfileId != LinuxConnectionProfile.ID) {
+                val saved = linuxProfile ?: return
+                if (companionLinux.recovering) reopenCompanionShelf = true
+                companionLinux.browse(handle, saved, runtimeSettingsCapture.orEmpty(), currentSceneEpoch(),
+                    xrState.get(), activityVisible.get(), systemd = guiSessionPolicy)
+                return
+            }
+            pumpSystemdCatalog(snapshot().getJSONObject("runtime"))
+            if (launcherState.canConnect && !connectPending) enqueueConnect()
         } else if (selectedProfileId != LinuxConnectionProfile.ID) {
             val saved = linuxProfile ?: return
             if (companionLinux.recovering) reopenCompanionShelf = true
@@ -195,7 +215,7 @@ object NativeSessionHost {
             val state = launcherState
             when {
                 state.canInspect || state.canRefresh -> inspectLinuxDesktop()
-                state.canConnect && !connectPending -> { inspectAfterShelfConnect = true; enqueueConnect() }
+                state.canConnect && !connectPending -> inspectAfterShelfConnect = enqueueConnect() != null
                 state.canDiscover -> inspectLinuxDesktop()
                 connectPending -> inspectAfterShelfConnect = true
             }
@@ -243,12 +263,13 @@ object NativeSessionHost {
                 additionalTermux[number - 2].openApp(handle, state, entry.id, currentSceneEpoch(), xrState.get(), activityVisible.get())
             } else termuxShelf.launch(state, entry.id)
         } }
+        else if (state.systemd) launchSystemdApp(state, entry)
         else if (state.runtime != 0L && state.runtime == companionLinux.handle)
             productWorker.execute { safely {
                 if (handle == 0L || !runtimeAdmission.open()) return@safely
                 val capacity = admitLaunch(snapshot().getJSONObject("runtime"), source) ?: return@safely
                 if (!companionLinux.occupiesApp) {
-                    companionLinux.selectApp(state, entry.id)
+                    companionLinux.selectApp(state, entry.id, guiSessionPolicy)
                     if (companionLinux.occupiesApp) reopenCompanionShelf = true
                 }
                 else if (state.session == companionLinux.shelf.session && state.revision == companionLinux.shelf.revision &&
@@ -427,6 +448,12 @@ object NativeSessionHost {
     val launcherExpanded = mutableStateOf(false)
     val launcherFavorites = androidx.compose.runtime.mutableStateListOf<String>()
     private var launcherPreferences: android.content.SharedPreferences? = null
+    @Volatile private var guiSessionPolicyStore: GuiSessionPolicyStore? = null
+    internal val guiSessionPolicy: GuiSessionPolicy
+        get() = guiSessionPolicyStore?.current ?: GuiSessionPolicy.Default
+
+    internal fun saveGuiSessionPolicy(input: String): GuiSessionPolicyStore.SaveResult =
+        guiSessionPolicyStore?.save(input) ?: GuiSessionPolicyStore.SaveResult.WriteFailed
 
     fun toggleLauncherFavorite(key: String) {
         if (!launcherFavorites.remove(key)) launcherFavorites.add(key)
@@ -756,7 +783,37 @@ object NativeSessionHost {
             }
         }) }
 
-    private fun linuxV3Active() = linuxSettings?.backend==LinuxDesktopBackend.V3 && linuxSettings?.ready==true
+    internal val ubuntuSystemdSettings = mutableStateOf(UbuntuSystemdSettingsUi())
+    private fun systemdPreference() = checkNotNull(application).getSharedPreferences("ubuntu_systemd", Context.MODE_PRIVATE)
+    private fun systemdPin(settings: LinuxDesktopSettingsRepository.Snapshot?): UbuntuSystemdPin? =
+        settings?.storageRecord?.let { systemdPreference().getString(UbuntuSystemdPin.key(it), null) }
+            ?.let(UbuntuSystemdPin::decode)
+    private fun linuxSystemdActive() = systemdPin(linuxSettings) != null
+    private fun linuxV3Active() = !linuxSystemdActive() && linuxSettings?.backend==LinuxDesktopBackend.V3 && linuxSettings?.ready==true
+
+    internal fun saveUbuntuSystemd(expectedStorage: String?, pin: UbuntuSystemdPin?) {
+        productWorker.execute {
+            var message = "Ubuntu の起動方式を保存しました"
+            try {
+                val saved = checkNotNull(linuxSettingsStore).load()
+                val storage = checkNotNull(saved.storageRecord)
+                val key = UbuntuSystemdPin.key(storage)
+                check(saved.ready && saved.captureToken == runtimeSettingsCapture && key == expectedStorage)
+                check(handle != 0L && canChangeConnection(snapshot().getJSONObject("runtime")))
+                stopRuntime()
+                val editor = systemdPreference().edit()
+                if (pin == null) editor.remove(key) else editor.putString(key, pin.encode().toString())
+                check(editor.commit())
+            } catch (_: Exception) {
+                message = "保存できませんでした。対象の Ubuntu アプリと回収の終了を確認してください"
+            } finally {
+                safely {
+                    if (handle == 0L && runtimeAdmission.open()) startRuntime()
+                    refreshLinuxConnection(message)
+                }
+            }
+        }
+    }
     private fun linuxConfigured() = linuxIdentity != null && linuxSettings?.let { it.ready && it.ipv4Endpoint } == true
     private fun reloadLinuxSettings(): LinuxDesktopSettingsRepository.Snapshot =
         checkNotNull(linuxSettingsStore).load().also { linuxSettings = it }
@@ -930,7 +987,16 @@ object NativeSessionHost {
             firstFailure=saving?.firstFailure,cleanupFailure=saving?.cleanupFailure,settingsStatus=settings?.status?.name ?: "UNCONFIGURED")
         val target=if(selectedProfileId==LinuxConnectionProfile.ID) profile?.let {"${it.displayName} · ${it.host}:${it.port}"} ?: "別のLinux（未設定）" else "このQuestのTermux"
         val selected=selectedProfileId
-        ui.post {linuxConnectionUi.value=value;selectedConnection.value=selected;connectionTarget.value=target}
+        val systemd = UbuntuSystemdSettingsUi(
+            supported = settings?.ready == true && settings.storageRecord != null,
+            pin = runCatching { systemdPin(settings) }.getOrNull(),
+            storage = settings?.storageRecord?.let(UbuntuSystemdPin::key),
+            message = message,
+        )
+        ui.post {
+            linuxConnectionUi.value=value;selectedConnection.value=selected;connectionTarget.value=target
+            ubuntuSystemdSettings.value = systemd
+        }
         if(!runtimeAdmission.open()) {
             val displayPhase=if(saving?.phase in setOf(RuntimeSaveCoordinator.Phase.ORIGIN_STOPPING,RuntimeSaveCoordinator.Phase.RUNTIME_STOPPING)) "stopping"
                 else if(saving!=null || settings?.status==LinuxDesktopSettingsRepository.Status.SAVE_PENDING) "save_pending" else "configuration_mismatch"
@@ -1058,7 +1124,153 @@ object NativeSessionHost {
         else linuxMessage="起動を開始できません。接続と前回の終了状態を確認してください。"
         requested?.invoke(request,code)
     } } }
+    private data class SystemdWindowRequest(val runtime: Long, val id: String, val deadline: Long)
+    private var systemdWindowRequest: SystemdWindowRequest? = null
+    private var systemdCatalogSession: String? = null
+    private var systemdCatalog = emptyList<LauncherEntry>()
+
+    private fun updateSystemdCatalog(session: String, chromeAvailable: Boolean) {
+        if (systemdCatalogSession == session) return
+        systemdCatalog = UbuntuSystemdLauncher.readCatalog(handle, session, chromeAvailable) ?: return
+        systemdCatalogSession = session
+    }
+
+    private fun systemdAppOwners(primary: JSONObject): Map<String, Pair<Long, JSONObject>> {
+        val runtimes = listOf(handle to primary) + linuxSessions.mapNotNull { item -> item.snapshot?.let { item.handle to it } }
+        return buildMap {
+            for (owner in runtimes) {
+                val report = UbuntuSystemdLauncher.report(owner.second) ?: continue
+                val app = report.opt("app_id") as? String ?: continue
+                if (report.optString("phase") in setOf("starting", "forwarded", "running", "stopping"))
+                    putIfAbsent(app, owner)
+            }
+        }
+    }
+
+    private fun launchSystemdApp(expected: LauncherUi, entry: LauncherEntry) {
+        productWorker.execute { safely {
+            if (handle == 0L || !linuxSystemdActive() || !runtimeAdmission.open() ||
+                expected.capture != runtimeSettingsCapture.orEmpty() ||
+                systemdWindowRequest != null) return@safely
+            val primary = snapshot().getJSONObject("runtime")
+            val primarySelected = selectedProfileId == LinuxConnectionProfile.ID
+            val owner = if (primarySelected) launcherState else companionLinux.shelf
+            if (!owner.systemd || owner.runtime != expected.runtime || owner.session != expected.session ||
+                owner.revision != expected.revision || owner.busy ||
+                owner.entries.none { it.id == entry.id && it.available }) return@safely
+
+            val existing = systemdAppOwners(primary)[entry.desktopId]
+            if (existing != null) {
+                if (entry.desktopId != UbuntuSystemdLauncher.ChromeId) return@safely
+                val args = UbuntuSystemdLauncher.chromeWindowArgs(existing.second) ?: return@safely
+                releasePanelTextFocus()
+                val request = requests.incrementAndGet().toString()
+                args.put("schema", 1).put("type", UbuntuSystemdLauncher.NewChromeWindow).put("request_id", request)
+                val code = NativeBridge.nativeCommand(existing.first, args.toString())
+                if (code == NativeBridge.ACCEPTED) {
+                    systemdWindowRequest = SystemdWindowRequest(existing.first, request, SystemClock.elapsedRealtime() + 6000)
+                    linuxMessage = null
+                } else linuxMessage = "Chrome の新しい窓を開けませんでした"
+                return@safely
+            }
+
+            val capacity = admitLaunch(primary, LauncherSource.UBUNTU) ?: return@safely
+            releasePanelTextFocus()
+            if (!primarySelected && !companionLinux.occupiesApp) {
+                companionLinux.selectApp(expected, entry.id, guiSessionPolicy)
+                if (companionLinux.occupiesApp) reopenCompanionShelf = true
+                return@safely
+            }
+
+            val primaryPhase = UbuntuSystemdLauncher.report(primary)?.optString("phase")
+            if (!primarySelected || primaryPhase == "running") {
+                val number = capacity.nextWorkspace ?: return@safely
+                val profile = linuxProfile ?: return@safely
+                linuxSessions[number - 2].begin(handle, profile, expected.capture, entry.id, currentSceneEpoch(),
+                    xrState.get(), activityVisible.get(), appKey = launcherAppKey(LauncherSource.UBUNTU, owner, entry),
+                    systemd = guiSessionPolicy)
+                return@safely
+            }
+            if (primaryPhase != "available" || linuxAction != null) return@safely
+            val request = requests.incrementAndGet().toString()
+            val command = UbuntuSystemdLauncher.launchArgs(expected.session, entry.id, guiSessionPolicy)
+                .put("schema", 1).put("type", UbuntuSystemdLauncher.Launch).put("request_id", request)
+            val code = NativeBridge.nativeCommand(handle, command.toString())
+            if (code == NativeBridge.ACCEPTED) {
+                linuxAction = LinuxAction("launch", expected.session, request)
+                linuxMessage = null
+            } else linuxMessage = "Ubuntu のアプリを起動できませんでした"
+        } }
+    }
+
+    private fun finishSystemdWindowRequest(primary: JSONObject) {
+        val pending = systemdWindowRequest ?: return
+        val owner = if (pending.runtime == handle) primary else secondarySnapshot(pending.runtime)
+        val session = owner?.optJSONObject("transport")?.optString("session")
+        val phase = owner?.optJSONObject("window_launch")?.takeIf {
+            it.optString("request_id") == pending.id && it.optString("session") == session
+        }?.optString("phase")
+        if (UbuntuSystemdLauncher.report(owner)?.optString("phase") == "running" &&
+            phase !in setOf("desktop_window", "unconfirmed", "cancelled") &&
+            SystemClock.elapsedRealtime() < pending.deadline) return
+        systemdWindowRequest = null
+        if (phase != "desktop_window") linuxMessage = "Chrome の新しい窓を確認できませんでした"
+    }
+
+    private fun systemdEntries(entries: List<LauncherEntry>, primary: JSONObject, busy: Boolean): List<LauncherEntry> {
+        val owners = systemdAppOwners(primary)
+        val admitsApp = capacityFor(primary).refusal(LauncherSource.UBUNTU) == null
+        return entries.map { entry ->
+            val owner = owners[entry.desktopId]
+            val available = if (owner == null) admitsApp else entry.desktopId == UbuntuSystemdLauncher.ChromeId &&
+                UbuntuSystemdLauncher.canOpenChromeWindow(owner.second)
+            entry.copy(available = entry.available && !busy && available)
+        }
+    }
+
+    private fun pumpSystemdCatalog(runtime: JSONObject) {
+        val transport = runtime.getJSONObject("transport")
+        val report = transport.optJSONObject("systemd_chrome")
+        val phase = report?.optString("phase").orEmpty()
+        val connected = transport.optString("profile_id") == LinuxConnectionProfile.ID
+        val session = transport.optString("session").takeIf { connected }.orEmpty()
+        val available = connected && phase == "available"
+        val running = connected && phase == "running"
+        if (available && session.isNotEmpty()) updateSystemdCatalog(session, report?.optBoolean("chrome_available") == true)
+        val appId = report?.opt("app_id") as? String
+        val label = systemdCatalog.firstOrNull { it.desktopId == appId }?.label ?: "Ubuntu アプリ"
+        val awaitingCleanup = connected && (phase == "cleanup_pending" || transport.optBoolean("desktop_pending"))
+        val active = phase in setOf("starting", "forwarded", "running")
+        linuxAction?.takeIf { it.kind == "launch" }?.let { action ->
+            if (action.session != session || running || awaitingCleanup ||
+                transport.optString("state") in setOf("Failed", "Disconnected") ||
+                SystemClock.elapsedRealtime() > action.deadline) linuxAction = null
+        }
+        val busy = connectPending || pendingDisconnect != null || linuxAction != null ||
+            phase == "stopping" || systemdWindowRequest != null
+        val message = linuxMessage ?: when {
+            systemdWindowRequest != null -> "Chrome の新しい窓を開いています"
+            awaitingCleanup -> "前回の Ubuntu アプリの回収を確認してください"
+            running -> "$label を実行中"
+            phase == "starting" || phase == "forwarded" -> "$label を起動中"
+            available -> "Ubuntu に接続済み"
+            transport.optString("state") == "Failed" -> "Ubuntu の systemd、Waypipe、Chrome を確認してください"
+            else -> "Ubuntu に接続してください"
+        }
+        val entries = if (available || active) systemdEntries(systemdCatalog, runtime, busy || !(available || running))
+            else emptyList()
+        launcherUpdate(LauncherUi(
+            session = session, connected = available || active, busy = busy,
+            revision = UbuntuSystemdLauncher.Revision, runtime = handle, capture = runtimeSettingsCapture.orEmpty(),
+            entries = entries, total = entries.size, message = message, linux = true, systemd = true,
+            canConnect = linuxConfigured() && ConnectionAdmission.canConnectLinux(runtime, busy),
+            canStop = pendingDisconnect == null && (transport.optInt("owned_connections") > 0 || connectPending),
+            running = running, catalogComplete = available || active, phase = phase.ifEmpty { "catalog_waiting" },
+        ))
+    }
+
     private fun pumpLinuxCatalog(runtime:JSONObject) {
+        if (linuxSystemdActive()) { pumpSystemdCatalog(runtime); return }
         if(linuxSettings?.backend != LinuxDesktopBackend.V2) {pumpLinuxV3Catalog(runtime);return}
         val transport=runtime.getJSONObject("transport");val phase=transport.optString("state")
         val session=transport.optString("session").takeIf {transport.optString("profile_id")==LinuxConnectionProfile.ID} ?: ""
@@ -1414,8 +1626,10 @@ object NativeSessionHost {
         if(value!=launcherState) launcherUpdate(value)
         if (inspectAfterShelfConnect && (canInspect || canRefresh)) {
             inspectAfterShelfConnect = false
-            inspectLinuxDesktop()
-        } else if (inspectAfterShelfConnect && !connectPending && view.firstFailure != null) inspectAfterShelfConnect = false
+            linuxDesktopV3Action("inspect", null)
+        } else if (inspectAfterShelfConnect && !connectPending && phase in setOf("Failed", "Disconnected")) {
+            inspectAfterShelfConnect = false
+        }
     }
 
     private val tickQueued = AtomicBoolean(false)
@@ -1439,6 +1653,17 @@ object NativeSessionHost {
 
     fun initialize(context: Context) {
         val application = context.applicationContext
+        if (summonStorage == null) {
+            val storage = application.getSharedPreferences("summon_preferences", Context.MODE_PRIVATE)
+            val values = storage.all
+            summonPreferences.value = SummonPreferences(values["distance_cm"] as? Int ?: 100,
+                values["below_eye_cm"] as? Int ?: 12).takeIf { it.valid } ?: SummonPreferences()
+            summonStorage = storage
+        }
+        if (guiSessionPolicyStore == null) {
+            val preferences = application.getSharedPreferences("gui_session_policy", Context.MODE_PRIVATE)
+            guiSessionPolicyStore = GuiSessionPolicyStore.fromPreferences(preferences)
+        }
         if (launcherPreferences == null) {
             appFailures.restore(application.getSharedPreferences("launcher_failures", Context.MODE_PRIVATE))
             launcherPreferences = application.getSharedPreferences("launcher", Context.MODE_PRIVATE)
@@ -1491,6 +1716,7 @@ object NativeSessionHost {
     }
     fun registerActivityOwner(): Long = inputIntents.serial {
         val old = activityScenes.activeEpoch()
+        if (old > 0) clearClipboardShelf(old)
         val owner = activityScenes.register()
         inputIntents.invalidate();keyboardFocus=null;inputTargets=emptyMap()
         hudTimingConfig.updateAndGet { old -> if (old and 1L == 0L) old + 2 else old + 1 }
@@ -1514,6 +1740,7 @@ object NativeSessionHost {
     }
     fun sceneClosing(owner: Long, scene: Long): Boolean = inputIntents.serial {
         if (!activityScenes.close(owner, scene)) return@serial false
+        clearClipboardShelf(scene)
         mousepadGate = MousepadAnchorGate()
         mousepadAnchorCandidate = null
         inputIntents.invalidate();keyboardFocus=null;inputTargets=emptyMap()
@@ -1529,17 +1756,112 @@ object NativeSessionHost {
         true
     }
     fun currentSceneEpoch(): Long = activityScenes.activeEpoch()
+    internal fun guiLiveness(scene: Long, owner: Long) = inputIntents.serial {
+        if (!activityVisible.get() || !activityScenes.owns(owner, scene) || scene <= 0) return@serial
+        if (handle > 0 && xrState.get() == "FOCUSED") {
+            val tick = JSONObject().put("type", "tick").put("scene", scene.toString())
+            NativeBridge.nativeClipboardUi(handle, tick.toString())
+        }
+        val runtimes = (listOf(handle, termuxRuntime()) + additionalTermux.map { it.handle } + linuxSessions.map { it.handle })
+            .distinct().filter { it > 0 }
+        for (runtime in runtimes) {
+            val command = JSONObject().put("schema", 1).put("type", "gui_liveness")
+                .put("request_id", requests.incrementAndGet().toString()).put("scene", scene.toString())
+            NativeBridge.nativeCommand(runtime, command.toString())
+        }
+    }
     fun setXrState(value: String, expectedScene: Long? = null, owner: Long? = null): Boolean = inputIntents.serial {
         if (owner != null && (expectedScene == null || !activityScenes.owns(owner, expectedScene))) return@serial false
         if(expectedScene!=null && expectedScene!=activityScenes.activeEpoch()) return@serial false
-        if(value!="FOCUSED") {inputIntents.invalidate();keyboardFocus=null;inputTargets=emptyMap()}
+        if(value!="FOCUSED") {
+            clearClipboardShelf(currentSceneEpoch())
+            inputIntents.invalidate();keyboardFocus=null;inputTargets=emptyMap()
+        }
         xrState.set(value);send("set_xr_state","state",value,expectedScene);true
     }
     fun setActivityVisible(value: Boolean, expectedScene: Long? = null, owner: Long? = null): Boolean = inputIntents.serial {
         if (owner != null && (expectedScene == null || !activityScenes.owns(owner, expectedScene))) return@serial false
         if(expectedScene!=null && expectedScene!=activityScenes.activeEpoch()) return@serial false
-        if(!value) {inputIntents.invalidate();keyboardFocus=null;inputTargets=emptyMap()}
+        if(!value) {
+            clearClipboardShelf(currentSceneEpoch())
+            inputIntents.invalidate();keyboardFocus=null;inputTargets=emptyMap()
+        }
         activityVisible.set(value);send("set_activity_state","visible",value,expectedScene);true
+    }
+
+    internal data class ClipboardWindow(
+        val runtime: Long,
+        val epoch: Long,
+        val token: String,
+        val target: String,
+        val label: String,
+    )
+
+    private val clipboardOriginLabels = mutableMapOf<String, String>()
+
+    private fun clipboardOriginKey(runtime: Long, target: JSONObject) =
+        listOf(runtime.toString(), target.getString("session"), target.getString("window"),
+            target.getString("scene"), target.getString("generation")).joinToString(":")
+
+    internal fun clipboardCardOrigin(runtime: Long, target: JSONObject): String = inputIntents.serial {
+        clipboardOriginLabels[clipboardOriginKey(runtime, target)] ?: "取得元の表示名は利用できません"
+    }
+
+    private fun clipboardOrigin(runtime: Long, window: String): String {
+        if (!ownsWorkspaceRuntime(runtime) || runtime <= 0) return "接続を終了した窓"
+        val termux = runtime == termuxRuntime() || additionalTermux.any { it.handle == runtime } ||
+            runtime == handle && selectedProfileId == "termux-local"
+        val host = hostName(if (termux) LauncherSource.TERMUX else LauncherSource.UBUNTU)
+        return "$host · 窓 $window"
+    }
+
+    internal fun clipboardWindow(): ClipboardWindow? {
+        val focus = keyboardFocus ?: return null
+        val target = inputTarget(focus.target, focus.runtime)?.takeIf { it.epoch == focus.epoch } ?: return null
+        val window = JSONObject(target.target).optString("window").takeIf { it.toLongOrNull() != null } ?: return null
+        return ClipboardWindow(target.runtime, target.epoch, focus.token, target.target, clipboardOrigin(target.runtime, window))
+    }
+
+    internal fun clipboardShelfRequest(type: String, card: String? = null, window: ClipboardWindow? = null): JSONObject =
+        inputIntents.serial {
+            val scene = currentSceneEpoch()
+            val runtime = handle
+            if (runtime <= 0 || scene <= 0 || !runtimeAdmission.open() || !activityVisible.get() ||
+                xrState.get() != "FOCUSED" || editing.get() || debugSdkLease.blocksProduct() ||
+                (window != null && clipboardWindow() != window)
+            ) return@serial JSONObject().put("status", "error").put("reason", "STALE")
+            val command = JSONObject().put("type", type).put("scene", scene.toString())
+            card?.let { command.put("card", it) }
+            window?.let {
+                command.put("runtime", it.runtime.toString())
+                command.put("focus", JSONObject().put("target", JSONObject(it.target))
+                    .put("token", it.token).put("input_epoch", it.epoch))
+            }
+            val response = runCatching { JSONObject(NativeBridge.nativeClipboardUi(runtime, command.toString())) }
+                .getOrElse { JSONObject().put("status", "error").put("reason", "NOT_READY") }
+            if (type == "capture" && window != null && response.optString("status") == "pending") {
+                clipboardOriginLabels[clipboardOriginKey(window.runtime, JSONObject(window.target))] = window.label
+            } else if (type == "list" && !response.optBoolean("pending")) {
+                val rows = response.optJSONArray("cards")
+                val retained = if (rows == null) emptySet() else (0 until rows.length()).mapNotNull { index ->
+                    val row = rows.optJSONObject(index) ?: return@mapNotNull null
+                    val origin = row.optString("runtime").toLongOrNull() ?: return@mapNotNull null
+                    val target = row.optJSONObject("target") ?: return@mapNotNull null
+                    clipboardOriginKey(origin, target)
+                }.toSet()
+                clipboardOriginLabels.keys.retainAll(retained)
+            } else if (type == "clear" && response.optString("status") == "ok") {
+                clipboardOriginLabels.clear()
+            }
+            response
+        }
+
+    private fun clearClipboardShelf(scene: Long) {
+        clipboardOriginLabels.clear()
+        val runtime = handle
+        if (runtime <= 0 || scene <= 0) return
+        val command = JSONObject().put("type", "clear").put("scene", scene.toString())
+        NativeBridge.nativeClipboardUi(runtime, command.toString())
     }
     private fun enqueueConnect(requested:((String,Int)->Unit)?=null,recoveryOwner:Boolean=false): String? {
         if(!runtimeAdmission.open() && !(recoveryOwner && settingsSave.active && settingsSave.operation?.runtime==handle)) {
@@ -1828,12 +2150,38 @@ object NativeSessionHost {
         val request=requests.incrementAndGet().toString()
         if(!capture.submitted(identity,now,permit,request)) return@serial null
         windowOperationCompletions[request]="pending"
-        val code=NativeBridge.nativeCommand(control.runtime,JSONObject().put("schema",1).put("type","window_group")
-            .put("request_id",request).put("target",target).put("controls_revision",control.revision).put("action",capture.action)
-            .put("expected_group",permit.group ?: JSONObject.NULL).put("expected_revision",permit.revision ?: JSONObject.NULL).toString())
+        val code = enqueueWindowGroup(control.runtime, target, permit, checkNotNull(capture.action), request)
         BuildHooks.windowControlRequested("group-${capture.action}",control.runtime,control.target,control.revision,request,code)
         if(code!=NativeBridge.ACCEPTED) {windowOperationCompletions.remove(request);capture.cancel("enqueue_rejected");return@serial null}
         request
+    }
+    private fun enqueueWindowGroup(runtime: Long, target: JSONObject, permit: WindowGroupMenuPermit,
+                                   action: String, request: String): Int =
+        NativeBridge.nativeCommand(runtime, JSONObject().put("schema", 1).put("type", "window_group")
+            .put("request_id", request).put("target", target).put("controls_revision", permit.controlsRevision)
+            .put("action", action).put("expected_group", permit.group ?: JSONObject.NULL)
+            .put("expected_revision", permit.revision ?: JSONObject.NULL).toString())
+
+    internal fun showCollapsedWindow(target: InputWindowKey, beforeEnqueue: (String) -> Unit): String = inputIntents.serial {
+        if (!BuildConfig.DEBUG || target.runtime != handle || !runtimeAdmission.open() ||
+            !activityVisible.get() || xrState.get() != "FOCUSED" || editing.get() || windowOperation.get() != null ||
+            panelTextInputs.isNotEmpty() || imeRawBlocked.get() || debugSdkLease.blocksProduct()) return@serial "busy"
+        val state = JSONObject(NativeBridge.nativeUiSnapshot(handle, false)).optJSONObject("runtime")
+            ?: return@serial "runtime_unavailable"
+        val groups = state.getJSONObject("window_groups").getJSONArray("groups")
+        if (groups.length() != 1) return@serial "not_ready"
+        val group = groups.getJSONObject(0)
+        if (group.optString("layout") != "collapsed") return@serial "not_ready"
+        if (group.optString("phase") != "stable") return@serial "busy"
+        val members = group.getJSONArray("windows")
+        val rows = (0 until members.length()).map { members.getJSONObject(it) }
+        if (rows.none { WindowGroupWire.key(handle, it.getJSONObject("target")) == target }) return@serial "stale"
+        val front = rows.singleOrNull { it.optBoolean("front") }?.getJSONObject("target") ?: return@serial "not_ready"
+        val permit = WindowGroupMenuWire.capture(handle, front, state) ?: return@serial "not_ready"
+        if ("expand" !in permit.actions || resetInput() != NativeBridge.ACCEPTED) return@serial "busy"
+        val request = requests.incrementAndGet().toString()
+        beforeEnqueue(request)
+        if (enqueueWindowGroup(handle, front, permit, "expand", request) == NativeBridge.ACCEPTED) "requested" else "rejected"
     }
     fun requestSnapshot() { worker.execute { safely { publish() } } }
     fun currentHandle(): Long = handle
@@ -1849,6 +2197,9 @@ object NativeSessionHost {
         return NativeBridge.nativeCommand(runtime, JSONObject().put("schema", 1).put("request_id", requests.incrementAndGet().toString())
             .put("type", "surface_lost").put("target", target).toString())
     }
+    internal fun observeSurfaceDetach(target: JSONObject, runtime: Long): Int =
+        NativeBridge.nativeCommand(runtime, JSONObject().put("schema", 1).put("request_id", requests.incrementAndGet().toString())
+            .put("type", "surface_detach_observed").put("target", target).toString())
     fun ackPanel(plan: JSONObject, runtime: Long, success: Boolean = true): Int = NativeBridge.nativeCommand(runtime,
         JSONObject().put("schema", 1).put("request_id", requests.incrementAndGet().toString())
             .put("type", if (success) "adapter_applied" else "adapter_failed")
@@ -1959,6 +2310,67 @@ object NativeSessionHost {
     }
     internal fun forgetWindowGroupGeometry(request:String) {groupGeometryCompletions.remove(request)}
     internal fun windowGroupGeometryPending()=groupGeometryCompletions.size
+
+    internal fun beginSummonPose(target: JSONObject, runtime: Long, revision: Long): WindowOperationTicket? =
+        inputIntents.serial {
+            if (summonInputIntent() == null) return@serial null
+            val body = runCatching { JSONObject(NativeBridge.nativeUiSnapshot(runtime, false)).getJSONObject("runtime") }.getOrNull()
+                ?: return@serial null
+            val pointer = body.optJSONObject("app")?.optJSONObject("input")?.optJSONObject("pointer")
+            if (pointer == null || pointer.optInt("pressed", -1) != 0 || pointer.optBoolean("popup_grab", true) ||
+                body.getJSONObject("render").optLong("theme_revision", -1) != revision) {
+                return@serial null
+            }
+            val control = beginWindowControl(target, runtime, revision) ?: return@serial null
+            val operation = WindowOperationTicket(control, 0L, "summon")
+            if (!windowOperation.compareAndSet(null, operation)) return@serial null
+            RuntimeUiChanges.invalidate()
+            operation
+        }
+
+    internal fun summonInputIntent(): Long? = inputIntents.serial {
+        inputIntents.get().takeIf {
+            runtimeAdmission.open() && activityVisible.get() && xrState.get() == "FOCUSED" && !editing.get() &&
+                !debugSdkLease.blocksProduct() && !spatialShelfOpen && !launcherExpanded.value &&
+                windowOperation.get() == null && panelTextInputs.isEmpty() && !imeRawBlocked.get()
+        }
+    }
+
+    internal fun submitSummonPose(ticket: WindowOperationTicket, action: JSONObject, group: JSONObject? = null): String? = inputIntents.serial {
+        if (ticket.kind !in setOf("summon", "menu") || !windowOperationCurrent(ticket) || poseCompletions.size>=16 ||
+            ticket.kind == "menu" && (action.optString("op") != "keep" || group != null)) return@serial null
+        val request = requests.incrementAndGet().toString()
+        poseCompletions.start(request, ticket.control.runtime)
+        val command = JSONObject().put("schema", 1).put("type", "summon_pose_control").put("request_id", request)
+            .put("target", JSONObject(ticket.control.target)).put("controls_revision", ticket.control.revision).put("action", action)
+            .put("group", group ?: JSONObject.NULL)
+        if (NativeBridge.nativeCommand(ticket.control.runtime, command.toString()) == NativeBridge.ACCEPTED) request
+        else {
+            poseCompletions.remove(request)
+            null
+        }
+    }
+
+    internal fun focusAfterSummon(control: WindowControlTicket) = inputIntents.serial {
+        if (summonInputIntent() != control.intent || !ownsWorkspaceRuntime(control.runtime)) return@serial
+        val target = JSONObject(control.target)
+        val state = runCatching { JSONObject(NativeBridge.nativeUiSnapshot(control.runtime, false)).getJSONObject("runtime") }
+            .getOrNull() ?: return@serial
+        if (state.getJSONObject("render").optLong("theme_revision", -1) != control.revision ||
+            !WindowGroupWire.decode(control.runtime, state.optJSONObject("window_groups"))
+                .allows(WindowGroupWire.key(control.runtime, target))
+        ) return@serial
+        val code = NativeBridge.nativeCommand(control.runtime, JSONObject().put("schema", 1)
+            .put("type", "focus_window_control").put("request_id", requests.incrementAndGet().toString())
+            .put("target", target).put("input_epoch", state.getLong("input_resets"))
+            .put("controls_revision", control.revision).toString())
+        if (code == NativeBridge.ACCEPTED) {
+            keyboardFocus = null
+            keyboardOwnerRuntime = control.runtime
+            if (control.runtime == handle) selectedWindow = target.getString("session") to target.getString("window")
+        }
+    }
+
     fun inputTarget(target: String, runtime: Long = handle): InputTarget? {
         if (!runtimeAdmission.open() || debugSdkLease.blocksProduct() || editing.get() || !activityVisible.get() || xrState.get()!="FOCUSED" || movingTarget(target, runtime)) return null
         val key=JSONObject(target)
@@ -2847,11 +3259,14 @@ object NativeSessionHost {
     }
     private fun baseRuntimeConfig():JSONObject = JSONObject().put("schema",1).put("paths",checkNotNull(paths)).put("installation",checkNotNull(identity).installation)
             .put("profiles",profiles).put("preferences_dir",checkNotNull(preferencesDir))
+            .put(GuiSessionPolicy.WireField, guiSessionPolicy.seconds)
     private fun runtimeConfigFor(settings:LinuxDesktopSettingsRepository.Snapshot?):String {
         val base=baseRuntimeConfig()
+        val pin = systemdPin(settings)
         val json=if(settings?.ready==true) {
             val profile=checkNotNull(settings.profile)
-            when(settings.backend) {
+            if (pin != null) LinuxRuntimeConfiguration.buildSystemd(base, profile, checkNotNull(settings.storageRecord), pin)
+            else when(settings.backend) {
                 LinuxDesktopBackend.V3 -> LinuxRuntimeConfiguration.build(base,profile,
                     configuration=checkNotNull(settings.v3Configuration).forProfile(profile,settings.storageRecord),storage=settings.storageRecord)
                 LinuxDesktopBackend.V2 -> LinuxRuntimeConfiguration.build(base,profile,v2Pins=checkNotNull(settings.v2Pins).forProfile(profile))
@@ -3115,6 +3530,9 @@ object NativeSessionHost {
         themeImportToken=null;themeRequests.clear();themeImportMessage=null
         linuxV3LaunchAdmission.forgetDestroyedRuntime(old)
         linuxV3Catalog=null;runtimeSettingsCapture=null
+        systemdCatalogSession = null
+        systemdCatalog = emptyList()
+        systemdWindowRequest = null
         clearImeForRetiredRuntime(old)
         catalogPending=null;launcherUpdate(LauncherUi(path=launcherState.path))
         linuxCredentialCapture?.close();linuxCredentialCapture=null;linuxAction=null;linuxCatalog=null;linuxMessage=null
@@ -3172,13 +3590,6 @@ object NativeSessionHost {
             if ((launcherExpanded.value || spatialShelfOpen) && runtimeAdmission.open() && !settingsSave.active)
                 refreshShelfHost(LauncherSource.UBUNTU)
         }
-        if (companionLinux.browsing || selectedProfileId != LinuxConnectionProfile.ID &&
-                (reopenCompanionShelf || companionLinux.shelf.firstFailure != null || secondaryUbuntu.value.recoveryWait != null)) {
-            val value = if (reopenCompanionShelf && companionLinux.recovering)
-                companionLinux.shelf.copy(connected = false, recoveryWait = "Ubuntu の終了処理中です。完了後にアプリ一覧を更新します。")
-                else companionLinux.shelf
-            if (secondaryUbuntu.value != value) ui.post { secondaryUbuntu.value = value }
-        }
         if (!runtimeAdmission.open()) termuxShelf.stop()
         application?.let { termuxShelf.tick(it, credentials) }
         if (runtimeAdmission.open()) {
@@ -3187,6 +3598,23 @@ object NativeSessionHost {
             syncWorkspaceScene(termuxRuntime(), termuxShelf.snapshot)
         }
         refreshCompanionInput()
+    }
+
+    private fun updateSecondaryUbuntu(primary: JSONObject) {
+        val shelf = companionLinux.shelf
+        if (!companionLinux.browsing && (selectedProfileId == LinuxConnectionProfile.ID ||
+            (!reopenCompanionShelf && shelf.firstFailure == null && secondaryUbuntu.value.recoveryWait == null))) return
+        val value = when {
+            reopenCompanionShelf && companionLinux.recovering ->
+                shelf.copy(connected = false, recoveryWait = "Ubuntu の終了処理中です。完了後にアプリ一覧を更新します。")
+            shelf.systemd -> shelf.copy(
+                busy = shelf.busy || systemdWindowRequest != null,
+                entries = systemdEntries(shelf.entries, primary, shelf.busy || systemdWindowRequest != null),
+                message = linuxMessage ?: shelf.message,
+            )
+            else -> shelf
+        }
+        if (secondaryUbuntu.value != value) ui.post { secondaryUbuntu.value = value }
     }
 
     // Allocation returns before the secondary runtime is Ready. SceneReady can be
@@ -3376,7 +3804,9 @@ object NativeSessionHost {
         val publishDiagnostics = now - lastWrite >= 1000
         val snapshot = if (publishDiagnostics) snapshot() else JSONObject(NativeBridge.nativeUiSnapshot(handle, false))
         val runtime = snapshot.getJSONObject("runtime")
+        finishSystemdWindowRequest(runtime)
         pumpCatalog(runtime)
+        updateSecondaryUbuntu(runtime)
         reconcileUbuntuShelf(runtime, now)
         inputIntents.serial {
         mousepadAnchorCandidate = (runtime.optJSONObject("anchor_preparing_target") ?: runtime.optJSONObject("anchor_placement_target"))
@@ -3494,6 +3924,7 @@ object NativeSessionHost {
             .put("keyboard_ingress",KeyboardIngress.json())
             .put("companion_linux",companionLinux.diagnostics())
             .put("termux_shelf",termuxShelf.diagnostics())
+            .put("termux_workspaces", JSONArray(additionalTermux.filter { it.handle > 0 }.map { it.diagnostics() }))
             .put("termux_start",JSONObject().put("requests",termuxRequests).put("successes",termuxSuccesses).put("failures",termuxFailures)))
         val workspace=runtime.getJSONObject("workspace");val storage=workspace.getJSONObject("storage")
         val observing=workspace.getBoolean("workload_observation")
@@ -3592,6 +4023,7 @@ object NativeSessionHost {
                     val request=requests.incrementAndGet().toString()
                     val command=JSONObject().put("schema",1).put("type","start_app").put("request_id",request)
                         .put("session",transport.getString("session")).put("nonce",operation.nonce).put("mode","foot")
+                        .put(GuiSessionPolicy.WireField, guiSessionPolicy.seconds)
                     val code=NativeBridge.nativeCommand(handle,command.toString())
                     if(code==NativeBridge.ACCEPTED) operation.startRequest=request
                     else if(code!=NativeBridge.BUSY) {terminalError="ターミナルを開始できません（$code）";clearTerminalOpen()}

@@ -35,6 +35,7 @@ pub(crate) fn project(state: &Snapshot, panel: bool) -> Value {
     });
     if panel {
         drawing["detached"] = json!(render.detached);
+        drawing["sdk_detached"] = json!(render.sdk_detached);
         drawing["workers"] = json!(render.workers);
         drawing["contexts"] = json!(render.contexts);
         if !state.panels.is_empty() {
@@ -51,6 +52,8 @@ pub(crate) fn project(state: &Snapshot, panel: bool) -> Value {
         transport["pending_cleanup"] = json!(tx.pending_cleanup);
         transport["desktop"] = json!(tx.desktop);
         transport["app_forward"] = json!(tx.app_forward);
+        transport["systemd_chrome"] = json!(tx.systemd_chrome);
+        transport["systemd_last_stop"] = json!(tx.systemd_last_stop);
     }
     let mut runtime = json!({
         "state": state.state, "scene": state.scene, "xr_state": state.xr_state,
@@ -106,9 +109,12 @@ mod tests {
             gpu: GpuInfo::default(),
         });
         cut.render.detached.push_back(key);
+        let retained = TargetKey::from_raw(4, 3, 2, 6).unwrap();
+        cut.render.sdk_detached.push(retained);
         cut.shutdown.requested = true;
         cut.shutdown.pending_owners.push("render");
         let full = json!(cut);
+        assert!(full["render"].get("sdk_detached").is_none());
         for panel in [true, false] {
             let ui = project(&cut, panel);
             for field in [
@@ -126,8 +132,10 @@ mod tests {
             }
             assert!(ui["render"]["targets"][0].get("frame_timing").is_none());
             assert_eq!(ui.get("theme").is_some(), !panel);
+            assert_eq!(ui["render"].get("sdk_detached").is_some(), panel);
             if panel {
                 assert_eq!(ui["render"]["detached"], full["render"]["detached"]);
+                assert_eq!(ui["render"]["sdk_detached"], json!([retained]));
                 assert_eq!(
                     ui["shutdown"]["pending_owners"],
                     full["shutdown"]["pending_owners"]
@@ -135,5 +143,24 @@ mod tests {
                 assert_eq!(ui["shutdown"]["requested"], true);
             }
         }
+    }
+
+    #[test]
+    fn launcher_reader_keeps_current_systemd_admission_and_retirement() {
+        let mut cut = Snapshot::default();
+        cut.transport.systemd_chrome =
+            Some(eidolon_transport::linux_desktop::systemd::Report::available());
+        cut.transport.systemd_last_stop = Some("SYSTEMD_STOP_REQUESTED");
+        let product = project(&cut, false);
+        assert_eq!(product["transport"]["systemd_chrome"]["phase"], "available");
+        assert_eq!(
+            product["transport"]["systemd_last_stop"],
+            "SYSTEMD_STOP_REQUESTED"
+        );
+        assert!(
+            project(&cut, true)["transport"]
+                .get("systemd_chrome")
+                .is_none()
+        );
     }
 }

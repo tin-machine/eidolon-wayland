@@ -278,7 +278,7 @@ impl Session {
     }
     pub fn layout_windows(&self) -> Vec<WindowReport> {
         let mut windows = self.report.windows.clone();
-        if self.mode() == AppMode::LinuxDesktop {
+        if self.mode().managed_desktop() {
             windows.retain(|window| self.report.gui_windows.contains(&window.window));
         }
         for window in &mut windows {
@@ -310,7 +310,7 @@ impl Session {
         if self.v3_origin.is_some() {
             return self.v3_input_allowed.contains(&window);
         }
-        self.mode() != AppMode::LinuxDesktop
+        !self.mode().managed_desktop()
             || (self.desktop_started && self.report.gui_windows.contains(&window))
     }
 
@@ -507,6 +507,36 @@ impl Session {
         }
         Some(snapshot)
     }
+
+    pub fn capture_clipboard(
+        &mut self,
+        window: WindowId,
+        focus_token: eidolon_model::ids::CommandSeq,
+        permit: crate::clipboard_shelf::ClipboardPermit,
+    ) -> Result<crate::compositor::protocol::SelectionCapture, &'static str> {
+        if self.closing || !self.owns_window(window) {
+            return Err("STALE");
+        }
+        self.protocol
+            .as_mut()
+            .ok_or("NOT_READY")?
+            .capture_selection(window, focus_token, permit)
+    }
+
+    pub fn grant_clipboard(
+        &mut self,
+        focus: crate::clipboard_shelf::ClipboardFocus,
+        grant: crate::clipboard_shelf::ClipboardGrant,
+    ) -> Result<(), &'static str> {
+        if self.closing || !self.owns_window(focus.target.window) {
+            return Err("STALE");
+        }
+        self.protocol
+            .as_mut()
+            .ok_or("NOT_READY")?
+            .grant_shelf_clipboard(focus.target.window, focus.token, grant)
+    }
+
     pub fn ime(
         &mut self,
         input_epoch: u64,
@@ -748,7 +778,7 @@ impl Session {
             return;
         };
         let mut windows = state.windows();
-        if self.report.mode == Some(AppMode::LinuxDesktop) {
+        if self.report.mode.is_some_and(AppMode::managed_desktop) {
             windows.retain(|window| self.report.gui_windows.contains(&window.window));
         }
         let logical: Vec<_> = windows.iter().map(|window| window.window).collect();
@@ -872,6 +902,40 @@ impl Session {
             self.report.state = "running";
         }
     }
+    pub fn open_browser_window(&mut self, window: WindowId) -> Result<(), &'static str> {
+        if self.mode() != AppMode::UbuntuSystemd
+            || self.closing
+            || !self.owns_window(window)
+            || !self.report.windows.iter().any(|root| {
+                root.window == window && root.parent.is_none() && root.life == WindowLife::Mapped
+            })
+        {
+            return Err("STALE");
+        }
+        if self
+            .report
+            .windows
+            .iter()
+            .any(|child| child.parent == Some(window) && child.life == WindowLife::Mapped)
+        {
+            return Err("BUSY");
+        }
+        self.protocol
+            .as_mut()
+            .ok_or("NOT_READY")?
+            .request_browser_window(window)
+    }
+
+    pub fn systemd_forwarding(&mut self, running: bool) {
+        if self.mode() != AppMode::UbuntuSystemd || self.closing || self.closed() {
+            return;
+        }
+        self.desktop_started = true;
+        if running {
+            self.report.state = "running";
+        }
+    }
+
     pub fn desktop_forwarding(&mut self, forward: &eidolon_transport::linux_desktop::Report) {
         if self.closing || self.closed() || self.mode() != AppMode::LinuxDesktop {
             return;
@@ -1007,7 +1071,7 @@ impl Session {
             protocol.resize_tick(self.started.elapsed());
         }
         self.refresh_stats();
-        if self.mode() == AppMode::LinuxDesktop
+        if self.mode().managed_desktop()
             && admitted_before
                 .iter()
                 .any(|window| !self.report.gui_windows.contains(window))
@@ -1243,6 +1307,19 @@ impl Session {
                     self.closing = true;
                 }
             }
+        } else if self.report.mode == Some(AppMode::UbuntuSystemd) {
+            self.report.gui_windows.clear();
+            if self.desktop_started && !self.closing && self.report.error.is_none() {
+                // The private Waypipe route leads to exactly this captured application.
+                self.report.gui_windows.extend(
+                    self.report
+                        .windows
+                        .iter()
+                        .filter(|window| window.life == WindowLife::Mapped)
+                        .map(|window| window.window),
+                );
+            }
+            self.report.remote_gui_verified = !self.report.gui_windows.is_empty();
         } else if self.report.mode == Some(AppMode::LinuxDesktop) {
             self.report.gui_windows =
                 if self.desktop_started && !self.closing && self.report.error.is_none() {

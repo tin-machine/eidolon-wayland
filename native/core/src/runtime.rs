@@ -1,4 +1,9 @@
-use crate::diagnostics::{Event, Snapshot};
+use crate::{
+    clipboard_shelf::{
+        ClipboardFocus, ClipboardOperation, ClipboardReply, ClipboardRequest, ClipboardResponse,
+    },
+    diagnostics::{Event, Snapshot},
+};
 use eidolon_model::{
     commands::{Command, RuntimeConfig},
     limits,
@@ -23,6 +28,7 @@ pub(crate) struct ImeRoute {
     pub endpoint: eidolon_transport::input_method::Endpoint,
 }
 struct Shared {
+    clipboard_request: Option<ClipboardRequest>,
     ime_route_change: Option<Option<ImeRoute>>,
     // surroundingを含む。diagnostics::Snapshot/Eventへコピーしない。
     ime_ui: Option<eidolon_model::ime::ImeSnapshot>,
@@ -60,6 +66,23 @@ struct DesktopLaunch {
     lease: eidolon_model::window_slots::Lease,
 }
 impl Shared {
+    fn systemd_panel_applied(
+        &self,
+        session: eidolon_model::ids::SessionId,
+        window: eidolon_model::ids::WindowId,
+    ) -> bool {
+        self.panels.snapshot().iter().any(|panel| {
+            panel.target.session == session
+                && panel.target.window == window
+                && Some(panel.target.scene) == self.snapshot.scene
+                && panel.action == eidolon_model::commands::PanelAction::Create
+                && panel.applied
+                && panel.error.is_none()
+                && self.sdk_bindings.contains(&panel.target)
+                && !self.diagnostic_sdk_bindings.contains(&panel.target)
+        })
+    }
+
     fn reclaim_v3(
         &mut self,
         current: &mut crate::session::Session,
@@ -520,6 +543,46 @@ impl Shared {
         }
         self.snapshot.app = Some(snapshot);
     }
+    fn clipboard_focus_current(&self, focus: ClipboardFocus) -> bool {
+        let target = focus.target;
+        self.snapshot.state == RuntimeState::Ready
+            && self.snapshot.activity_visible
+            && self.snapshot.xr_state == XrState::Focused
+            && self.render_visibility.iter().all(|v| *v)
+            && self.snapshot.input_resets == focus.input_epoch
+            && self.snapshot.scene == Some(target.scene)
+            && self.snapshot.window_groups.input_allowed(target)
+            && self.snapshot.app.as_ref().is_some_and(|app| {
+                app.session == Some(target.session)
+                    && app.input.focus_window == Some(target.window)
+                    && app.input.focus_token == Some(focus.token)
+            })
+            && self.snapshot.panels.iter().any(|panel| {
+                panel.target == target
+                    && panel.action == eidolon_model::commands::PanelAction::Create
+                    && panel.applied
+                    && panel.error.is_none()
+            })
+    }
+    fn pump_clipboard(&mut self, app: Option<&mut crate::session::Session>) {
+        let Some(request) = self.clipboard_request.take() else {
+            return;
+        };
+        let result = if !self.clipboard_focus_current(request.operation.focus()) {
+            Err("STALE")
+        } else {
+            match (request.operation, app) {
+                (ClipboardOperation::Capture { focus, permit }, Some(app)) => app
+                    .capture_clipboard(focus.target.window, focus.token, permit)
+                    .map(ClipboardReply::Capturing),
+                (ClipboardOperation::Grant { focus, grant }, Some(app)) => app
+                    .grant_clipboard(focus, grant)
+                    .map(|()| ClipboardReply::Granted),
+                _ => Err("NOT_READY"),
+            }
+        };
+        let _ = request.reply.try_send(result);
+    }
     fn refresh_ime(&mut self, app: Option<&crate::session::Session>) {
         self.ime_ui = if self.snapshot.state == RuntimeState::Ready
             && self.snapshot.activity_visible
@@ -549,6 +612,7 @@ impl Shared {
         }
         if self.snapshot.error.is_none() {
             self.ime_ui = None;
+            self.clipboard_request = None;
             self.clear_credentials();
             self.snapshot.error = Some(code);
             self.snapshot.state = RuntimeState::Failed;
@@ -838,6 +902,12 @@ impl Runtime {
                 Ok::<_, std::io::Error>(binding)
             })
             .transpose()?;
+        let ubuntu_systemd_binding = config
+            .ubuntu_systemd
+            .as_deref()
+            .map(eidolon_model::ubuntu_systemd::RuntimeBinding::parse)
+            .transpose()
+            .map_err(|_| invalid())?;
         let normal_linux = desktop_profile.is_some();
         #[cfg(any(test, feature = "debug-fixtures"))]
         let linux_pins = config
@@ -900,6 +970,7 @@ impl Runtime {
             render_visibility: [false; 2],
             snapshot: Snapshot::default(),
             commands: VecDeque::new(),
+            clipboard_request: None,
             events: VecDeque::new(),
             terminal: VecDeque::new(),
         }));
@@ -943,6 +1014,18 @@ impl Runtime {
                     Vec<eidolon_model::ids::WindowId>,
                 )> = None;
                 let mut shelf_start: Option<(String, eidolon_model::catalog::ShelfStart)> = None;
+                let mut termux_grace: Option<(String, eidolon_model::gui_session_policy::GuiUnresponsiveGrace)> = None;
+                use eidolon_transport::linux_desktop::systemd::{Phase as SystemdPhase, Request as SystemdRequest};
+                let mut systemd_launch: Option<(eidolon_model::ids::CommandSeq, eidolon_model::gui_session_policy::GuiUnresponsiveGrace)> = None;
+                let mut systemd_revision = None;
+                let mut systemd_display_sent = false;
+                let mut systemd_window = None::<(
+                    eidolon_model::window_slots::Lease,
+                    Instant,
+                    Option<eidolon_model::ids::WindowId>,
+                )>;
+                let mut systemd_had_root = false;
+                let mut systemd_local_sent = false;
                 let mut pending_app: Option<(
                     eidolon_model::ids::SessionId,
                     String,
@@ -1022,7 +1105,7 @@ impl Runtime {
                             let mut created_session = false;
                             let started = (|| {
                                 if ssh.session != Some(session)
-                                    || ssh.state != if mode == eidolon_model::commands::AppMode::LinuxDesktop {
+                                    || ssh.state != if mode.managed_desktop() {
                                         eidolon_transport::session::State::DesktopReady
                                     } else if linux {eidolon_transport::session::State::ProbeReady}else{eidolon_transport::session::State::Ready}
                                 {
@@ -1113,6 +1196,16 @@ impl Runtime {
                         }
                         if let Some(current) = app.as_mut() {
                             let desktop = current.mode() == eidolon_model::commands::AppMode::LinuxDesktop;
+                            let systemd = current.mode() == eidolon_model::commands::AppMode::UbuntuSystemd;
+                            let systemd_report = systemd.then_some(ssh.systemd_chrome.as_ref()).flatten()
+                                .filter(|report| systemd_launch.is_some_and(|(request, _)| report.launch_request == Some(request)));
+                            let systemd_terminating = systemd_report.is_some_and(|report|
+                                matches!(report.phase, SystemdPhase::Stopping | SystemdPhase::Complete | SystemdPhase::CleanupPending));
+                            if let Some(report) = systemd_report
+                                && matches!(report.phase, SystemdPhase::Forwarded | SystemdPhase::Running)
+                            {
+                                current.systemd_forwarding(report.phase == SystemdPhase::Running);
+                            }
                             let desktop_finished = desktop && ssh.desktop.as_ref().is_some_and(|report| report.session == Some(current.session()) && report.nonce == current.nonce() && report.finished);
                             let desktop_terminating = desktop && !current.is_v3() && ssh.desktop.as_ref().is_some_and(|report| report.session == Some(current.session()) && report.nonce == current.nonce()
                                 && (report.finished || report.state == "stopping" || report.remote.terminal_event || report.remote.channel_closed));
@@ -1130,8 +1223,10 @@ impl Runtime {
                                 )
                                 || (desktop && (desktop_terminating || v3_terminating
                                     || matches!(ssh.state, eidolon_transport::session::State::Disconnecting | eidolon_transport::session::State::CleanupPending)))
+                                || systemd_terminating
                                 || current.snapshot().error.is_some();
                             let remote_gone = io.is_finished()
+                                || systemd_report.is_some_and(|report| report.forward_retired)
                                 || desktop_finished
                                 || (ssh.owned_connections == 0 && ssh.forward.active == 0);
                             if current.is_v3() {
@@ -1237,6 +1332,38 @@ impl Runtime {
                                     || current.nonce() != expected_nonce || ssh.session != Some(*session)
                                 {
                                     Outcome::Cancelled
+                                } else if let Some((lease, deadline, bound)) = systemd_window.as_mut() {
+                                    let root_candidates = now.windows.iter().filter(|window| {
+                                        window.parent.is_none() && window.life == eidolon_model::window::WindowLife::Mapped
+                                            && now.gui_windows.contains(&window.window)
+                                            && !before.contains(&window.window)
+                                    }).collect::<Vec<_>>();
+                                    if root_candidates.len() > 1 {
+                                        Outcome::Unconfirmed
+                                    } else if let [window] = root_candidates.as_slice() {
+                                        // Assign the unique root to the pending slot before
+                                        // regular observation can assign it as a spontaneous window.
+                                        let mapped = Outcome::DesktopWindow { window: window.window };
+                                        if bound.is_none() {
+                                            if slots.bind_local_window(*lease, window.window).is_ok() {
+                                                *bound = Some(window.window);
+                                            } else {
+                                                current.fail("SLOT_STATE_INVALID");
+                                            }
+                                        }
+                                        let shared = state.lock().unwrap_or_else(|e| e.into_inner());
+                                        if *bound == Some(window.window) && shared.systemd_panel_applied(*session, window.window) {
+                                            mapped
+                                        } else if Instant::now() >= *deadline {
+                                            Outcome::Unconfirmed
+                                        } else {
+                                            Outcome::Queued
+                                        }
+                                    } else if Instant::now() >= *deadline {
+                                        Outcome::Unconfirmed
+                                    } else {
+                                        Outcome::Queued
+                                    }
                                 } else if desktop {
                                     let receipt = ssh.desktop.as_ref().and_then(|remote| Some(eidolon_model::linux_desktop::Receipt {
                                         session: remote.session?, request: remote.request_id?, nonce: &remote.nonce, started: remote.started,
@@ -1255,10 +1382,15 @@ impl Runtime {
                                 state.lock().unwrap_or_else(|e| e.into_inner()).snapshot.window_launch = Some(Report {
                                     session: *session, request_id: *request, outcome,
                                 });
-                                if !current.virtual_clock() && slots.outcome(*session, *request, outcome).is_err() {
+                                if !systemd && !current.virtual_clock() && slots.outcome(*session, *request, outcome).is_err() {
                                     current.fail("SLOT_STATE_INVALID");
                                 }
-                                if outcome.completed() { opening_window = None; }
+                                if outcome.completed() {
+                                    opening_window = None;
+                                    if let Some((lease, _, None)) = systemd_window.take() {
+                                        slots.not_enqueued(lease);
+                                    }
+                                }
                             }
                             if desktop && close && let Some(launch) = desktop_launch.take() {
                                 slots.not_enqueued(launch.lease);
@@ -1315,6 +1447,11 @@ impl Runtime {
                                     } else {
                                         Status::Stale
                                     }
+                                } else if systemd {
+                                    if let (Some((request, grace)), Some(local_socket)) = (systemd_launch, current.socket()) {
+                                        io.systemd_request(current.session(), SystemdRequest::Launch { request, local_socket, grace,
+                                            desktop_revision: systemd_revision.clone() })
+                                    } else { Status::NotReady }
                                 } else if desktop {
                                     if let Some(launch) = desktop_launch.take() {
                                         let code = if launch.session != current.session() || launch.nonce != current.nonce() {
@@ -1350,6 +1487,7 @@ impl Runtime {
                                     current.nonce(),
                                     current.mode(),
                                     shelf_start.take().and_then(|(owner, selection)| (owner == current.nonce()).then_some(selection)),
+                                    termux_grace.take().and_then(|(owner, grace)| (owner == current.nonce()).then_some(grace)),
                                 )};
                                 if code == Status::Accepted {
                                     current.forward_started();
@@ -1357,8 +1495,42 @@ impl Runtime {
                                     current.fail("NOT_READY");
                                 }
                             }
-                            if current.snapshot().error.is_some() && !close {
-                                io.disconnect(current.session());
+                            if let Some(error) = current.snapshot().error && !close {
+                                if systemd { io.systemd_stop(current.session(), error); }
+                                else { io.disconnect(current.session()); }
+                            }
+                            if systemd && let Some((request, _)) = systemd_launch {
+                                let root = report.windows.iter().any(|window| {
+                                    window.parent.is_none()
+                                        && window.life == eidolon_model::window::WindowLife::Mapped
+                                        && report.gui_windows.contains(&window.window)
+                                });
+                                if root && systemd_report.is_some_and(|report| report.phase == SystemdPhase::Running) {
+                                    systemd_had_root = true;
+                                }
+                                let live_root = report.windows.iter().any(|w| w.parent.is_none()
+                                    && w.life != eidolon_model::window::WindowLife::Destroyed);
+                                if !close && systemd_had_root && !live_root && opening_window.is_none() {
+                                    io.systemd_stop(current.session(), "SYSTEMD_LAST_ROOT_CLOSED");
+                                }
+                                let shared = state.lock().unwrap_or_else(|e| e.into_inner());
+                                let sdk = shared.sdk_bindings.iter().any(|target| {
+                                    target.session == current.session() && !shared.diagnostic_sdk_bindings.contains(target)
+                                });
+                                let root_applied = root && report.windows.iter().any(|window| {
+                                    window.parent.is_none() && window.life == eidolon_model::window::WindowLife::Mapped
+                                        && report.gui_windows.contains(&window.window)
+                                        && shared.systemd_panel_applied(current.session(), window.window)
+                                });
+                                if !systemd_display_sent && root_applied && !close {
+                                    systemd_display_sent = io.systemd_request(current.session(), SystemdRequest::Displayed(request)) == Status::Accepted;
+                                }
+                                if !systemd_local_sent && systemd_terminating && current.closed() && !sdk
+                                    && !shared.panels.snapshot().iter().any(|panel| panel.target.session == current.session())
+                                    && !render.targets.iter().any(|native| native.key.session == current.session())
+                                {
+                                    systemd_local_sent = io.systemd_request(current.session(), SystemdRequest::LocalRetired(request)) == Status::Accepted;
+                                }
                             }
                             let observation = state
                                 .lock()
@@ -1396,7 +1568,7 @@ impl Runtime {
                             if !current.virtual_clock() {
                                 let windows = snapshot.windows.iter().map(|w| crate::window_slots::Window {
                                     id: w.window, app_id: w.app_id.as_deref(), life: w.life,
-                                    admissible: !desktop || snapshot.gui_windows.contains(&w.window),
+                                    admissible: !(desktop || systemd) || snapshot.gui_windows.contains(&w.window),
                                 }).collect::<Vec<_>>();
                                 let mut shared = state.lock().unwrap_or_else(|e| e.into_inner());
                                 let native = render.targets.iter().map(|t| t.key).collect::<Vec<_>>();
@@ -1649,7 +1821,7 @@ impl Runtime {
                                 app.windows
                                     .iter()
                                     .filter(|w| w.life == eidolon_model::window::WindowLife::Mapped)
-                                    .filter(|w| app.mode != Some(eidolon_model::commands::AppMode::LinuxDesktop) || app.gui_windows.contains(&w.window))
+                                    .filter(|w| !app.mode.is_some_and(|mode| mode.managed_desktop()) || app.gui_windows.contains(&w.window))
                                     .filter_map(|w| app.session.map(|session| (session, w.window)))
                             })
                             .collect();
@@ -1662,7 +1834,7 @@ impl Runtime {
                             .into_iter()
                             .flat_map(|app| {
                                 app.windows.iter()
-                                    .filter(|w| app.mode != Some(eidolon_model::commands::AppMode::LinuxDesktop) || app.gui_windows.contains(&w.window))
+                                    .filter(|w| !app.mode.is_some_and(|mode| mode.managed_desktop()) || app.gui_windows.contains(&w.window))
                                     .filter_map(|w| {
                                     render.theme_id.as_ref()?;
                                     let content = w.logical_size?;
@@ -1711,6 +1883,7 @@ impl Runtime {
                             continue;
                         }
                         state.refresh_ime(app.as_ref());
+                        state.pump_clipboard(app.as_mut());
                         if let Some(command) = state.commands.pop_front() {
                             let mut asynchronous = false;
                             let app_busy =
@@ -1732,6 +1905,7 @@ impl Runtime {
                                 | Command::CloseWindowTarget { target, .. }
                                 | Command::SetPose { target, .. }
                                 | Command::SetPoseControl { target, .. }
+                                | Command::SummonPoseControl { target, .. }
                                 | Command::ResizeLogical { target, .. }
                                 | Command::SetPhysicalSize { target, .. }
                                 | Command::SetPhysicalSizeControl { target, .. }
@@ -1895,6 +2069,90 @@ impl Runtime {
                                 // origin-bound window admission before a Launch can proceed.
                                 // I2's transport API is intentionally inaccessible to
                                 // a bare untrusted/unsynchronized Command::Launch.
+                                Command::UbuntuSystemdLaunch { session, request_id, gui_unresponsive_grace_seconds, desktop_revision, .. } => {
+                                    if ssh.session != Some(*session) { Status::Stale }
+                                    else if native_busy { Status::Busy }
+                                    else if config.paths.is_none() || ubuntu_systemd_binding.is_none()
+                                        || !ssh.systemd_chrome.as_ref().is_some_and(|report| report.phase == SystemdPhase::Available)
+                                    { Status::NotReady }
+                                    else {
+                                        let generation = eidolon_transport::linux_desktop::systemd::Generation::new().to_string();
+                                        let nonce = generation[..16].to_string();
+                                        let mode = eidolon_model::commands::AppMode::UbuntuSystemd;
+                                        systemd_launch = Some((*request_id, *gui_unresponsive_grace_seconds));
+                                        systemd_revision = desktop_revision.clone();
+                                        systemd_display_sent = false;
+                                        systemd_had_root = false;
+                                        systemd_local_sent = false;
+                                        pending_app = Some((*session, nonce.clone(), mode, false, true));
+                                        state.snapshot.app = Some(crate::session::Report {
+                                            state: "queued", session: Some(*session), nonce, mode: Some(mode),
+                                            callback_clock: "target-driven", ..Default::default()
+                                        });
+                                        Status::Accepted
+                                    }
+                                }
+                                Command::UbuntuSystemdChromeNewWindow { session, request_id, launch, .. } => {
+                                    if ssh.session != Some(*session) || systemd_launch.is_none_or(|(active, _)| active != *launch) {
+                                        Status::Stale
+                                    } else if opening_window.is_some() {
+                                        Status::Busy
+                                    } else if !state.snapshot.activity_visible || state.snapshot.xr_state != XrState::Focused
+                                        || !ssh.systemd_chrome.as_ref().is_some_and(|report| report.phase == SystemdPhase::Running
+                                            && report.app_id.as_deref() == Some(eidolon_transport::linux_desktop::systemd::CHROME_DESKTOP_ID)
+                                            && report.launch_request == Some(*launch))
+                                    {
+                                        Status::NotReady
+                                    } else if let Some(current) = app.as_mut()
+                                        .filter(|a| a.session() == *session && a.mode() == eidolon_model::commands::AppMode::UbuntuSystemd)
+                                    {
+                                        let report = current.snapshot();
+                                        let roots = report.windows.iter().filter(|window| window.parent.is_none()
+                                            && window.life == eidolon_model::window::WindowLife::Mapped
+                                            && report.gui_windows.contains(&window.window))
+                                            .map(|window| window.window).collect::<Vec<_>>();
+                                        let target = report.input.focus_window.filter(|id| roots.contains(id))
+                                            .or_else(|| state.panels.visible().iter().find(|(owner, id)|
+                                                owner == session && roots.contains(id)).map(|(_, id)| *id));
+                                        if let Some(target) = target {
+                                            match slots.reserve(*session, *request_id) {
+                                                Ok(lease) => match current.open_browser_window(target) {
+                                                    Ok(()) => {
+                                                        systemd_window = Some((lease, Instant::now() + Duration::from_secs(5), None));
+                                                        let before = report.windows.iter().map(|w| w.window).collect();
+                                                        opening_window = Some((*session, *request_id, current.nonce().into(), before));
+                                                        state.snapshot.window_launch = Some(eidolon_model::window_launch::Report {
+                                                            session: *session, request_id: *request_id,
+                                                            outcome: eidolon_model::window_launch::Outcome::Queued,
+                                                        });
+                                                        Status::Accepted
+                                                    }
+                                                    outcome => {
+                                                        slots.not_enqueued(lease);
+                                                        if matches!(outcome, Err("BUSY")) { Status::Busy } else { Status::NotReady }
+                                                    }
+                                                },
+                                                Err(status) => status,
+                                            }
+                                        } else { Status::NotReady }
+                                    } else { Status::NotReady }
+                                }
+                                Command::GuiLiveness { scene, request_id, .. } => {
+                                    if state.snapshot.scene != Some(*scene) { Status::Stale }
+                                    else if !state.snapshot.activity_visible { Status::NotReady }
+                                    else if let (Some(current), Some((launch, _))) = (app.as_ref(), systemd_launch)
+                                        && current.mode() == eidolon_model::commands::AppMode::UbuntuSystemd
+                                    {
+                                        io.systemd_request(current.session(), SystemdRequest::Liveness {
+                                            launch, scene: scene.get() as u64, sequence: request_id.get() as u64,
+                                        })
+                                    } else if let Some(current) = app.as_ref()
+                                        .filter(|current| current.mode() == eidolon_model::commands::AppMode::Foot
+                                            && !current.virtual_clock())
+                                    {
+                                        io.termux_gui_liveness(current.session(), *scene, *request_id)
+                                    } else { Status::NotReady }
+                                }
                                 Command::LinuxDesktopV3Launch { session, request_id, selection, .. } => {
                                     if native_busy || v3_pending.is_some() || v3_observer.is_some()
                                         || v3_finalizer.pending() || v3_finalizer.worker_pending()
@@ -2168,6 +2426,11 @@ impl Runtime {
                                         expected_group:*expected_group,expected_revision:*expected_revision,action:*action,
                                     },crate::window_group_owner::World {snapshot:&state.snapshot,transport:&transport,render:&render,now:clock.elapsed()})
                                 }
+                                Command::SummonPoseControl {request_id,target,controls_revision,group:Some(group),action,..} => {
+                                    let render=gl.snapshot();let transport=io.snapshot();
+                                    groups.owner.summon(*request_id,*target,*group,*action,*controls_revision,
+                                        crate::window_group_owner::World {snapshot:&state.snapshot,transport:&transport,render:&render,now:clock.elapsed()})
+                                }
                                 Command::WindowGroupApplied {target,group,revision,pose,physical_size,content_frame,..} => {
                                     let render=gl.snapshot();let transport=io.snapshot();
                                     groups.owner.applied(crate::window_group_owner::GeometryAck {
@@ -2177,6 +2440,7 @@ impl Runtime {
                                 }
                                 Command::SetPose { target, .. }
                                 | Command::SetPoseControl { target, .. }
+                                | Command::SummonPoseControl { target, .. }
                                 | Command::PoseApplied { target, .. }
                                 | Command::ResizeLogical { target, .. }
                                 | Command::SetPhysicalSize { target, .. }
@@ -2197,18 +2461,19 @@ impl Runtime {
                                             .any(|t| t.key == *target && t.frames > 0);
                                     let controls_current = match &command {
                                         Command::SetPoseControl { controls_revision, .. }
+                                        | Command::SummonPoseControl { controls_revision, .. }
                                         | Command::SetPhysicalSizeControl { controls_revision, .. } => gl.snapshot().theme_revision == *controls_revision,
                                         _ => true,
                                     };
                                     let controls_ready =
-                                        !matches!(&command, Command::SetPoseControl { .. } | Command::SetPhysicalSizeControl { .. })
+                                        !matches!(&command, Command::SetPoseControl { .. } | Command::SetPhysicalSizeControl { .. } | Command::SummonPoseControl { .. })
                                             || state.snapshot.activity_visible
                                                 && state.snapshot.xr_state == XrState::Focused
                                                 && state.render_visibility.iter().all(|v| *v);
                                     if !live || !controls_current {
                                         Status::Stale
                                     } else if groups.owner.blocks_geometry(*target) && matches!(&command,
-                                        Command::SetPose {..} | Command::SetPoseControl {..} | Command::ResizeLogical {..}
+                                        Command::SetPose {..} | Command::SetPoseControl {..} | Command::SummonPoseControl {..} | Command::ResizeLogical {..}
                                         | Command::SetPhysicalSize {..} | Command::SetPhysicalSizeControl {..}) {
                                         Status::Busy
                                     } else if !controls_ready {
@@ -2228,6 +2493,20 @@ impl Runtime {
                                                 *request_id,
                                                 *pose,
                                             ),
+                                            Command::SummonPoseControl { request_id, action, .. } => {
+                                                use eidolon_model::workspace::SummonPoseAction;
+                                                let pointer = &current.snapshot().input.pointer;
+                                                if pointer.pressed != 0 || pointer.popup_grab {
+                                                    Err("BUSY")
+                                                } else { match action {
+                                                    SummonPoseAction::Move { pose } =>
+                                                        state.workspace.summon_poses(*request_id, &[(*target, *pose)]),
+                                                    SummonPoseAction::Return =>
+                                                        state.workspace.return_summoned_poses(*request_id, &[*target]),
+                                                    SummonPoseAction::Keep =>
+                                                        state.workspace.keep_summoned_pose(*target),
+                                                }}
+                                            }
                                             Command::PoseApplied {
                                                 pose_command, pose, ..
                                             } => {
@@ -2275,6 +2554,9 @@ impl Runtime {
                                             && matches!(
                                                 command,
                                                 Command::SetPose { .. }
+                                                    | Command::SummonPoseControl {
+                                                        action: eidolon_model::workspace::SummonPoseAction::Keep, ..
+                                                    }
                                                     | Command::ResizeLogical { .. }
                                                     | Command::SetPhysicalSize { .. }
                                                     | Command::SetPhysicalSizeControl { .. }
@@ -2288,7 +2570,7 @@ impl Runtime {
                                             Ok(()) => Status::Accepted,
                                             Err("STALE") => Status::Stale,
                                             Err("INVALID_ARGUMENT") => Status::InvalidArgument,
-                                            Err("RESOURCE_LIMIT") => Status::Busy,
+                                            Err("RESOURCE_LIMIT" | "BUSY") => Status::Busy,
                                             Err(_) => Status::NotReady,
                                         }
                                     } else {
@@ -2522,7 +2804,7 @@ impl Runtime {
                                         .forward_probe
                                         .as_ref()
                                         .is_none_or(|r| matches!(r.state, "pass" | "fail"));
-                                    if *mode == eidolon_model::commands::AppMode::LinuxDesktop || mode.linux_gtk_case().is_some() || (virtual_clock && !cfg!(debug_assertions))
+                                    if mode.managed_desktop() || mode.linux_gtk_case().is_some() || (virtual_clock && !cfg!(debug_assertions))
                                         || config.paths.is_none()
                                         || (!virtual_clock
                                             && *mode != eidolon_model::commands::AppMode::Foot
@@ -2557,6 +2839,15 @@ impl Runtime {
                                         shelf_start = match &command {
                                             Command::StartApp { selection: Some(choice), .. } =>
                                                 Some((nonce.clone(), choice.clone())),
+                                            _ => None,
+                                        };
+                                        termux_grace = match &command {
+                                            Command::StartApp { gui_unresponsive_grace_seconds, .. }
+                                                if *mode == eidolon_model::commands::AppMode::Foot =>
+                                            {
+                                                Some((nonce.clone(), gui_unresponsive_grace_seconds
+                                                    .unwrap_or(config.gui_unresponsive_grace_seconds)))
+                                            }
                                             _ => None,
                                         };
                                         pending_app =
@@ -2766,6 +3057,13 @@ impl Runtime {
                                         Status::Busy
                                     } else if profile_id == "remote-linux" {
                                         if let (Some(profile), Some(binding), Some(paths)) = (
+                                            desktop_profile.as_ref(), ubuntu_systemd_binding.as_ref(), config.paths.as_ref()
+                                        ) {
+                                            io.connect_ubuntu_systemd(
+                                                profile.clone(), binding.clone(),
+                                                std::path::Path::new(&paths.files_dir), *request_id,
+                                            )
+                                        } else if let (Some(profile), Some(binding), Some(paths)) = (
                                             desktop_profile.as_ref(), desktop_v3_binding.as_ref(), config.paths.as_ref()
                                         ) {
                                             io.connect_linux_desktop_v3(
@@ -2883,6 +3181,7 @@ impl Runtime {
                                     if state.snapshot.scene.is_some_and(|old| *scene <= old) {
                                         Status::Stale
                                     } else {
+                                        io.clear_gui_liveness();
                                         state.snapshot.scene = Some(*scene);
                                         state.workspace.scene(Some(*scene));
                                         Status::Accepted
@@ -2900,6 +3199,7 @@ impl Runtime {
                                     if expected_scene.is_some_and(|scene| state.snapshot.scene != Some(scene)) {
                                         Status::Stale
                                     } else {
+                                        if !visible { io.clear_gui_liveness(); }
                                         state.snapshot.activity_visible = *visible;
                                         Status::Accepted
                                     }
@@ -2908,6 +3208,7 @@ impl Runtime {
                                 Command::RegisterSdkBinding { .. }
                                 | Command::SetInitialDialogPose { .. }
                                 | Command::SdkBindingEvidence { .. }
+                                | Command::SurfaceDetachObserved { .. }
                                 | Command::SceneClosing { .. }
                                 | Command::ReleaseSdkBinding { .. } => unreachable!(
                                     "SDK ownership is handled before the command queue"
@@ -3059,6 +3360,7 @@ impl Runtime {
                 state.snapshot.input_resets += 1;
                 state.snapshot.commands_cancelled += state.commands.len() as u64;
                 state.commands.clear();
+                state.clipboard_request = None;
                 state.ime_ui = None;
                 state.snapshot.state = RuntimeState::Stopped;
                 state.shutdown.finish(Instant::now());
@@ -3090,6 +3392,39 @@ impl Runtime {
     fn lock(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
     }
+    pub fn clipboard_focus_current(&self, focus: ClipboardFocus) -> bool {
+        self.lock().clipboard_focus_current(focus)
+    }
+
+    pub fn clipboard_scene_current(&self, scene: eidolon_model::ids::SceneEpoch) -> bool {
+        let state = self.lock();
+        state.snapshot.state == RuntimeState::Ready
+            && state.snapshot.scene == Some(scene)
+            && state.snapshot.activity_visible
+            && state.snapshot.xr_state == XrState::Focused
+            && state.render_visibility.iter().all(|v| *v)
+    }
+
+    pub fn request_clipboard(
+        &self,
+        operation: ClipboardOperation,
+    ) -> Result<ClipboardResponse, Status> {
+        let mut state = self.lock();
+        if state.clipboard_request.is_some() {
+            return Err(Status::Busy);
+        }
+        if !state.clipboard_focus_current(operation.focus()) {
+            return Err(Status::Stale);
+        }
+        if state.snapshot.state != RuntimeState::Ready {
+            return Err(Status::NotReady);
+        }
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        state.clipboard_request = Some(ClipboardRequest { operation, reply });
+        self.worker.thread().unpark();
+        Ok(response)
+    }
+
     pub fn command(&self, command: Command) -> Status {
         if matches!(
             command,
@@ -3109,6 +3444,14 @@ impl Runtime {
             self.worker.thread().unpark();
         }
         let mut state = self.lock();
+        if let Command::SurfaceDetachObserved { target, .. } = &command {
+            let code = self.render.observe_sdk_detach(*target);
+            if code == Status::Accepted {
+                state.snapshot.commands_accepted += 1;
+                state.snapshot.commands_processed += 1;
+            }
+            return code;
+        }
         if let Command::SetInitialDialogPose {
             request_id,
             target,
@@ -3127,6 +3470,11 @@ impl Runtime {
                             && state.v3_retirement.as_ref().is_some_and(|owner| {
                                 !owner.is_sealed() && owner.owns_target(*target, *create_command)
                             })
+                    }
+                    Some(eidolon_model::commands::AppMode::UbuntuSystemd) => {
+                        state.v3_retirement.is_none()
+                            && app.gui_windows.contains(&target.window)
+                            && parent.is_none_or(|id| app.gui_windows.contains(&id))
                     }
                     Some(eidolon_model::commands::AppMode::Foot) => state.v3_retirement.is_none(),
                     _ => false,
@@ -3396,6 +3744,7 @@ impl Runtime {
         // BUSYでも非表示の安全効果を先に適用。可視方向は受付成功時だけ更新する。
         match &command {
             Command::SetActivityState { visible: false, .. } => {
+                state.workspace.clear_summoned_poses();
                 state.snapshot.activity_visible = false;
                 state.render_visibility[0] = false;
                 self.render.set_visible(false);
@@ -3404,6 +3753,7 @@ impl Runtime {
                 state: xr @ (XrState::Idle | XrState::Visible),
                 ..
             } => {
+                state.workspace.clear_summoned_poses();
                 state.snapshot.xr_state = *xr;
                 if *xr == XrState::Idle {
                     state.render_visibility[1] = false;
@@ -3887,7 +4237,13 @@ impl Runtime {
         if state.snapshot.scene != Some(key.scene) {
             return Status::Stale;
         }
-        self.render.attach(key, window, width, height)
+        self.render.attach_for_sdk(
+            key,
+            window,
+            width,
+            height,
+            eidolon_render::RenderMode::Diagnostic,
+        )
     }
     pub fn attach_window_surface(
         &self,
@@ -3932,7 +4288,13 @@ impl Runtime {
         {
             return Status::NotReady;
         }
-        self.render.attach_window(key, window, width, height)
+        self.render.attach_for_sdk(
+            key,
+            window,
+            width,
+            height,
+            eidolon_render::RenderMode::Windows,
+        )
     }
     pub fn provide_credential(
         &self,
@@ -4414,6 +4776,12 @@ mod tests {
         assert_eq!(runtime.command(release_sdk(app)), Status::Stale);
         assert_eq!(runtime.snapshot().app_sdk_bindings, 0);
         assert_eq!(runtime.snapshot().shutdown.sdk_bindings, 1);
+        let observe_detach = || Command::SurfaceDetachObserved {
+            schema: 1,
+            request_id: CommandSeq::new(14).unwrap(),
+            target: diagnostic,
+        };
+        assert_eq!(runtime.command(observe_detach()), Status::NotReady);
         // native surfaceの退役後もSDK ownerKeyは残るが、通常接続を妨げない。
         assert_eq!(
             completed(
@@ -4426,7 +4794,12 @@ mod tests {
             ),
             Status::Accepted
         );
-        wait(&runtime, |r| r.snapshot().render.targets.is_empty());
+        wait(&runtime, |r| {
+            r.snapshot().render.sdk_detached == [diagnostic]
+        });
+        assert_eq!(runtime.command(observe_detach()), Status::Accepted);
+        assert!(runtime.snapshot().render.sdk_detached.is_empty());
+        assert_eq!(runtime.command(observe_detach()), Status::Stale);
         assert_eq!(
             completed(&runtime, connect_missing_profile(13)),
             Status::NotReady
