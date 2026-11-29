@@ -67,7 +67,7 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
                 Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(selected.label, style = MaterialTheme.typography.titleLarge)
                     if (preview) {
-                        Text("手の甲か手のひらを上に。水色の輪の少し上で反対の人差し指を止め、黄色の輪の中に小さな輪が出たら触れてください。白で離し、緑なら成功です。")
+                        Text("手の甲か手のひらを上に。反対の人差し指を水色の輪に入れると黄色に、横か上へ出すと緑になり、選択できます。")
                         val tracking = launcher.tracking.value
                         Text(when {
                             tracking.busy -> "別の操作中です。指を離してください。"

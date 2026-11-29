@@ -58,14 +58,9 @@ object WindowControlMeshes {
         val dark = indices.size
         band(.78f, .95f)
         band(.64f, .71f, 2)
-        when (ink) {
-            HandTapInk.ARMED -> band(.25f, .34f)
-            HandTapInk.CONTACT -> band(0f, .45f)
-            HandTapInk.SUCCESS -> {
-                band(.30f, .42f)
-                band(0f, .17f)
-            }
-            else -> Unit
+        if (ink == HandTapInk.SUCCESS) {
+            band(.30f, .42f)
+            band(0f, .17f)
         }
         val count = vertices.size / 3
         return SceneMesh.meshWithMaterials(vertices.toFloatArray(), FloatArray(count * 3) { if (it % 3 == 1) 1f else 0f },

@@ -136,7 +136,7 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         pair: WristHandTracking.Pair?,
         now: Long,
         busy: Boolean,
-        guide: (WristSide, HandTapReading, HandTapStage) -> Unit,
+        guide: (WristSide, HandTapReading, HandTapStage, Int?) -> Unit,
         launch: (HandTapSlot) -> Unit,
     ): Boolean {
         if (!needsTracking) return false
@@ -147,28 +147,33 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
             left?.surface != null, left?.tip != null, right?.surface != null, right?.tip != null, paused,
         )
         observation(now, status)
-        val onLeft = HandTapSample.read(WristSide.LEFT, left?.surface, right?.tip)
-        val onRight = HandTapSample.read(WristSide.RIGHT, right?.surface, left?.tip)
-        val ambiguous = onLeft.sample != null && onRight.sample != null
-        val hit = if (paused || ambiguous) null else onLeft.sample ?: onRight.sample
-        detected.value = hit?.slot
-        val tap = recognizer.sample(now, hit)
-        fun stage(side: WristSide, reading: HandTapReading) = when {
-            paused -> HandTapStage.PAUSED
-            ambiguous -> HandTapStage.AMBIGUOUS
-            tap?.side == side -> HandTapStage.CONFIRMED
-            hit?.slot?.side == side -> recognizer.stage
-            else -> reading.stage
+        fun show(slot: HandTapSlot) = previewing.value || slot in assignments
+        val readings = HandTapHands(
+            HandTapReading.read(WristSide.LEFT, left?.surface, right?.tip, ::show),
+            HandTapReading.read(WristSide.RIGHT, right?.surface, left?.tip, ::show),
+        )
+        val exited = recognizer.update(now, readings, paused)
+        val selected = exited ?: recognizer.inside
+        detected.value = selected?.slot
+        fun showHand(side: WristSide): HandTapStage {
+            val pad = selected?.takeIf { it.slot.side == side }
+            val reading = readings[side]
+            val stage = when {
+                paused -> HandTapStage.PAUSED
+                recognizer.ambiguous -> HandTapStage.AMBIGUOUS
+                pad == null -> reading.stage
+                exited != null -> HandTapStage.CONFIRMED
+                else -> HandTapStage.INSIDE
+            }
+            guide(side, reading, stage, pad?.index)
+            return stage
         }
-        val progress = HandTapProgress(stage(WristSide.LEFT, onLeft), stage(WristSide.RIGHT, onRight))
-        observeProgress(now, progress)
-        guide(WristSide.LEFT, onLeft, progress.left)
-        guide(WristSide.RIGHT, onRight, progress.right)
-        if (tap != null) {
-            if (editing) confirmed.value = tap
-            else if (enabled.value) launch(tap)
+        observeProgress(now, HandTapProgress(showHand(WristSide.LEFT), showHand(WristSide.RIGHT)))
+        if (exited != null) {
+            if (editing) confirmed.value = exited.slot
+            else if (enabled.value) launch(exited.slot)
         }
-        return tap != null || hit?.let(recognizer::owns) == true
+        return selected != null
     }
 }
 

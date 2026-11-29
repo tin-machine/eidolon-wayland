@@ -714,8 +714,8 @@ internal class SpatialLauncher(
             busy = movingShelf.value || placement.value != null || press.held || handDragOrigin != null ||
                 handPinching || NativeSessionHost.isLayoutEditing() || TerminalImeController.activeState.value ||
                 NativeSessionHost.appDialog.value != null,
-            guide = { side, reading, stage ->
-                handTapGuide.draw(side, reading, stage, now) { slot -> handTap.previewing.value || slot in handTap.assignments }
+            guide = { side, reading, stage, selectedIndex ->
+                handTapGuide.draw(side, reading, stage, now, selectedIndex)
             },
             launch = ::launchHandTap,
         )

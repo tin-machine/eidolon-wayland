@@ -13,7 +13,7 @@ import com.meta.spatial.toolkit.Visible
 
 internal enum class HandTapInk(val color: Int) {
     MUTED(0xff9caaba.toInt()), READY(0xff50dbe8.toInt()), HOVER(0xffffd166.toInt()),
-    ARMED(0xffffb329.toInt()), CONTACT(0xffffffff.toInt()), SUCCESS(0xff65f395.toInt());
+    SUCCESS(0xff65f395.toInt());
 
     val uri = Uri.parse("mesh://eidolon-hand-pad-${name.lowercase()}")
 }
@@ -30,7 +30,7 @@ internal class HandTapGuide : AutoCloseable {
     private var allocated = false
 
     fun draw(
-        side: WristSide, reading: HandTapReading, stage: HandTapStage, now: Long, show: (HandTapSlot) -> Boolean,
+        side: WristSide, reading: HandTapReading, stage: HandTapStage, now: Long, selectedIndex: Int?,
     ) {
         val hand = markers.getValue(side)
         val targets = reading.targets
@@ -40,10 +40,9 @@ internal class HandTapGuide : AutoCloseable {
             // Shortest rotation from mesh +Y to the upward-facing side of the hand.
             val rotation = Quaternion(1f + n.y, n.z, 0f, -n.x).normalize()
             for (pad in targets.pads) {
-                if (!show(pad.slot)) continue
                 val i = pad.index
                 drawn = drawn or (1 shl i)
-                val selected = reading.padIndex == i
+                val selected = selectedIndex == i
                 val previous = hand[i]
                 val until = when {
                     selected && stage == HandTapStage.CONFIRMED -> now + 600L
@@ -52,11 +51,9 @@ internal class HandTapGuide : AutoCloseable {
                 }
                 val ink = when {
                     stage in mutedStages -> HandTapInk.MUTED
+                    selected && stage == HandTapStage.INSIDE -> HandTapInk.HOVER
                     now < until -> HandTapInk.SUCCESS
-                    !selected -> HandTapInk.READY
-                    stage == HandTapStage.CONTACT -> HandTapInk.CONTACT
-                    stage == HandTapStage.ARMED -> HandTapInk.ARMED
-                    else -> HandTapInk.HOVER
+                    else -> HandTapInk.READY
                 }
                 // Lift the ink 2 mm off the tracked skin so the hand surface does not clip the rim.
                 val center = pad.skin + n * .002f

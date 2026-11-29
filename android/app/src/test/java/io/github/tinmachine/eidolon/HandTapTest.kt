@@ -17,161 +17,160 @@ class HandTapTest {
             HandTapPoint(.018f, 0f, .07f)).map { HandTapJoint(it, .008f) },
     )
 
-    @Test fun bothHandsHaveFourDistinctSlotsWithASeparatePalmAndFingerRegion() {
+    private val away = HandTapPoint(-.12f, .045f, 0f)
+    private val above = HandTapPoint(0f, .16f, 0f)
+    private val middle = HandTapPoint(0f, .045f, 0f)
+    private val untracked = HandTapReading.read(WristSide.RIGHT, null, null)
+
+    private fun read(point: HandTapPoint?, surface: HandTapSurface = hand, side: WristSide = WristSide.LEFT) =
+        HandTapReading.read(side, surface, point?.let { HandTapJoint(it, .006f) })
+
+    private fun frame(point: HandTapPoint?, surface: HandTapSurface = hand, side: WristSide = WristSide.LEFT): HandTapHands {
+        val reading = read(point, surface, side)
+        return if (side.left) HandTapHands(reading, untracked) else HandTapHands(untracked, reading)
+    }
+
+    @Test fun sharedPadDiametersAreDoubledIncludingFallbackAndLimits() {
+        fun central(surface: HandTapSurface) = HandTapTargets.from(WristSide.RIGHT, surface).pads.first().radius * 2f
+        assertEquals(.112f, central(hand), .00001f)
+        assertEquals(.096f, central(hand.copy(middleBase = null)), .00001f)
+        assertEquals(.072f, central(hand.copy(middleBase = middle * 0f)), .00001f)
+        assertEquals(.132f, central(hand.copy(middleBase = above)), .00001f)
+        val pads = HandTapTargets.from(WristSide.RIGHT, hand).pads
+        assertEquals(listOf(0, 1, 2, 3), pads.map { it.index })
+        pads.drop(1).forEach { assertEquals(.072f, it.radius * 2f, .00001f) }
+    }
+
+    @Test fun allEightSlotsSelectWhenTheFingerPassesThroughWithoutWaitingOrTouching() {
         val keys = mutableSetOf<String>()
         for (side in WristSide.entries) for (face in HandTapFace.entries) for (region in HandTapRegion.entries) {
+            val surface = hand.copy(palmNormal = if (face == HandTapFace.PALM) up else up * -1f)
             val z = if (region == HandTapRegion.CENTER) 0f else .082f
-            val normal = if (face == HandTapFace.PALM) up else up * -1f
-            val sample = at(side, hand.copy(palmNormal = normal), HandTapPoint(0f, .013f, z))
+            val outside = HandTapPoint(0f, .16f, z)
+            val inside = HandTapPoint(0f, .045f, z)
+            val recognizer = HandTapRecognizer()
+            assertNull(recognizer.update(0, frame(outside, surface, side)))
+            assertNull(recognizer.update(25, frame(inside, surface, side)))
             val expected = HandTapSlot(side, face, region)
-            assertEquals(expected, sample?.slot)
+            assertEquals(expected, recognizer.inside?.slot)
+            assertEquals(expected, recognizer.update(50, frame(outside, surface, side))?.slot)
+            assertNull(recognizer.inside)
+            assertNull(recognizer.update(75, frame(outside, surface, side)))
             assertTrue(keys.add(expected.key))
         }
         assertEquals(8, keys.size)
-        assertNull(at(center.side, hand.copy(palmNormal = HandTapPoint(1f, 0f, 0f)),
-            HandTapPoint(0f, .01f, 0f)))
-        assertNull(at(center.side, hand, HandTapPoint(0f, .01f, .045f)))
-        assertNull(at(center.side, hand, HandTapPoint(0f, -.05f, 0f)))
     }
 
-    @Test fun aTrackedPalmWorksEvenWithMissingFingerAndWristJoints() {
-        val partial = hand.copy(wrist = null, middleBase = null, fingers = emptyList())
-        assertEquals(center, at(center.side, partial, HandTapPoint(0f, .013f, 0f))?.slot)
-        assertNull(at(center.side, partial, HandTapPoint(0f, .013f, .082f)))
-        val remainingFinger = hand.copy(fingers = listOf(hand.fingers[1]))
-        assertEquals(finger, at(center.side, remainingFinger, HandTapPoint(0f, .013f, .082f))?.slot)
-    }
-
-    private fun at(side: WristSide, surface: HandTapSurface, tip: HandTapPoint) =
-        HandTapSample.read(side, surface, HandTapJoint(tip, .006f)).sample
-
-    @Test fun thickPalmsAreComparedAtTheSkinOnBothHands() {
-        for (side in WristSide.entries) {
-            val surface = hand.copy(palm = hand.palm.copy(radius = .025f))
-            val tip = HandTapJoint(HandTapPoint(0f, .035f, 0f), .008f)
-            val reading = HandTapSample.read(side, surface, tip)
-            assertEquals(side, reading.sample?.slot?.side)
-            assertEquals(.002f, checkNotNull(reading.sample).depth, .00001f)
-        }
-    }
-
-    @Test fun tappingATiltedSurfaceMeasuresMotionAlongItsNormal() {
+    @Test fun sidewaysExitConfirmsExactlyOnceAndHoldingInsideHasNoDeadline() {
         val recognizer = HandTapRecognizer()
-        val normal = HandTapPoint(.70f, .7141428f, 0f)
-        val tangent = HandTapPoint(-normal.y, normal.x, 0f)
-        fun sample(gap: Float, tangentOffset: Float) = HandTapSample(
-            center.copy(side = WristSide.RIGHT), gap,
-            normal * gap - tangent * tangentOffset, normal,
-        )
-        for (t in listOf(0L, 70L, 140L, 210L)) {
-            assertNull(recognizer.sample(t, sample(.040f, 0f)))
-        }
-        // A diagonal approach and retreat can each have almost zero change in world Y.
-        assertNull(recognizer.sample(245L, sample(.004f, -.037f)))
-        assertEquals(HandTapStage.CONTACT, recognizer.stage)
-        assertEquals(WristSide.RIGHT, recognizer.sample(310L, sample(.030f, -.010f))?.side)
+        recognizer.update(0, frame(away))
+        for (t in 25L..1025L step 25L) assertNull(recognizer.update(t, frame(middle)))
+        assertEquals(center, recognizer.update(1050, frame(away))?.slot)
+        assertNull(recognizer.update(1075, frame(away)))
+        recognizer.update(1100, frame(middle))
+        assertEquals(center, recognizer.update(1125, frame(away))?.slot)
     }
 
-    @Test fun recognitionExplainsWhereTheCandidateWasRejected() {
-        val tap = HandTapJoint(HandTapPoint(0f, .045f, 0f), .006f)
-        assertEquals(HandTapStage.TRACKING, HandTapSample.read(center.side, hand, null).stage)
-        assertEquals(HandTapStage.TILT, HandTapSample.read(center.side,
-            hand.copy(palmNormal = HandTapPoint(1f, 0f, 0f)), tap).stage)
-        assertEquals(HandTapStage.AIM, HandTapSample.read(center.side, hand,
-            tap.copy(center = HandTapPoint(.1f, .045f, 0f))).stage)
-        assertEquals(HandTapStage.DEPTH, HandTapSample.read(center.side, hand,
-            tap.copy(center = HandTapPoint(0f, .2f, 0f))).stage)
+    @Test fun lossPauseFaceChangeAndFrameGapsCannotMasqueradeAsAnExit() {
+        fun interrupted(next: HandTapHands, gap: Long = 25, paused: Boolean = false) {
+            val recognizer = HandTapRecognizer()
+            recognizer.update(0, frame(away))
+            recognizer.update(25, frame(middle))
+            assertEquals(center, recognizer.inside?.slot)
+            assertNull(recognizer.update(25 + gap, next, paused))
+            assertNull(recognizer.inside)
+            assertNull(recognizer.update(50 + gap, frame(away)))
+        }
+        interrupted(frame(null))
+        interrupted(frame(away, hand.copy(palmNormal = HandTapPoint(1f, 0f, 0f))))
+        interrupted(frame(away, hand.copy(palmNormal = up * -1f)))
+        interrupted(frame(away), paused = true)
+        interrupted(frame(away), gap = 151)
+        val recognizer = HandTapRecognizer()
+        recognizer.update(0, frame(middle))
+        assertNull(recognizer.update(25, frame(away)))
+        recognizer.update(50, frame(middle))
+        recognizer.update(75, frame(null))
+        recognizer.update(100, frame(middle))
+        assertNull(recognizer.update(125, frame(away)))
     }
 
-    @Test fun everyVisiblePadHasTheSameCenterRadiusAndFaceAsTheTouchDetector() {
-        for (side in WristSide.entries) for (face in HandTapFace.entries) {
-            val normal = HandTapPoint(.6f, .8f, 0f)
-            val surface = hand.copy(palmNormal = if (face == HandTapFace.PALM) normal else normal * -1f)
-            val targets = checkNotNull(HandTapSample.read(side, surface, null).targets)
-            assertEquals(listOf(0, 1, 2, 3), targets.pads.map { it.index })
-            for (pad in targets.pads) {
-                val joint = if (pad.index == 0) hand.palm else checkNotNull(hand.fingers[pad.index - 1])
-                assertEquals(joint.radius, (pad.skin - joint.center).dot(normal), .00001f)
-                val tip = HandTapJoint(pad.skin + normal * .006f, .006f)
-                val hit = HandTapSample.read(side, surface, tip)
-                assertEquals(HandTapSlot(side, face, pad.slot.region), hit.sample?.slot)
-                assertEquals(pad.index, hit.padIndex)
-                assertEquals(0f, checkNotNull(hit.sample).depth, .00001f)
-            }
-            val pad = targets.pads.first()
-            fun atOffset(offset: Float) = HandTapSample.read(side, surface, HandTapJoint(
-                pad.skin + normal * .006f + HandTapPoint(0f, 0f, -offset), .006f))
-            assertEquals(pad.index, atOffset(pad.radius - .0001f).padIndex)
-            assertNull(atOffset(pad.radius + .0001f).padIndex)
-        }
+    @Test fun aFingerPadKeepsOwnershipInOverlapAndItsDisappearanceCancels() {
+        val recognizer = HandTapRecognizer()
+        val fingerCenter = HandTapPoint(0f, .045f, .082f)
+        val overlap = HandTapPoint(0f, .045f, .05f)
+        recognizer.update(0, frame(above))
+        recognizer.update(25, frame(fingerCenter))
+        assertEquals(2, recognizer.inside?.index)
+        assertNull(recognizer.update(50, frame(overlap)))
+        assertEquals(2, recognizer.inside?.index)
+        val exit = recognizer.update(75, frame(middle))
+        assertEquals(2, exit?.index)
+        assertEquals(finger, exit?.slot)
+        assertNull(recognizer.update(100, frame(away)))
+        recognizer.update(125, frame(fingerCenter))
+        val lost = hand.copy(fingers = listOf(hand.fingers[0], null, hand.fingers[2]))
+        assertNull(recognizer.update(150, frame(fingerCenter, lost)))
+        assertNull(recognizer.inside)
+        assertNull(recognizer.update(175, frame(away)))
+    }
+
+    @Test fun movingOnlyTheHandUnderAStationaryFingerDoesNotSelect() {
+        val partial = hand.copy(wrist = null, middleBase = null, fingers = emptyList())
+        val moved = partial.copy(palm = hand.palm.copy(center = HandTapPoint(-.12f, 0f, 0f)))
+        val recognizer = HandTapRecognizer()
+        recognizer.update(0, frame(away, partial))
+        recognizer.update(25, frame(away, moved))
+        assertNull(recognizer.inside)
+        assertNull(recognizer.update(50, frame(away, partial)))
+        recognizer.update(75, frame(middle, partial))
+        assertEquals(center, recognizer.inside?.slot)
+        assertNull(recognizer.update(100, frame(middle, moved)))
+    }
+
+    @Test fun simultaneousEntriesOnBothHandsDoNotSelectEither() {
+        val recognizer = HandTapRecognizer()
+        fun both(p: HandTapPoint) = HandTapHands(read(p), read(p, side = WristSide.RIGHT))
+        recognizer.update(0, both(away))
+        assertNull(recognizer.update(25, both(middle)))
+        assertTrue(recognizer.ambiguous)
+        assertNull(recognizer.inside)
+        assertNull(recognizer.update(50, both(away)))
+    }
+
+    @Test fun drawnRadiusAndDepthUseTheSameTrackedSkinOnATiltedSurface() {
+        val normal = HandTapPoint(.6f, .8f, 0f)
+        val surface = hand.copy(palmNormal = normal, palm = hand.palm.copy(radius = .025f))
+        val pad = HandTapTargets.from(WristSide.RIGHT, surface).pads.first()
+        assertEquals(.025f, (pad.skin - surface.palm.center).dot(normal), .00001f)
+        fun at(edge: Float, depth: Float) = read(pad.skin + normal * (depth + .006f) + HandTapPoint(0f, 0f, -edge),
+            surface, WristSide.RIGHT)
+        assertTrue(at(pad.radius - .0001f, .089f).contains(pad))
+        assertFalse(at(pad.radius + .0001f, .089f).contains(pad))
+        assertEquals(HandTapStage.DEPTH, at(0f, .091f).stage)
+        assertFalse(at(0f, -.023f).contains(pad))
+    }
+
+    @Test fun hiddenUnassignedPadsCannotInterceptAnOverlappingVisiblePad() {
+        val recognizer = HandTapRecognizer()
+        fun enabled(p: HandTapPoint) = HandTapHands(
+            HandTapReading.read(WristSide.LEFT, hand, HandTapJoint(p, .006f)) { it == center }, untracked)
+        val overlap = HandTapPoint(0f, .045f, .05f)
+        val reading = enabled(overlap)
+        assertEquals(listOf(0), reading.left.targets?.pads?.map { it.index })
+        recognizer.update(0, enabled(above))
+        recognizer.update(25, reading)
+        assertEquals(center, recognizer.update(50, enabled(above))?.slot)
     }
 
     @Test fun missingJointsRemoveOnlyTheirOwnGuideAndMissingSurfaceRemovesAll() {
         val surface = hand.copy(fingers = listOf(null, hand.fingers[1], null))
-        val reading = HandTapSample.read(WristSide.RIGHT, surface, null)
+        val reading = read(null, surface, WristSide.RIGHT)
         assertEquals(HandTapStage.TRACKING, reading.stage)
         assertEquals(listOf(0, 2), reading.targets?.pads?.map { it.index })
-        assertNull(HandTapSample.read(WristSide.RIGHT, null, hand.palm).targets)
+        assertNull(untracked.targets)
         val curled = hand.copy(fingers = listOf(hand.palm, null, null))
         assertEquals(listOf(0), HandTapTargets.from(WristSide.RIGHT, curled).pads.map { it.index })
-    }
-
-    private fun hit(slot: HandTapSlot, depth: Float, tipHeight: Float = depth) =
-        HandTapSample(slot, depth - .018f, HandTapPoint(0f, tipHeight, 0f), up)
-
-    private fun arm(recognizer: HandTapRecognizer) {
-        for (time in listOf(0L, 70L, 140L, 210L)) {
-            assertNull(recognizer.sample(time, hit(center, .07f)))
-        }
-    }
-
-    @Test fun onlyReleaseAfterTrackedContactEmitsAndHoldingCannotRepeat() {
-        val recognizer = HandTapRecognizer()
-        arm(recognizer)
-        assertTrue(recognizer.owns(hit(center, .036f)))
-        assertFalse(recognizer.owns(hit(finger, .036f)))
-        assertNull(recognizer.sample(245L, hit(center, .013f)))
-        assertNull(recognizer.sample(300L, hit(center, .012f)))
-        assertNull(recognizer.sample(355L, hit(center, .021f)))
-        assertEquals(center, recognizer.sample(405L, hit(center, .047f)))
-        assertNull(recognizer.sample(455L, hit(center, .013f)))
-        assertNull(recognizer.sample(505L, hit(center, .048f)))
-    }
-
-    @Test fun trackingLossGapOrMovingToAnotherSlotDoesNotCountAsRelease() {
-        val recognizer = HandTapRecognizer()
-        val cancellation = listOf(null, hit(finger, .04f), hit(center.copy(face = HandTapFace.BACK), .04f))
-        for (sample in cancellation) {
-            recognizer.reset()
-            arm(recognizer)
-            assertNull(recognizer.sample(250L, hit(center, .01f)))
-            assertNull(recognizer.sample(315L, sample))
-            assertNull(recognizer.sample(370L, hit(center, .041f)))
-        }
-        recognizer.reset()
-        arm(recognizer)
-        assertNull(recognizer.sample(255L, hit(center, .01f)))
-        assertNull(recognizer.sample(435L, hit(center, .045f)))
-    }
-
-    @Test fun handTurnTouchWithoutApproachAndLongHoldNeverLaunch() {
-        val recognizer = HandTapRecognizer()
-        for (time in listOf(0L, 75L, 150L, 225L)) {
-            assertNull(recognizer.sample(time, hit(center.copy(face = HandTapFace.BACK), .01f)))
-        }
-        assertNull(recognizer.sample(300L, hit(center, .047f)))
-        recognizer.reset()
-        arm(recognizer)
-        for (time in 250L..950L step 70) assertNull(recognizer.sample(time, hit(center, .01f)))
-        assertNull(recognizer.sample(1000L, hit(center, .06f)))
-    }
-
-    @Test fun movingTheSupportingHandAloneCannotTriggerATap() {
-        val recognizer = HandTapRecognizer()
-        arm(recognizer)
-        assertNull(recognizer.sample(260L, hit(center, .012f, tipHeight = .07f)))
-        assertNull(recognizer.sample(325L, hit(center, .015f, tipHeight = .07f)))
-        assertNull(recognizer.sample(390L, hit(center, .05f, tipHeight = .07f)))
     }
 
     @Test fun assignmentRetainsStableDesktopIdentityAndHost() {

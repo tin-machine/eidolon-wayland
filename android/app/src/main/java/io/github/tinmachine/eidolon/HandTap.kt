@@ -45,19 +45,24 @@ internal enum class HandTapStage(val label: String) {
     AIM("指先を指側か中央に合わせる"),
     DEPTH("指先を手の上に近づける"),
     AMBIGUOUS("片方の手を操作面にする"),
-    APPROACH("指先を少し離して一瞬止める"),
-    ARMED("指先で触れる"),
-    CONTACT("指先を離す"),
+    START_OUTSIDE("一度指先を輪の外へ"),
+    INSIDE("指先を輪の外へ出すと選択"),
     CONFIRMED("タップを確認"),
 }
 
 internal data class HandTapPad(
     val index: Int, val slot: HandTapSlot, val skin: HandTapPoint, val radius: Float,
-)
+) {
+    fun contains(tip: HandTapJoint, normal: HandTapPoint): Boolean {
+        val delta = tip.center - skin
+        val gap = delta.dot(normal) - tip.skinRadius(.006f)
+        return gap in -0.022f..0.090f && delta.planarLength(normal) <= radius
+    }
+}
 
 internal data class HandTapTargets(val normal: HandTapPoint, val pads: List<HandTapPad>) {
     companion object {
-        fun from(side: WristSide, surface: HandTapSurface): HandTapTargets {
+        fun from(side: WristSide, surface: HandTapSurface, show: (HandTapSlot) -> Boolean = { true }): HandTapTargets {
             val palmUp = surface.palmNormal.y >= 0f
             val face = if (palmUp) HandTapFace.PALM else HandTapFace.BACK
             val normal = if (palmUp) surface.palmNormal else surface.palmNormal * -1f
@@ -66,16 +71,17 @@ internal data class HandTapTargets(val normal: HandTapPoint, val pads: List<Hand
             val pads = mutableListOf<HandTapPad>()
             fun add(index: Int, region: HandTapRegion, joint: HandTapJoint, radius: Float) {
                 val skinRadius = joint.skinRadius(if (region == HandTapRegion.CENTER) .012f else .008f)
-                pads += HandTapPad(index, HandTapSlot(side, face, region), joint.center + normal * skinRadius, radius)
+                val slot = HandTapSlot(side, face, region)
+                if (show(slot)) pads += HandTapPad(index, slot, joint.center + normal * skinRadius, radius)
             }
-            add(0, HandTapRegion.CENTER, surface.palm, (separation?.times(.8f) ?: .024f).coerceIn(.018f, .033f))
+            add(0, HandTapRegion.CENTER, surface.palm, (separation?.times(1.6f) ?: .048f).coerceIn(.036f, .066f))
             val wrist = surface.wrist
             val handLength = if (wrist != null && surface.middleBase != null) (surface.middleBase - wrist).length() else null
             if (wrist != null && handLength != null && handLength in 0.035f..0.135f && separation != null) {
                 surface.fingers.forEachIndexed { i, joint ->
                     if (joint != null && (joint.center - wrist).length() > handLength + .012f &&
                         (joint.center - palm).planarLength(normal) > separation + .009f) {
-                        add(i + 1, HandTapRegion.FINGERS, joint, .018f)
+                        add(i + 1, HandTapRegion.FINGERS, joint, .036f)
                     }
                 }
             }
@@ -84,91 +90,87 @@ internal data class HandTapTargets(val normal: HandTapPoint, val pads: List<Hand
     }
 }
 
-internal data class HandTapReading(
-    val stage: HandTapStage, val targets: HandTapTargets? = null, val sample: HandTapSample? = null,
-    val padIndex: Int? = null,
-)
-
-internal data class HandTapSample(
-    val slot: HandTapSlot, val depth: Float, val tip: HandTapPoint, val normal: HandTapPoint,
+internal class HandTapReading(
+    val stage: HandTapStage, val targets: HandTapTargets?, val tip: HandTapJoint? = null,
 ) {
+    fun padMatching(pad: HandTapPad) = targets?.pads?.firstOrNull { it.index == pad.index && it.slot == pad.slot }
+
+    fun contains(pad: HandTapPad) = tip != null && targets != null && pad.contains(tip, targets.normal)
+
+    /** Check both observed poses so moving only the pad over a stationary finger cannot select it. */
+    fun crossed(before: HandTapReading, pad: HandTapPad, entering: Boolean): Boolean {
+        val oldPad = before.padMatching(pad) ?: return false
+        val oldTip = before.tip ?: return false
+        val newTip = tip ?: return false
+        if (before.contains(oldPad) == entering || contains(pad) != entering) return false
+        return pad.contains(oldTip, checkNotNull(targets).normal) != entering ||
+            oldPad.contains(newTip, checkNotNull(before.targets).normal) == entering
+    }
+
+    fun enteredSince(before: HandTapReading): HandTapPad? {
+        if (tip == null || targets == null) return null
+        return targets.pads.filter { crossed(before, it, entering = true) }
+            .minByOrNull { (tip.center - it.skin).planarLength(targets.normal) }
+    }
+
     companion object {
-        fun read(side: WristSide, surface: HandTapSurface?, tip: HandTapJoint?): HandTapReading {
-            val targets = surface?.let { HandTapTargets.from(side, it) }
+        fun read(side: WristSide, surface: HandTapSurface?, tip: HandTapJoint?,
+                 show: (HandTapSlot) -> Boolean = { true }): HandTapReading {
+            val targets = surface?.let { HandTapTargets.from(side, it, show) }
             if (targets == null || tip == null) return HandTapReading(HandTapStage.TRACKING, targets)
-            val normal = targets.normal
-            if (normal.y < .70f) return HandTapReading(HandTapStage.TILT, targets)
-            var winner: HandTapPad? = null
-            var nearest = Float.POSITIVE_INFINITY
-            for (pad in targets.pads) {
-                val distance = (tip.center - pad.skin).planarLength(normal)
-                if (distance > pad.radius) continue
-                if (winner != null && winner.slot.region != pad.slot.region)
-                    return HandTapReading(HandTapStage.AIM, targets)
-                if (distance < nearest) {
-                    nearest = distance
-                    winner = pad
-                }
+            if (targets.normal.y < .70f) return HandTapReading(HandTapStage.TILT, targets)
+            val stage = when {
+                targets.pads.any { it.contains(tip, targets.normal) } -> HandTapStage.START_OUTSIDE
+                targets.pads.any { (tip.center - it.skin).planarLength(targets.normal) <= it.radius } -> HandTapStage.DEPTH
+                else -> HandTapStage.AIM
             }
-            val pad = winner ?: return HandTapReading(HandTapStage.AIM, targets)
-            val gap = (tip.center - pad.skin).dot(normal) - tip.skinRadius(.006f)
-            if (gap !in -0.022f..0.090f) return HandTapReading(HandTapStage.DEPTH, targets)
-            return HandTapReading(HandTapStage.APPROACH, targets, HandTapSample(pad.slot, gap, tip.center, normal), pad.index)
+            return HandTapReading(stage, targets, tip)
         }
     }
 }
 
-/** Every accepted tap has a tracked, same-region approach, contact and release. */
+internal data class HandTapHands(val left: HandTapReading, val right: HandTapReading) {
+    operator fun get(side: WristSide) = if (side.left) left else right
+}
+
 internal class HandTapRecognizer {
-    private var slot: HandTapSlot? = null
-    private var since = 0L
-    private var lastFrame: Long? = null
-    private var armedTip: HandTapPoint? = null
-    private var contact: Pair<Long, HandTapPoint>? = null
-
-    val stage get() = when {
-        contact != null -> HandTapStage.CONTACT
-        armedTip != null -> HandTapStage.ARMED
-        else -> HandTapStage.APPROACH
-    }
-
-    fun owns(hit: HandTapSample) = armedTip != null && slot == hit.slot && hit.depth <= .037f
+    var inside: HandTapPad? = null
+        private set
+    var ambiguous = false
+        private set
+    private var previous: HandTapHands? = null
+    private var lastFrame = 0L
 
     fun reset() {
-        slot = null
-        lastFrame = null
-        armedTip = null
-        contact = null
+        inside = null
+        previous = null
+        ambiguous = false
     }
 
-    fun sample(now: Long, hit: HandTapSample?): HandTapSlot? {
-        if (hit == null || lastFrame?.let { now - it !in 0L..150L } == true) reset()
-        if (hit == null) return null
+    /** Only a tracked outside → inside → outside crossing emits, once, on exit. */
+    fun update(now: Long, hands: HandTapHands, paused: Boolean = false): HandTapPad? {
+        if (now - lastFrame !in 0L..150L || paused) reset()
+        if (paused) return null
+        val before = previous
+        previous = hands
         lastFrame = now
-        if (slot != hit.slot) {
-            slot = hit.slot
-            since = now
-            armedTip = null
-            contact = null
+        ambiguous = false
+        if (before == null) return null
+
+        val owner = inside
+        if (owner != null) {
+            val side = owner.slot.side
+            val current = hands[side]
+            val pad = current.padMatching(owner)
+            if (pad != null && current.contains(pad)) return null
+            inside = null
+            return pad?.takeIf { current.crossed(before[side], it, entering = false) }
         }
-        val pressed = contact
-        val initialTip = armedTip
-        if (pressed != null) {
-            val duration = now - pressed.first
-            if (duration > 650L) reset()
-            else if (hit.depth >= .022f) {
-                reset()
-                return hit.slot.takeIf { duration >= 35L && (hit.tip - pressed.second).dot(hit.normal) >= .011f }
-            }
-        } else if (initialTip != null) {
-            if (hit.depth >= .037f) armedTip = hit.tip
-            // Moving only the supporting hand toward a stationary finger cannot make contact.
-            else if (hit.depth <= .007f && (initialTip - hit.tip).dot(hit.normal) >= .013f)
-                contact = now to hit.tip
-        } else {
-            if (hit.depth < .028f) since = now
-            else if (now - since >= 180L) armedTip = hit.tip
-        }
+
+        val left = hands.left.enteredSince(before.left)
+        val right = hands.right.enteredSince(before.right)
+        ambiguous = left != null && right != null
+        if (!ambiguous) inside = left ?: right
         return null
     }
 }
