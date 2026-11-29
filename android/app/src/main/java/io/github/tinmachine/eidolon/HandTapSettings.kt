@@ -55,7 +55,10 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
                         for (option in HandTapFace.entries) FilterChip(face == option, { face = option }, { Text(option.label) })
                     }
                     val highlighted = observed?.takeIf { it.side == side && it.face == face }?.region
-                    HandTapDiagram(side, face, region, highlighted, { region = it },
+                    val labels = HandTapRegion.entries.associateWith {
+                        launcher.assignments[HandTapSlot(side, face, it)]?.label ?: "未設定"
+                    }
+                    HandTapDiagram(side, face, region, highlighted, labels, { region = it },
                         Modifier.width(210.dp).weight(1f))
                     TextButton(onClick = { preview = !preview }) {
                         Text(if (preview) "認識確認を終了" else "認識確認")
@@ -111,7 +114,7 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
                             }
                         }
                     }
-                    Text("設定画面を開いている間はアプリを起動しません。", color = Color(0xFFD1E0EA),
+                    Text("手のタップでアプリを起動するには、設定画面を閉じてください。", color = Color(0xFFD1E0EA),
                         style = MaterialTheme.typography.bodySmall)
                 }
             }
@@ -122,7 +125,7 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
 @Composable
 private fun HandTapDiagram(
     side: WristSide, face: HandTapFace, selected: HandTapRegion, detected: HandTapRegion?,
-    select: (HandTapRegion) -> Unit, modifier: Modifier,
+    labels: Map<HandTapRegion, String>, select: (HandTapRegion) -> Unit, modifier: Modifier,
 ) {
     val mirror = (side == WristSide.RIGHT) != (face == HandTapFace.BACK)
     Box(modifier) {
@@ -187,8 +190,15 @@ private fun HandTapDiagram(
                         .semantics { contentDescription = HandTapSlot(side, face, item).label },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(item.label, Modifier.background(fill, MaterialTheme.shapes.medium)
-                        .padding(horizontal = 8.dp, vertical = 5.dp), color = Color.White)
+                    Column(
+                        Modifier.background(fill, MaterialTheme.shapes.medium)
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(item.label, color = Color.White)
+                        Text(labels.getValue(item), color = Color(0xFFE1ECF0), maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                    }
                 }
             }
         }
