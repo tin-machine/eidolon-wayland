@@ -36,6 +36,14 @@ internal class HandTapAssignment(
     }
 }
 
+internal data class HandTapTracking(
+    val leftPalm: Boolean = false, val leftTip: Boolean = false,
+    val rightPalm: Boolean = false, val rightTip: Boolean = false,
+    val busy: Boolean = false,
+) {
+    val available get() = leftPalm && rightTip || rightPalm && leftTip
+}
+
 internal class HandTapLauncher(private val preferences: SharedPreferences) {
     private val scope = "hand_tap:"
     private val recognizer = HandTapRecognizer()
@@ -43,11 +51,13 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
     val assignments = androidx.compose.runtime.mutableStateMapOf<HandTapSlot, HandTapAssignment>()
     val detected = mutableStateOf<HandTapSlot?>(null)
     val confirmed = mutableStateOf<HandTapSlot?>(null)
-    val tracking = mutableStateOf(false)
+    val tracking = mutableStateOf(HandTapTracking())
+    val previewing = mutableStateOf(false)
+    private var lastTrackingLog = 0L
     var editing = false
         private set
 
-    val needsTracking get() = editing || enabled.value
+    val needsTracking get() = if (editing) previewing.value else enabled.value
 
     init {
         for (side in WristSide.entries) for (face in HandTapFace.entries) for (region in HandTapRegion.entries) {
@@ -60,6 +70,11 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
 
     fun edit(value: Boolean) {
         editing = value
+        setPreview(false)
+    }
+
+    fun setPreview(value: Boolean) {
+        previewing.value = editing && value
         reset()
         confirmed.value = null
     }
@@ -88,7 +103,15 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
     fun reset() {
         recognizer.reset()
         detected.value = null
-        tracking.value = false
+        tracking.value = HandTapTracking()
+    }
+
+    private fun observation(now: Long, status: HandTapTracking) {
+        if (status != tracking.value && previewing.value && BuildConfig.DEBUG && now - lastTrackingLog >= 750L) {
+            android.util.Log.d("EidolonHandTap", status.toString())
+            lastTrackingLog = now
+        }
+        tracking.value = status
     }
 
     fun update(
@@ -97,18 +120,25 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         busy: Boolean,
         launch: (HandTapSlot) -> Unit,
     ): Boolean {
-        val left = pair?.left
-        val right = pair?.right
-        val leftJoints = left?.contact
-        val rightJoints = right?.contact
-        if (!needsTracking || busy || leftJoints == null || rightJoints == null ||
-            left.pinching || right.pinching) {
-            reset()
+        if (!needsTracking) return false
+        val left = pair?.leftTap
+        val right = pair?.rightTap
+        val paused = busy || left?.pinching == true || right?.pinching == true
+        val status = HandTapTracking(
+            left?.surface != null, left?.tip != null, right?.surface != null, right?.tip != null, paused,
+        )
+        observation(now, status)
+        if (paused || !status.available) {
+            recognizer.reset()
+            detected.value = null
             return false
         }
-        tracking.value = true
-        val onLeft = HandTapSample.from(WristSide.LEFT, leftJoints, rightJoints.tip)
-        val onRight = HandTapSample.from(WristSide.RIGHT, rightJoints, leftJoints.tip)
+        val onLeft = left?.surface?.let { surface ->
+            right?.tip?.let { HandTapSample.from(WristSide.LEFT, surface, it) }
+        }
+        val onRight = right?.surface?.let { surface ->
+            left?.tip?.let { HandTapSample.from(WristSide.RIGHT, surface, it) }
+        }
         val hit = if (onLeft == null || onRight == null) onLeft ?: onRight else null
         detected.value = hit?.slot
         val tap = recognizer.sample(now, hit)

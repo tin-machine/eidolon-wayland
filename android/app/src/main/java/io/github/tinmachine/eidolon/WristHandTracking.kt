@@ -7,8 +7,13 @@ import com.meta.spatial.runtime.Scene
 
 /** Reads tracked joints and the system's index pinch in the SDK's LOCAL_FLOOR scene. */
 internal class WristHandTracking : AutoCloseable {
-    data class Hand(val palm: Pose, val aim: Pose?, val pinching: Boolean, val contact: HandTapJoints?)
-    data class Pair(val left: Hand?, val right: Hand?) {
+    data class Hand(val palm: Pose, val aim: Pose?, val pinching: Boolean)
+    data class Pair(
+        val left: Hand?,
+        val right: Hand?,
+        val leftTap: HandTapPose? = null,
+        val rightTap: HandTapPose? = null,
+    ) {
         fun get(side: WristSide) = if (side.left) left else right
     }
 
@@ -35,30 +40,40 @@ internal class WristHandTracking : AutoCloseable {
             failed = true
             return Pair(null, null)
         }
-        if (output[0] != 1f && output[35] != 1f) return Pair(null, null)
+        if (!contacts && output[0] != 1f && output[35] != 1f) return Pair(null, null)
         // The raw joints share LOCAL_FLOOR with MainActivity. View origin can move with locomotion.
         val origin = scene.getViewOrigin()
         val yaw = scene.getViewSceneRotation()
         val half = Math.toRadians(yaw.toDouble()).toFloat() / 2f
         val toScene = Pose(origin, Quaternion(kotlin.math.cos(half), 0f, kotlin.math.sin(half), 0f))
-        return Pair(hand(0, toScene, contacts), hand(35, toScene, contacts))
+        return Pair(wrist(0, toScene), wrist(35, toScene),
+            if (contacts) tapPose(0, toScene) else null,
+            if (contacts) tapPose(35, toScene) else null)
     }
 
-    private fun hand(offset: Int, toScene: Pose, contacts: Boolean): Hand? {
+    private fun wrist(offset: Int, toScene: Pose): Hand? {
         if (output[offset] != 1f) return null
         val palm = pose(offset + 1) ?: return null
-        val aimState = output[offset + 8]
-        val aim = if (aimState != 0f) pose(offset + 9)?.let { toScene * it } else null
-        val scenePalm = toScene * palm
-        fun point(i: Int) = (toScene * Vector3(output[i], output[i + 1], output[i + 2])).tapPoint()
-        val joints = if (contacts && output[offset + 16] == 1f) {
-            HandTapJoints(
-                scenePalm.t.tapPoint(), (scenePalm.q * Vector3(0f, -1f, 0f)).tapPoint(),
-                point(offset + 17), point(offset + 20), point(offset + 23),
-                listOf(point(offset + 26), point(offset + 29), point(offset + 32)),
-            )
-        } else null
-        return Hand(scenePalm, aim, aimState == 2f, joints)
+        val aimState = output[offset + 8].toInt()
+        val aim = if (aimState != 0) pose(offset + 9)?.let { toScene * it } else null
+        return Hand(toScene * palm, aim, aimState and 3 == 2)
+    }
+
+    private fun tapPose(offset: Int, toScene: Pose): HandTapPose {
+        val valid = output[offset + 16].toInt()
+        fun joint(index: Int): HandTapPoint? {
+            if (valid and (1 shl index) == 0) return null
+            val i = offset + 17 + index * 3
+            return (toScene * Vector3(output[i], output[i + 1], output[i + 2])).tapPoint()
+        }
+        val palm = if (output[offset] == 1f) pose(offset + 1)?.let { toScene * it } else null
+        val surface = palm?.let {
+            HandTapSurface(it.t.tapPoint(), (it.q * Vector3(0f, -1f, 0f)).tapPoint(),
+                joint(0), joint(1), (3..5).mapNotNull(::joint))
+        }
+        // Index or middle pinch belongs to the SDK gesture even when its palm pose is absent.
+        val pinching = output[offset + 8].toInt() and 6 != 0
+        return HandTapPose(surface, joint(2), pinching)
     }
 
     private fun pose(i: Int): Pose? {

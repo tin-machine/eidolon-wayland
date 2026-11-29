@@ -109,11 +109,11 @@ impl Tracking {
             | xr::SpaceLocationFlags::POSITION_TRACKED
             | xr::SpaceLocationFlags::ORIENTATION_VALID
             | xr::SpaceLocationFlags::ORIENTATION_TRACKED;
-        if !palm.location_flags.contains(valid) {
-            return;
+        if palm.location_flags.contains(valid) {
+            out[0] = 1.0;
+            out[1..8].copy_from_slice(&sdk_pose(palm.pose));
         }
-        out[0] = 1.0;
-        // Keep the first 16 floats compatible with the wrist pose and aim.
+        // Report joints independently. A missing palm must not hide the tapping index tip.
         let positions = [
             xr::HandJointEXT::WRIST,
             xr::HandJointEXT::MIDDLE_PROXIMAL,
@@ -124,22 +124,18 @@ impl Tracking {
         ];
         let position_flags =
             xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::POSITION_TRACKED;
-        let mut tracked = 0;
-        for (chunk, joint) in out[17..].chunks_exact_mut(3).zip(positions) {
+        let mut tracked = 0u8;
+        for (index, (chunk, joint)) in out[17..].chunks_exact_mut(3).zip(positions).enumerate() {
             let joint = joints[joint.into_raw() as usize];
             let p = joint.pose.position;
-            if !joint.location_flags.contains(position_flags)
-                || ![p.x, p.y, p.z].iter().all(|value| value.is_finite())
+            if joint.location_flags.contains(position_flags)
+                && [p.x, p.y, p.z].iter().all(|value| value.is_finite())
             {
-                break;
+                chunk.copy_from_slice(&[p.x, p.y, -p.z]);
+                tracked |= 1 << index;
             }
-            chunk.copy_from_slice(&[p.x, p.y, -p.z]);
-            tracked += 1;
         }
-        if tracked == positions.len() {
-            out[16] = 1.0;
-        }
-        out[1..8].copy_from_slice(&sdk_pose(palm.pose));
+        out[16] = f32::from(tracked);
         if aim.status.contains(xr::HandTrackingAimFlagsFB::VALID) {
             out[8] = if aim
                 .status

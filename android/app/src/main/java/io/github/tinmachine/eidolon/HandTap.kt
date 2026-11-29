@@ -24,35 +24,40 @@ internal data class HandTapPoint(val x: Float, val y: Float, val z: Float) {
     fun planarLength(normal: HandTapPoint) = (this - normal * dot(normal)).length()
 }
 
-internal data class HandTapJoints(
+internal data class HandTapSurface(
     val palm: HandTapPoint,
     val palmNormal: HandTapPoint,
-    val wrist: HandTapPoint,
-    val middleBase: HandTapPoint,
-    val tip: HandTapPoint,
+    val wrist: HandTapPoint?,
+    val middleBase: HandTapPoint?,
     val fingers: List<HandTapPoint>,
 )
 
+internal data class HandTapPose(val surface: HandTapSurface?, val tip: HandTapPoint?, val pinching: Boolean)
+
 internal data class HandTapSample(val slot: HandTapSlot, val depth: Float, val tipHeight: Float) {
     companion object {
-        fun from(side: WristSide, surface: HandTapJoints, tip: HandTapPoint): HandTapSample? {
+        fun from(side: WristSide, surface: HandTapSurface, tip: HandTapPoint): HandTapSample? {
             val flatness = surface.palmNormal.y
             if (abs(flatness) < .78f) return null
             val face = if (flatness > 0f) HandTapFace.PALM else HandTapFace.BACK
             val normal = surface.palmNormal * if (face == HandTapFace.PALM) 1f else -1f
-            val handLength = (surface.middleBase - surface.wrist).length()
-            if (handLength !in 0.035f..0.135f) return null
-            val separation = (surface.middleBase - surface.palm).length()
-            // Leave a gap between the palm and the fingers and ignore curled fingers near it.
+            val wrist = surface.wrist
+            val middleBase = surface.middleBase
+            val handLength = if (wrist != null && middleBase != null) (middleBase - wrist).length() else null
+            if (handLength != null && handLength !in 0.035f..0.135f) return null
+            val separation = middleBase?.let { (it - surface.palm).length() }
+            // Only finger slots need the supporting hand's finger joints and hand scale.
             val palmOffset = tip - surface.palm
-            val fingers = surface.fingers.filter {
-                (it - surface.wrist).length() > handLength + .012f &&
-                    (it - surface.palm).planarLength(normal) > separation + .009f
-            }
+            val fingers = if (wrist != null && handLength != null && separation != null) {
+                surface.fingers.filter {
+                    (it - wrist).length() > handLength + .012f &&
+                        (it - surface.palm).planarLength(normal) > separation + .009f
+                }
+            } else emptyList()
             val fingerOffset = fingers.minByOrNull { (tip - it).planarLength(normal) }?.let { tip - it }
             val fingerDepth = fingerOffset?.takeIf { it.planarLength(normal) <= .018f }?.dot(normal)
             val palmDepth = palmOffset.takeIf {
-                it.planarLength(normal) <= (separation * .8f).coerceIn(.018f, .033f)
+                it.planarLength(normal) <= (separation?.times(.8f) ?: .024f).coerceIn(.018f, .033f)
             }?.dot(normal)
             val region = when {
                 palmDepth != null && fingerDepth == null -> HandTapRegion.CENTER

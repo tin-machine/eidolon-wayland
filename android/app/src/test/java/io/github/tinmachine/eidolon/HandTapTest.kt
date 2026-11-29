@@ -10,10 +10,9 @@ class HandTapTest {
     private val center = HandTapSlot(WristSide.LEFT, HandTapFace.PALM, HandTapRegion.CENTER)
     private val finger = center.copy(region = HandTapRegion.FINGERS)
     private val up = HandTapPoint(0f, 1f, 0f)
-    private val hand = HandTapJoints(
+    private val hand = HandTapSurface(
         palm = HandTapPoint(0f, 0f, 0f), palmNormal = up,
         wrist = HandTapPoint(0f, 0f, -.04f), middleBase = HandTapPoint(0f, 0f, .035f),
-        tip = HandTapPoint(0f, 0f, .1f),
         fingers = listOf(HandTapPoint(-.018f, 0f, .07f), HandTapPoint(0f, 0f, .082f), HandTapPoint(.018f, 0f, .07f)),
     )
 
@@ -32,6 +31,14 @@ class HandTapTest {
             HandTapPoint(0f, .01f, 0f)))
         assertNull(HandTapSample.from(center.side, hand, HandTapPoint(0f, .01f, .045f)))
         assertNull(HandTapSample.from(center.side, hand, HandTapPoint(0f, -.05f, 0f)))
+    }
+
+    @Test fun aTrackedPalmWorksEvenWithMissingFingerAndWristJoints() {
+        val partial = hand.copy(wrist = null, middleBase = null, fingers = emptyList())
+        assertEquals(center, HandTapSample.from(center.side, partial, HandTapPoint(0f, .013f, 0f))?.slot)
+        assertNull(HandTapSample.from(center.side, partial, HandTapPoint(0f, .013f, .082f)))
+        val remainingFinger = hand.copy(fingers = listOf(hand.fingers[1]))
+        assertEquals(finger, HandTapSample.from(center.side, remainingFinger, HandTapPoint(0f, .013f, .082f))?.slot)
     }
 
     private fun hit(slot: HandTapSlot, depth: Float, tipHeight: Float = depth) =

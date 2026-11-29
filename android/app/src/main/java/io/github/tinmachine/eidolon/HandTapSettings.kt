@@ -26,7 +26,7 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
     var side by remember { mutableStateOf(WristSide.LEFT) }
     var face by remember { mutableStateOf(HandTapFace.PALM) }
     var region by remember { mutableStateOf(HandTapRegion.CENTER) }
-    var preview by remember { mutableStateOf(false) }
+    val preview = launcher.previewing.value
     var query by remember { mutableStateOf("") }
     val selected = HandTapSlot(side, face, region)
     val assigned = launcher.assignments[selected]
@@ -60,7 +60,7 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
                     }
                     HandTapDiagram(side, face, region, highlighted, labels, { region = it },
                         Modifier.width(210.dp).weight(1f))
-                    TextButton(onClick = { preview = !preview }) {
+                    TextButton(onClick = { launcher.setPreview(!preview) }) {
                         Text(if (preview) "認識確認を終了" else "認識確認")
                     }
                 }
@@ -68,11 +68,15 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
                     Text(selected.label, style = MaterialTheme.typography.titleLarge)
                     if (preview) {
                         Text("反対の手の人差し指を近づけ、触れてから離してください。")
+                        val tracking = launcher.tracking.value
                         Text(when {
+                            tracking.busy -> "別の操作中です。指を離してください。"
                             observed != null -> "認識中　${observed.label}"
-                            launcher.tracking.value -> "手の向きと指の位置を確認しています"
-                            else -> "両手の追跡を待っています"
+                            tracking.available -> "手の向きと指の位置を確認しています"
+                            else -> "操作面の手と、反対の手の人差し指をカメラに向けてください"
                         })
+                        Text(trackingLine("左手", tracking.leftPalm, tracking.leftTip))
+                        Text(trackingLine("右手", tracking.rightPalm, tracking.rightTip))
                         launcher.confirmed.value?.let { Text("タップを確認　${it.label}", color = Color(0xFF8DEBD0)) }
                     } else {
                         if (assigned == null) Text("未設定")
@@ -121,6 +125,9 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
         }
     }
 }
+
+private fun trackingLine(side: String, palm: Boolean, tip: Boolean): String =
+    "$side　手の姿勢 ${if (palm) "○" else "—"}　人差し指 ${if (tip) "○" else "—"}"
 
 @Composable
 private fun HandTapDiagram(
