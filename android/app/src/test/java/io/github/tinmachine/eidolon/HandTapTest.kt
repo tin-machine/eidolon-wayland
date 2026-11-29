@@ -30,6 +30,23 @@ class HandTapTest {
         return if (side.left) HandTapHands(reading, untracked) else HandTapHands(untracked, reading)
     }
 
+    @Test fun ringsUseFaceColorsUntilTheSharedConfirmationFlash() {
+        val beforeConfirmation = mutableSetOf<Int>()
+        for (face in HandTapFace.entries) {
+            val ready = HandTapInk.forPad(face, HandTapStage.AIM, selected = false, flashing = false)
+            val hover = HandTapInk.forPad(face, HandTapStage.INSIDE, selected = true, flashing = false)
+            val muted = HandTapInk.forPad(face, HandTapStage.PAUSED, selected = false, flashing = true)
+            assertTrue(beforeConfirmation.add(ready.color))
+            assertTrue(beforeConfirmation.add(hover.color))
+            assertTrue(beforeConfirmation.add(muted.color))
+            assertEquals(ready, HandTapInk.forPad(face, HandTapStage.INSIDE, selected = false, flashing = false))
+            assertEquals(hover, HandTapInk.forPad(face, HandTapStage.INSIDE, selected = true, flashing = true))
+            assertEquals(HandTapInk.SUCCESS, HandTapInk.forPad(face, HandTapStage.CONFIRMED, selected = true, flashing = true))
+            assertEquals(HandTapInk.SUCCESS, HandTapInk.forPad(face, HandTapStage.AIM, selected = false, flashing = true))
+        }
+        assertFalse(HandTapInk.SUCCESS.color in beforeConfirmation)
+    }
+
     @Test fun aSystemPoseCanBeThePassivePalmForTheOtherIndexOnEitherHand() {
         for (side in WristSide.entries) {
             val support = HandTapPose(hand, null, HandAimState(8))

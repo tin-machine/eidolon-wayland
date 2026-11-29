@@ -12,10 +12,24 @@ import com.meta.spatial.toolkit.Transform
 import com.meta.spatial.toolkit.Visible
 
 internal enum class HandTapInk(val color: Int) {
-    MUTED(0xff9caaba.toInt()), READY(0xff50dbe8.toInt()), HOVER(0xffffd166.toInt()),
+    BACK_READY(0xff50dbe8.toInt()), BACK_HOVER(0xffffd166.toInt()), BACK_MUTED(0xff829fb3.toInt()),
+    PALM_READY(0xffaf89ff.toInt()), PALM_HOVER(0xffff78b8.toInt()), PALM_MUTED(0xffa48cae.toInt()),
     SUCCESS(0xff65f395.toInt());
 
-    val uri = Uri.parse("mesh://eidolon-hand-pad-${name.lowercase()}")
+    val uri: Uri by lazy { Uri.parse("mesh://eidolon-hand-pad-${name.lowercase()}") }
+
+    companion object {
+        fun forPad(face: HandTapFace, stage: HandTapStage, selected: Boolean, flashing: Boolean): HandTapInk {
+            val palm = face == HandTapFace.PALM
+            return when {
+                stage.muted -> if (palm) PALM_MUTED else BACK_MUTED
+                selected && stage == HandTapStage.INSIDE -> if (palm) PALM_HOVER else BACK_HOVER
+                flashing -> SUCCESS
+                palm -> PALM_READY
+                else -> BACK_READY
+            }
+        }
+    }
 }
 
 /** A bounded set of non-interactive meshes in the same scene space as the sampled hands. */
@@ -49,12 +63,7 @@ internal class HandTapGuide : AutoCloseable {
                     previous?.face == pad.slot.face && previous.visible -> previous.confirmedUntil
                     else -> 0L
                 }
-                val ink = when {
-                    stage in mutedStages -> HandTapInk.MUTED
-                    selected && stage == HandTapStage.INSIDE -> HandTapInk.HOVER
-                    now < until -> HandTapInk.SUCCESS
-                    else -> HandTapInk.READY
-                }
+                val ink = HandTapInk.forPad(pad.slot.face, stage, selected, now < until)
                 // Lift the ink 2 mm off the tracked skin so the hand surface does not clip the rim.
                 val center = pad.skin + n * .002f
                 val transform = Transform(Pose(Vector3(center.x, center.y, center.z), rotation))
@@ -71,7 +80,7 @@ internal class HandTapGuide : AutoCloseable {
                     if (!marker.visible) marker.entity.setComponent(Visible(true))
                 }
                 marker.face = pad.slot.face
-                marker.confirmedUntil = if (stage in mutedStages) 0L else until
+                marker.confirmedUntil = if (stage.muted) 0L else until
                 marker.ink = ink
                 marker.radius = pad.radius
                 marker.visible = true
@@ -96,8 +105,9 @@ internal class HandTapGuide : AutoCloseable {
         }
         allocated = false
     }
+}
 
-    private companion object {
-        val mutedStages = setOf(HandTapStage.TRACKING, HandTapStage.SYSTEM, HandTapStage.TILT, HandTapStage.PAUSED, HandTapStage.AMBIGUOUS)
-    }
+private val HandTapStage.muted get() = when (this) {
+    HandTapStage.TRACKING, HandTapStage.SYSTEM, HandTapStage.TILT, HandTapStage.PAUSED, HandTapStage.AMBIGUOUS -> true
+    else -> false
 }
