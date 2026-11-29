@@ -1,6 +1,5 @@
 package io.github.tinmachine.eidolon
 
-import kotlin.math.abs
 import kotlin.math.sqrt
 
 internal enum class HandTapFace(val label: String) {
@@ -17,6 +16,7 @@ internal data class HandTapSlot(val side: WristSide, val face: HandTapFace, val 
 }
 
 internal data class HandTapPoint(val x: Float, val y: Float, val z: Float) {
+    operator fun plus(other: HandTapPoint) = HandTapPoint(x + other.x, y + other.y, z + other.z)
     operator fun minus(other: HandTapPoint) = HandTapPoint(x - other.x, y - other.y, z - other.z)
     operator fun times(factor: Float) = HandTapPoint(x * factor, y * factor, z * factor)
     fun dot(other: HandTapPoint) = x * other.x + y * other.y + z * other.z
@@ -33,7 +33,7 @@ internal data class HandTapSurface(
     val palmNormal: HandTapPoint,
     val wrist: HandTapPoint?,
     val middleBase: HandTapPoint?,
-    val fingers: List<HandTapJoint>,
+    val fingers: List<HandTapJoint?>,
 )
 
 internal data class HandTapPose(val surface: HandTapSurface?, val tip: HandTapJoint?, val pinching: Boolean)
@@ -51,44 +51,69 @@ internal enum class HandTapStage(val label: String) {
     CONFIRMED("タップを確認"),
 }
 
-internal data class HandTapReading(val stage: HandTapStage, val sample: HandTapSample? = null)
+internal data class HandTapPad(
+    val index: Int, val slot: HandTapSlot, val skin: HandTapPoint, val radius: Float,
+)
+
+internal data class HandTapTargets(val normal: HandTapPoint, val pads: List<HandTapPad>) {
+    companion object {
+        fun from(side: WristSide, surface: HandTapSurface): HandTapTargets {
+            val palmUp = surface.palmNormal.y >= 0f
+            val face = if (palmUp) HandTapFace.PALM else HandTapFace.BACK
+            val normal = if (palmUp) surface.palmNormal else surface.palmNormal * -1f
+            val palm = surface.palm.center
+            val separation = surface.middleBase?.let { (it - palm).length() }
+            val pads = mutableListOf<HandTapPad>()
+            fun add(index: Int, region: HandTapRegion, joint: HandTapJoint, radius: Float) {
+                val skinRadius = joint.skinRadius(if (region == HandTapRegion.CENTER) .012f else .008f)
+                pads += HandTapPad(index, HandTapSlot(side, face, region), joint.center + normal * skinRadius, radius)
+            }
+            add(0, HandTapRegion.CENTER, surface.palm, (separation?.times(.8f) ?: .024f).coerceIn(.018f, .033f))
+            val wrist = surface.wrist
+            val handLength = if (wrist != null && surface.middleBase != null) (surface.middleBase - wrist).length() else null
+            if (wrist != null && handLength != null && handLength in 0.035f..0.135f && separation != null) {
+                surface.fingers.forEachIndexed { i, joint ->
+                    if (joint != null && (joint.center - wrist).length() > handLength + .012f &&
+                        (joint.center - palm).planarLength(normal) > separation + .009f) {
+                        add(i + 1, HandTapRegion.FINGERS, joint, .018f)
+                    }
+                }
+            }
+            return HandTapTargets(normal, pads)
+        }
+    }
+}
+
+internal data class HandTapReading(
+    val stage: HandTapStage, val targets: HandTapTargets? = null, val sample: HandTapSample? = null,
+    val padIndex: Int? = null,
+)
 
 internal data class HandTapSample(
     val slot: HandTapSlot, val depth: Float, val tip: HandTapPoint, val normal: HandTapPoint,
 ) {
     companion object {
         fun read(side: WristSide, surface: HandTapSurface?, tip: HandTapJoint?): HandTapReading {
-            if (surface == null || tip == null) return HandTapReading(HandTapStage.TRACKING)
-            val vertical = surface.palmNormal.y
-            if (abs(vertical) < .70f) return HandTapReading(HandTapStage.TILT)
-            val face = if (vertical > 0f) HandTapFace.PALM else HandTapFace.BACK
-            val normal = surface.palmNormal * if (face == HandTapFace.PALM) 1f else -1f
-            val wrist = surface.wrist
-            val middleBase = surface.middleBase
-            val palm = surface.palm.center
-            val handLength = if (wrist != null && middleBase != null) (middleBase - wrist).length() else null
-            val separation = middleBase?.let { (it - palm).length() }
-            // Only the finger region depends on nonessential joints and measured hand size.
-            val finger = if (wrist != null && handLength != null && handLength in 0.035f..0.135f && separation != null) {
-                surface.fingers.filter {
-                    (it.center - wrist).length() > handLength + .012f &&
-                        (it.center - palm).planarLength(normal) > separation + .009f
-                }.minByOrNull { (tip.center - it.center).planarLength(normal) }
-                    ?.takeIf { (tip.center - it.center).planarLength(normal) <= .018f }
-            } else null
-            val centralRadius = (separation?.times(.8f) ?: .024f).coerceIn(.018f, .033f)
-            val inPalm = (tip.center - palm).planarLength(normal) <= centralRadius
-            val region = when {
-                inPalm && finger == null -> HandTapRegion.CENTER
-                !inPalm && finger != null -> HandTapRegion.FINGERS
-                else -> return HandTapReading(HandTapStage.AIM)
+            val targets = surface?.let { HandTapTargets.from(side, it) }
+            if (targets == null || tip == null) return HandTapReading(HandTapStage.TRACKING, targets)
+            val normal = targets.normal
+            if (normal.y < .70f) return HandTapReading(HandTapStage.TILT, targets)
+            var winner: HandTapPad? = null
+            var nearest = Float.POSITIVE_INFINITY
+            for (pad in targets.pads) {
+                val distance = (tip.center - pad.skin).planarLength(normal)
+                if (distance > pad.radius) continue
+                if (winner != null && winner.slot.region != pad.slot.region)
+                    return HandTapReading(HandTapStage.AIM, targets)
+                if (distance < nearest) {
+                    nearest = distance
+                    winner = pad
+                }
             }
-            val joint = finger ?: surface.palm
-            val radius = joint.skinRadius(if (inPalm) .012f else .008f)
-            // OpenXR positions describe joint centers. Subtract both radii to measure skin separation.
-            val gap = (tip.center - joint.center).dot(normal) - radius - tip.skinRadius(.006f)
-            if (gap !in -0.022f..0.090f) return HandTapReading(HandTapStage.DEPTH)
-            return HandTapReading(HandTapStage.APPROACH, HandTapSample(HandTapSlot(side, face, region), gap, tip.center, normal))
+            val pad = winner ?: return HandTapReading(HandTapStage.AIM, targets)
+            val gap = (tip.center - pad.skin).dot(normal) - tip.skinRadius(.006f)
+            if (gap !in -0.022f..0.090f) return HandTapReading(HandTapStage.DEPTH, targets)
+            return HandTapReading(HandTapStage.APPROACH, targets, HandTapSample(pad.slot, gap, tip.center, normal), pad.index)
         }
     }
 }

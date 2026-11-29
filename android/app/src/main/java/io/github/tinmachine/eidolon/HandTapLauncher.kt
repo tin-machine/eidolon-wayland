@@ -136,6 +136,7 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         pair: WristHandTracking.Pair?,
         now: Long,
         busy: Boolean,
+        guide: (WristSide, HandTapReading, HandTapStage) -> Unit,
         launch: (HandTapSlot) -> Unit,
     ): Boolean {
         if (!needsTracking) return false
@@ -146,26 +147,23 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
             left?.surface != null, left?.tip != null, right?.surface != null, right?.tip != null, paused,
         )
         observation(now, status)
-        if (paused || !status.available) {
-            recognizer.reset()
-            detected.value = null
-            val stage = if (paused) HandTapStage.PAUSED else HandTapStage.TRACKING
-            observeProgress(now, HandTapProgress(stage, stage))
-            return false
-        }
         val onLeft = HandTapSample.read(WristSide.LEFT, left?.surface, right?.tip)
         val onRight = HandTapSample.read(WristSide.RIGHT, right?.surface, left?.tip)
         val ambiguous = onLeft.sample != null && onRight.sample != null
-        val hit = if (ambiguous) null else onLeft.sample ?: onRight.sample
+        val hit = if (paused || ambiguous) null else onLeft.sample ?: onRight.sample
         detected.value = hit?.slot
         val tap = recognizer.sample(now, hit)
         fun stage(side: WristSide, reading: HandTapReading) = when {
+            paused -> HandTapStage.PAUSED
             ambiguous -> HandTapStage.AMBIGUOUS
             tap?.side == side -> HandTapStage.CONFIRMED
             hit?.slot?.side == side -> recognizer.stage
             else -> reading.stage
         }
-        observeProgress(now, HandTapProgress(stage(WristSide.LEFT, onLeft), stage(WristSide.RIGHT, onRight)))
+        val progress = HandTapProgress(stage(WristSide.LEFT, onLeft), stage(WristSide.RIGHT, onRight))
+        observeProgress(now, progress)
+        guide(WristSide.LEFT, onLeft, progress.left)
+        guide(WristSide.RIGHT, onRight, progress.right)
         if (tap != null) {
             if (editing) confirmed.value = tap
             else if (enabled.value) launch(tap)

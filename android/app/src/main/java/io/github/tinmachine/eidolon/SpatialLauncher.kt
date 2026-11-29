@@ -78,6 +78,7 @@ internal class SpatialLauncher(
     private val press = WristPress()
     private val hands = WristHandTracking()
     private val handTap = HandTapLauncher(preferences)
+    private val handTapGuide = HandTapGuide()
     private val appContext = context.applicationContext
     private var handTapPanel: Entity? = null
     private var handTapKeyboard: PanelKeyboardBridge? = null
@@ -151,6 +152,7 @@ internal class SpatialLauncher(
                 if (lastInputFrameMs != 0L && now - lastInputFrameMs > 150L) {
                     cancelAppPlacement()
                     resetWrist()
+                    handTapGuide.close()
                     handTap.reset()
                 }
                 lastInputFrameMs = now
@@ -166,6 +168,7 @@ internal class SpatialLauncher(
                 reportedInputError = true
                 wristStatus.value = "手首の入力を確認できません"
                 handTap.reset()
+                runCatching { handTapGuide.close() }
                 runCatching { resetWrist() }
             }
             val searching = actualInput == null && placement.value == null && !movingShelf.value &&
@@ -500,6 +503,7 @@ internal class SpatialLauncher(
             finishShelfMove(save = false)
             shelf?.setComponent(Visible(false))
             shortcuts.values.forEach { it.entity.setComponent(Visible(false)) }
+            handTapGuide.close()
             handTapPanel?.setComponent(Visible(false))
             handTap.reset()
             resetWrist()
@@ -541,6 +545,7 @@ internal class SpatialLauncher(
     }
 
     private fun closeHandTapSettings() {
+        handTapGuide.close()
         handTapKeyboard?.close()
         handTapKeyboard = null
         handTapPanel?.destroy()
@@ -704,10 +709,14 @@ internal class SpatialLauncher(
             else -> "両手を追跡できる位置で呼び出してください"
         }
         val now = SystemClock.elapsedRealtime()
+        if (!handTap.needsTracking) handTapGuide.close()
         val handTapOwns = handTap.update(handPair, now,
             busy = movingShelf.value || placement.value != null || press.held || handDragOrigin != null ||
                 handPinching || NativeSessionHost.isLayoutEditing() || TerminalImeController.activeState.value ||
                 NativeSessionHost.appDialog.value != null,
+            guide = { side, reading, stage ->
+                handTapGuide.draw(side, reading, stage, now) { slot -> handTap.previewing.value || slot in handTap.assignments }
+            },
             launch = ::launchHandTap,
         )
         if (handTapOwns) WristInputOwnership.handTailUntil = now + 100L
@@ -719,7 +728,7 @@ internal class SpatialLauncher(
         val trackedPosition = support.t + Vector3(0f, .14f, .025f)
         val menuPose = Pose(trackedPosition, view.q)
         val holding = press.held || handleOrigin != null || handDragOrigin != null
-        val shown = selectedInput != WristInput.OFF && visibility.update((support.q * relativeUp).y, now, holding)
+        val shown = !(handMode && handTap.previewing.value) && selectedInput != WristInput.OFF && visibility.update((support.q * relativeUp).y, now, holding)
         if (shown) {
             if (!holding || wristPose == null) wristPose = menuPose
             val pose = checkNotNull(wristPose)

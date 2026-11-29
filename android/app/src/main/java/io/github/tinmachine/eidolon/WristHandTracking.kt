@@ -74,7 +74,7 @@ internal class WristHandTracking : AutoCloseable {
             HandTapSurface(
                 HandTapJoint(it.t.tapPoint(), output[offset + 35]),
                 (it.q * Vector3(0f, -1f, 0f)).tapPoint(),
-                joint(0), joint(1), (3..5).mapNotNull(::contactJoint),
+                joint(0), joint(1), (3..5).map(::contactJoint),
             )
         }
         // Index or middle pinch belongs to the SDK gesture even when its palm pose is absent.

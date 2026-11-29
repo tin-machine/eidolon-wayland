@@ -83,6 +83,39 @@ class HandTapTest {
             tap.copy(center = HandTapPoint(0f, .2f, 0f))).stage)
     }
 
+    @Test fun everyVisiblePadHasTheSameCenterRadiusAndFaceAsTheTouchDetector() {
+        for (side in WristSide.entries) for (face in HandTapFace.entries) {
+            val normal = HandTapPoint(.6f, .8f, 0f)
+            val surface = hand.copy(palmNormal = if (face == HandTapFace.PALM) normal else normal * -1f)
+            val targets = checkNotNull(HandTapSample.read(side, surface, null).targets)
+            assertEquals(listOf(0, 1, 2, 3), targets.pads.map { it.index })
+            for (pad in targets.pads) {
+                val joint = if (pad.index == 0) hand.palm else checkNotNull(hand.fingers[pad.index - 1])
+                assertEquals(joint.radius, (pad.skin - joint.center).dot(normal), .00001f)
+                val tip = HandTapJoint(pad.skin + normal * .006f, .006f)
+                val hit = HandTapSample.read(side, surface, tip)
+                assertEquals(HandTapSlot(side, face, pad.slot.region), hit.sample?.slot)
+                assertEquals(pad.index, hit.padIndex)
+                assertEquals(0f, checkNotNull(hit.sample).depth, .00001f)
+            }
+            val pad = targets.pads.first()
+            fun atOffset(offset: Float) = HandTapSample.read(side, surface, HandTapJoint(
+                pad.skin + normal * .006f + HandTapPoint(0f, 0f, -offset), .006f))
+            assertEquals(pad.index, atOffset(pad.radius - .0001f).padIndex)
+            assertNull(atOffset(pad.radius + .0001f).padIndex)
+        }
+    }
+
+    @Test fun missingJointsRemoveOnlyTheirOwnGuideAndMissingSurfaceRemovesAll() {
+        val surface = hand.copy(fingers = listOf(null, hand.fingers[1], null))
+        val reading = HandTapSample.read(WristSide.RIGHT, surface, null)
+        assertEquals(HandTapStage.TRACKING, reading.stage)
+        assertEquals(listOf(0, 2), reading.targets?.pads?.map { it.index })
+        assertNull(HandTapSample.read(WristSide.RIGHT, null, hand.palm).targets)
+        val curled = hand.copy(fingers = listOf(hand.palm, null, null))
+        assertEquals(listOf(0), HandTapTargets.from(WristSide.RIGHT, curled).pads.map { it.index })
+    }
+
     private fun hit(slot: HandTapSlot, depth: Float, tipHeight: Float = depth) =
         HandTapSample(slot, depth - .018f, HandTapPoint(0f, tipHeight, 0f), up)
 
