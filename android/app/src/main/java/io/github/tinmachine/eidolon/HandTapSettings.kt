@@ -75,8 +75,11 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
                             tracking.available -> "手の向きと指の位置を確認しています"
                             else -> "操作面の手と、反対の手の人差し指をカメラに向けてください"
                         })
+                        val progress = launcher.progress.value
                         Text(trackingLine("左手", tracking.leftPalm, tracking.leftTip))
+                        Text(progress.left.label, style = MaterialTheme.typography.bodySmall)
                         Text(trackingLine("右手", tracking.rightPalm, tracking.rightTip))
+                        Text(progress.right.label, style = MaterialTheme.typography.bodySmall)
                         launcher.confirmed.value?.let { Text("タップを確認　${it.label}", color = Color(0xFF8DEBD0)) }
                     } else {
                         if (assigned == null) Text("未設定")

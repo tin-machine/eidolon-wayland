@@ -112,6 +112,7 @@ impl Tracking {
         if palm.location_flags.contains(valid) {
             out[0] = 1.0;
             out[1..8].copy_from_slice(&sdk_pose(palm.pose));
+            out[35] = palm.radius;
         }
         // Report joints independently. A missing palm must not hide the tapping index tip.
         let positions = [
@@ -125,13 +126,18 @@ impl Tracking {
         let position_flags =
             xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::POSITION_TRACKED;
         let mut tracked = 0u8;
-        for (index, (chunk, joint)) in out[17..].chunks_exact_mut(3).zip(positions).enumerate() {
-            let joint = joints[joint.into_raw() as usize];
+        for (index, id) in positions.into_iter().enumerate() {
+            let joint = joints[id.into_raw() as usize];
             let p = joint.pose.position;
             if joint.location_flags.contains(position_flags)
                 && [p.x, p.y, p.z].iter().all(|value| value.is_finite())
             {
-                chunk.copy_from_slice(&[p.x, p.y, -p.z]);
+                let start = 17 + index * 3;
+                out[start..start + 3].copy_from_slice(&[p.x, p.y, -p.z]);
+                // Keep the index tip and finger surface radii together after the palm radius.
+                if index >= 2 {
+                    out[34 + index] = joint.radius;
+                }
                 tracked |= 1 << index;
             }
         }
@@ -177,7 +183,7 @@ pub(crate) fn sample(
     session: u64,
     proc_addr: usize,
     unobstructed: bool,
-    out: &mut [f32; 70],
+    out: &mut [f32; 80],
 ) -> bool {
     if instance == 0 || session == 0 || proc_addr == 0 {
         return false;
@@ -218,8 +224,8 @@ pub(crate) fn sample(
         {
             return true;
         }
-        current.sample(current.left, time, &mut out[..35]);
-        current.sample(current.right, time, &mut out[35..]);
+        current.sample(current.left, time, &mut out[..40]);
+        current.sample(current.right, time, &mut out[40..]);
         true
     })
 }

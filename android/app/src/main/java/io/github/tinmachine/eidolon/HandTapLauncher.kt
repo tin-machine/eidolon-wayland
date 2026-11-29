@@ -44,6 +44,11 @@ internal data class HandTapTracking(
     val available get() = leftPalm && rightTip || rightPalm && leftTip
 }
 
+internal data class HandTapProgress(
+    val left: HandTapStage = HandTapStage.TRACKING,
+    val right: HandTapStage = HandTapStage.TRACKING,
+)
+
 internal class HandTapLauncher(private val preferences: SharedPreferences) {
     private val scope = "hand_tap:"
     private val recognizer = HandTapRecognizer()
@@ -53,6 +58,8 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
     val confirmed = mutableStateOf<HandTapSlot?>(null)
     val tracking = mutableStateOf(HandTapTracking())
     val previewing = mutableStateOf(false)
+    val progress = mutableStateOf(HandTapProgress())
+    private var lastProgressLog = 0L
     private var lastTrackingLog = 0L
     var editing = false
         private set
@@ -104,6 +111,7 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         recognizer.reset()
         detected.value = null
         tracking.value = HandTapTracking()
+        progress.value = HandTapProgress()
     }
 
     private fun observation(now: Long, status: HandTapTracking) {
@@ -112,6 +120,16 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
             lastTrackingLog = now
         }
         tracking.value = status
+    }
+
+    private fun observeProgress(now: Long, value: HandTapProgress) {
+        val confirmed = value.left == HandTapStage.CONFIRMED || value.right == HandTapStage.CONFIRMED
+        if (value != progress.value && previewing.value && BuildConfig.DEBUG &&
+            (confirmed || now - lastProgressLog >= 400L)) {
+            android.util.Log.d("EidolonHandTap", value.toString())
+            lastProgressLog = now
+        }
+        progress.value = value
     }
 
     fun update(
@@ -131,17 +149,23 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         if (paused || !status.available) {
             recognizer.reset()
             detected.value = null
+            val stage = if (paused) HandTapStage.PAUSED else HandTapStage.TRACKING
+            observeProgress(now, HandTapProgress(stage, stage))
             return false
         }
-        val onLeft = left?.surface?.let { surface ->
-            right?.tip?.let { HandTapSample.from(WristSide.LEFT, surface, it) }
-        }
-        val onRight = right?.surface?.let { surface ->
-            left?.tip?.let { HandTapSample.from(WristSide.RIGHT, surface, it) }
-        }
-        val hit = if (onLeft == null || onRight == null) onLeft ?: onRight else null
+        val onLeft = HandTapSample.read(WristSide.LEFT, left?.surface, right?.tip)
+        val onRight = HandTapSample.read(WristSide.RIGHT, right?.surface, left?.tip)
+        val ambiguous = onLeft.sample != null && onRight.sample != null
+        val hit = if (ambiguous) null else onLeft.sample ?: onRight.sample
         detected.value = hit?.slot
         val tap = recognizer.sample(now, hit)
+        fun stage(side: WristSide, reading: HandTapReading) = when {
+            ambiguous -> HandTapStage.AMBIGUOUS
+            tap?.side == side -> HandTapStage.CONFIRMED
+            hit?.slot?.side == side -> recognizer.stage
+            else -> reading.stage
+        }
+        observeProgress(now, HandTapProgress(stage(WristSide.LEFT, onLeft), stage(WristSide.RIGHT, onRight)))
         if (tap != null) {
             if (editing) confirmed.value = tap
             else if (enabled.value) launch(tap)
