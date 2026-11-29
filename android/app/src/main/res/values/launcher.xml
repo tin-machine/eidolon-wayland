@@ -1,4 +1,5 @@
 <resources>
+    <item name="spatial_hand_tap_settings" type="id" />
     <item name="spatial_app_shelf" type="id" />
     <item name="spatial_launcher_wrist" type="id" />
     <item name="spatial_launcher_preview" type="id" />

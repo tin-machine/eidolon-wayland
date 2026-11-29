@@ -126,7 +126,7 @@ pub unsafe fn sample_hands(
     session: u64,
     proc_addr: usize,
     unobstructed: bool,
-    out: &mut [f32; 32],
+    out: &mut [f32; 70],
 ) -> bool {
     xr::hands::sample(instance, session, proc_addr, unobstructed, out)
 }

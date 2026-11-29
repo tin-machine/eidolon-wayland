@@ -113,6 +113,32 @@ impl Tracking {
             return;
         }
         out[0] = 1.0;
+        // Keep the first 16 floats compatible with the wrist pose and aim.
+        let positions = [
+            xr::HandJointEXT::WRIST,
+            xr::HandJointEXT::MIDDLE_PROXIMAL,
+            xr::HandJointEXT::INDEX_TIP,
+            xr::HandJointEXT::INDEX_INTERMEDIATE,
+            xr::HandJointEXT::MIDDLE_INTERMEDIATE,
+            xr::HandJointEXT::RING_INTERMEDIATE,
+        ];
+        let position_flags =
+            xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::POSITION_TRACKED;
+        let mut tracked = 0;
+        for (chunk, joint) in out[17..].chunks_exact_mut(3).zip(positions) {
+            let joint = joints[joint.into_raw() as usize];
+            let p = joint.pose.position;
+            if !joint.location_flags.contains(position_flags)
+                || ![p.x, p.y, p.z].iter().all(|value| value.is_finite())
+            {
+                break;
+            }
+            chunk.copy_from_slice(&[p.x, p.y, -p.z]);
+            tracked += 1;
+        }
+        if tracked == positions.len() {
+            out[16] = 1.0;
+        }
         out[1..8].copy_from_slice(&sdk_pose(palm.pose));
         if aim.status.contains(xr::HandTrackingAimFlagsFB::VALID) {
             out[8] = if aim
@@ -155,7 +181,7 @@ pub(crate) fn sample(
     session: u64,
     proc_addr: usize,
     unobstructed: bool,
-    out: &mut [f32; 32],
+    out: &mut [f32; 70],
 ) -> bool {
     if instance == 0 || session == 0 || proc_addr == 0 {
         return false;
@@ -196,8 +222,8 @@ pub(crate) fn sample(
         {
             return true;
         }
-        current.sample(current.left, time, &mut out[..16]);
-        current.sample(current.right, time, &mut out[16..]);
+        current.sample(current.left, time, &mut out[..35]);
+        current.sample(current.right, time, &mut out[35..]);
         true
     })
 }

@@ -170,7 +170,7 @@ pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeSamp
     output: jni::objects::JFloatArray<'a>,
 ) -> jni::sys::jboolean {
     env.with_env(|env| {
-        let mut values = [0.0; 32];
+        let mut values = [0.0; 70];
         let available = unsafe {
             eidolon_spatial_anchor::sample_hands(
                 instance as u64,

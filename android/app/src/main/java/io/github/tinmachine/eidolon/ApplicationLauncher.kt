@@ -50,7 +50,7 @@ internal enum class LauncherSource(val profile: String, val title: String, val l
     UBUNTU(LinuxConnectionProfile.ID, "Ubuntu", true),
 }
 
-private fun icon(name: String): String = when(name) {
+internal fun launcherIcon(name: String): String = when(name) {
     "builtin:terminal" -> ">_"
     "builtin:editor" -> "✎"
     "builtin:game" -> "★"
@@ -361,7 +361,7 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
         }
     }, colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFF402E48)), border = BorderStroke(1.dp, Color(0xFFA987A5))) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(icon(entry.icon), color = candy)
+            Text(launcherIcon(entry.icon), color = candy)
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                 Text(entry.label, color = Color.White, style = MaterialTheme.typography.titleMedium)
                 Text(hostName(source), color = Color(0xFFBBF2DC))
