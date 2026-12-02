@@ -113,6 +113,7 @@ internal fun ControlPanel(
             Text("Runtime: ${NativeSessionHost.summary.value}",color=Color.White)
             Text(NativeSessionHost.credentialSummary.value,color=Color.White)
             ConnectionSettings()
+            WorkingSetControls()
             if(!linux) Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 Button(onClick=allowTermux) {Text("Termux連携を許可")}
                 Button(onClick=openTermux) {Text("Termuxを開く")}

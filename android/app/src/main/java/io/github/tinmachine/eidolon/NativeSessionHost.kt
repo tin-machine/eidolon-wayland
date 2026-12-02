@@ -2275,6 +2275,33 @@ object NativeSessionHost {
         }.toMap()
     }
 
+    @Volatile private var activeWorkingSets = WorkingSets()
+    internal val workingSets = mutableStateOf(activeWorkingSets)
+    internal val workingSetWindows = mutableStateOf<List<WorkingWindowRow>>(emptyList())
+    internal val workingSetMessage = mutableStateOf<String?>(null)
+
+    internal fun workingWindowVisible(runtime: Long, target: JSONObject): Boolean =
+        activeWorkingSets.visible(WorkingWindow.from(runtime, target))
+
+    internal fun publishWorkingSetWindows(rows: List<WorkingWindowRow>) = inputIntents.serial {
+        if (workingSetWindows.value != rows) workingSetWindows.value = rows
+    }
+
+    internal fun changeWorkingSet(set: WorkingSet, window: WorkingWindow? = null) = inputIntents.serial {
+        if (window != null && workingSetWindows.value.none { it.key == window }) return@serial
+        if (!runtimeAdmission.open() || !activityVisible.get() || xrState.get() != "FOCUSED" ||
+            debugSdkLease.blocksProduct() || editing.get() || windowOperation.get() != null ||
+            imeRawBlocked.get() || resetInputLocked() != NativeBridge.ACCEPTED) {
+            workingSetMessage.value = "窓の操作や IME 入力を終了してから切り替えてください。"
+            return@serial
+        }
+        val retained = activeWorkingSets.assignments.filterKeys { ownsWorkspaceRuntime(it.runtime) }
+        val snapshot = activeWorkingSets.copy(assignments = retained)
+        activeWorkingSets = if (window == null) snapshot.copy(active = set) else snapshot.assign(window, set)
+        workingSets.value = activeWorkingSets
+        workingSetMessage.value = null
+    }
+
     @Volatile private var mousepadGate = MousepadAnchorGate()
     @Volatile private var mousepadAnchorCandidate: AnchorWindow? = null
 
@@ -2289,7 +2316,8 @@ object NativeSessionHost {
 
     /** workerで捕捉した群metadataだけを見る。最終native gateはenqueue後にも照合する。 */
     fun windowGroupInputAllowed(runtime:Long,target:JSONObject):Boolean = runCatching {
-        if (runtime == handle) mousepadAnchorInputAllowed(runtime,target) && groupInputGate.get().allows(WindowGroupWire.key(runtime,target))
+        if (!workingWindowVisible(runtime, target)) false
+        else if (runtime == handle) mousepadAnchorInputAllowed(runtime,target) && groupInputGate.get().allows(WindowGroupWire.key(runtime,target))
         else ownsWorkspaceRuntime(runtime) && companionInputTargets.containsKey("$runtime:${targetIdentity(target)}")
     }.getOrDefault(false)
     internal fun ackWindowGroupGeometry(owner:WindowGroupPresentation.Owned,actual:JSONObject,frame:String):String?=inputIntents.serial {
@@ -2354,6 +2382,7 @@ object NativeSessionHost {
     internal fun focusAfterSummon(control: WindowControlTicket) = inputIntents.serial {
         if (summonInputIntent() != control.intent || !ownsWorkspaceRuntime(control.runtime)) return@serial
         val target = JSONObject(control.target)
+        if (!workingWindowVisible(control.runtime, target)) return@serial
         val state = runCatching { JSONObject(NativeBridge.nativeUiSnapshot(control.runtime, false)).getJSONObject("runtime") }
             .getOrNull() ?: return@serial
         if (state.getJSONObject("render").optLong("theme_revision", -1) != control.revision ||
