@@ -138,6 +138,8 @@ private fun JSONArray?.rows(): Sequence<JSONObject> =
 
 /** Receipts use a null request for start_app, and a command ID for launch_terminal. */
 internal class TermuxAppObservation(val session: String, val nonce: String, val request: String?) {
+    private var mappedTerminal = false
+
     fun read(state: JSONObject): AppObservation? {
         val remote = remoteForLaunch(state) ?: return null
         val receipt = (remote.optJSONArray("gui_receipts").rows() +
@@ -160,8 +162,14 @@ internal class TermuxAppObservation(val session: String, val nonce: String, val 
             else -> return null
         }
         val cookie = prefix + nonce + "-" + launch.optString("terminal_id")
-        return if (app.optJSONArray("windows").rows().any { it.opt("app_id") == cookie && it.opt("life") == "Mapped" })
-            AppObservation.Displayed else null
+        val matchingWindows = app.optJSONArray("windows").rows().filter { it.opt("app_id") == cookie }.toList()
+        if (matchingWindows.any { it.opt("life") == "Mapped" }) {
+            if (launch.optString("mode") == "terminal") mappedTerminal = true
+            return AppObservation.Displayed
+        }
+        if (mappedTerminal && matchingWindows.isEmpty() &&
+            state.optJSONObject("transport")?.optString("state") == "Ready") return AppObservation.Completed
+        return null
     }
 
     fun event(state: JSONObject): String? {

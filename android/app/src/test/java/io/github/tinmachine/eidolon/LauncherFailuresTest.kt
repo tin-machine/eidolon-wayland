@@ -83,6 +83,25 @@ class LauncherFailuresTest {
         assertEquals(AppObservation.Completed, watch.read(state(code = 0)))
     }
 
+    @Test fun closingOnlyTheSelectedTerminalDoesNotKeepItsCardRunning() {
+        val snapshot = state("47")
+        val transport = snapshot.getJSONObject("transport").put("state", "Ready")
+        val remote = transport.getJSONObject("app_forward").getJSONObject("remote")
+        remote.remove("gui_receipts")
+        remote.getJSONArray("terminal_launches").getJSONObject(0).put("mode", "terminal")
+        val own = JSONObject().put("life", "Mapped").put("app_id", "io.github.tinmachine.eidolon.foot.t-$nonce-1")
+        val other = JSONObject().put("life", "Mapped").put("app_id", "io.github.tinmachine.eidolon.foot.t-$nonce-2")
+        val app = JSONObject().put("session", "7").put("nonce", nonce).put("windows", JSONArray().put(own).put(other))
+        snapshot.put("app", app)
+        val watch = TermuxAppObservation("7", nonce, "47")
+        assertEquals(AppObservation.Displayed, watch.read(snapshot))
+        app.put("windows", JSONArray().put(other))
+        transport.put("state", "Failed")
+        assertNull(watch.read(snapshot))
+        transport.put("state", "Ready")
+        assertEquals(AppObservation.Completed, watch.read(snapshot))
+    }
+
     @Test fun aHelperWindowDoesNotClearTheWarning() {
         val snapshot = state("47")
         val remote = snapshot.getJSONObject("transport").getJSONObject("app_forward").getJSONObject("remote")
