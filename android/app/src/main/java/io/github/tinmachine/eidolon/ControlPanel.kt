@@ -162,6 +162,7 @@ internal fun ControlPanel(
                 Button(onClick={NativeSessionHost.setBackground("passthrough")}) { Text("現実を背景に") }
                 Button(onClick={NativeSessionHost.setBackground("virtual")}) { Text("単色の背景に") }
             }
+            InputShortcutSettings()
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 Button(onClick={NativeSessionHost.setKeyboardLayout("us")}) { Text("US配列") }
                 Button(onClick={NativeSessionHost.setKeyboardLayout("jis")}) { Text("JIS配列") }
