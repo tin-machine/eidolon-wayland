@@ -51,6 +51,11 @@ Eidolonの「設定と詳細」→「Termux連携を許可」でAndroidの権限
 開発用ADBからの同等導入は`python3 scripts/quest-setup-extensions --serial SERIAL --grant-run-command`。
 変更前の設定fileはTermux内のprivate backupへ保存される。
 
+「設定と詳細」の「Termux を開いてサービスを開始」を押すと、Termux の画面が開きます。
+Eidolon に戻り、「Termux のフォアグラウンドサービス」で Android が最後に記録した開始・停止時刻を確認できます。
+初回は「使用状況へのアクセスを設定」から Eidolon に閲覧を許可してください。Termux を開く操作はこの許可がなくても使えます。
+「記録を更新」は端末の起動後、直近24時間の履歴を読み直します。記録がなければ「不明」と表示します。
+
 `eidolon-sshd`サービスをまだ作っていない初回環境では、Eidolonを切断した状態で
 `bash scripts/termux-bootstrap.sh 'ssh-ed25519 AAAA…'`へ許可するクライアントの公開鍵を渡す。
 既存鍵は保持し、loopback:8022専用のserviceを構成する。通常の更新のたびにbootstrapは実行しない。
