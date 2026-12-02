@@ -1,6 +1,4 @@
 """Read the authenticated user's Linux application menu without activating apps."""
-from __future__ import annotations
-
 import hashlib
 import json
 import os
@@ -168,9 +166,19 @@ def resolve_revision(revision):
 def main():
     try:
         if len(sys.argv) == 1:
-            result = catalog(desktop_entries())
+            entries = desktop_entries()
+            result = catalog(entries)
             if len(result["entries"]) > MAX_ENTRIES:
                 raise ValueError("desktop_entry_limit")
+            add_icons = globals().get("add_launcher_pngs")
+            if add_icons is not None:
+                from gi.repository import GLib, Gio
+                theme = ""
+                source = Gio.SettingsSchemaSource.get_default()
+                if source is not None and source.lookup("org.gnome.desktop.interface", True) is not None:
+                    theme = Gio.Settings.new("org.gnome.desktop.interface").get_string("icon-theme")
+                roots = [Path(GLib.get_user_data_dir()), *map(Path, GLib.get_system_data_dirs())]
+                add_icons(result, {entry.get_id(): entry.get_string("Icon") for entry in entries}, roots, theme=theme)
         elif len(sys.argv) == 3 and sys.argv[1] == "resolve":
             result = resolve_revision(sys.argv[2])
         else:

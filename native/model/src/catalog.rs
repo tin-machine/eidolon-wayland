@@ -104,6 +104,8 @@ pub enum Operation {
         path: String,
         #[serde(default)]
         diagnostics: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        known_icons: Vec<String>,
     },
     Save {
         path: String,
@@ -133,7 +135,14 @@ impl Operation {
                     && expected_revision.as_ref().is_none_or(|v| hash(v))
                     && definition.valid()
             }
-            Self::Shelf { path, .. } | Self::Reload { path } => text(path, 1024),
+            Self::Shelf {
+                path, known_icons, ..
+            } => {
+                text(path, 1024)
+                    && known_icons.len() <= 128
+                    && known_icons.iter().all(|value| hash(value))
+            }
+            Self::Reload { path } => text(path, 1024),
             Self::Page { revision, offset } => {
                 hash(revision) && *offset <= 64 && offset.is_multiple_of(8)
             }

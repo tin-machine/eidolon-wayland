@@ -6,6 +6,8 @@ import org.json.JSONObject
 data class LauncherEntry(
     val id: String, val label: String, val icon: String, val available: Boolean, val error: String?,
     val desktopId: String? = null,
+    val iconHash: String? = null,
+    val iconPng: String? = null,
 )
 
 internal fun LauncherEntry.matchesShelfQuery(query: String, linux: Boolean, host: String, source: String): Boolean =
@@ -48,14 +50,20 @@ internal object UbuntuSystemdLauncher {
         if (reply.optInt("code") != NativeBridge.ACCEPTED || catalog.optString("session") != session) return null
         val entries = catalog.optJSONArray("ubuntu_systemd_installed") ?: return null
         buildList {
-            if (chromeAvailable) add(LauncherEntry(ChromeId, "Google Chrome", "builtin:web", true, null, ChromeId))
+            if (chromeAvailable) {
+                val chrome = (0 until entries.length()).asSequence().map(entries::getJSONObject)
+                    .firstOrNull { it.optString("id") == ChromeId }
+                add(LauncherEntry(ChromeId, "Google Chrome", "builtin:web", true, null, ChromeId,
+                    chrome?.opt("icon_hash") as? String, chrome?.opt("icon_png") as? String))
+            }
             for (i in 0 until entries.length()) {
                 val entry = entries.getJSONObject(i)
                 val desktopId = entry.getString("id")
                 if (desktopId == ChromeId) continue
                 val error = entry.optString("disabled_reason").takeUnless { entry.isNull("disabled_reason") }
                 add(LauncherEntry(entry.getString("revision"), entry.getString("name"),
-                    "builtin:script", error == null, error, desktopId))
+                    "builtin:script", error == null, error, desktopId,
+                    entry.opt("icon_hash") as? String, entry.opt("icon_png") as? String))
             }
         }
     }.getOrNull()

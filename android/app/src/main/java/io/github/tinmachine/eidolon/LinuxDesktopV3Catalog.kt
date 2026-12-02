@@ -69,7 +69,8 @@ class LinuxDesktopV3Catalog private constructor(
             val revisions = mutableSetOf<String>()
             return installed.map { value ->
                 val row = value as? Map<*, *> ?: error("DESKTOP_CATALOG_INVALID")
-                require(row.keys == installedFields)
+                require(row.keys.containsAll(installedFields) &&
+                    row.keys.all { it in installedFields || it == "icon_hash" || it == "icon_png" })
                 val desktopId = row["id"] as? String ?: error("DESKTOP_CATALOG_INVALID")
                 val label = row["name"] as? String ?: error("DESKTOP_CATALOG_INVALID")
                 val revision = row["revision"] as? String ?: error("DESKTOP_CATALOG_INVALID")
@@ -77,7 +78,8 @@ class LinuxDesktopV3Catalog private constructor(
                 require(desktopId.endsWith(".desktop") && desktopIds.add(desktopId) &&
                     label.isNotBlank() && LinuxStorageIdentity.hex(revision, 64) && revisions.add(revision) &&
                     (reason == null || reason is String && reason in disabledReasons))
-                LauncherEntry("desktop-entry:$revision", label, "", reason == null, reason as String?, desktopId)
+                LauncherEntry("desktop-entry:$revision", label, "", reason == null, reason as String?, desktopId,
+                    row["icon_hash"] as? String, row["icon_png"] as? String)
             }.sortedBy { it.label.lowercase() }
         }
 

@@ -258,7 +258,10 @@ internal class TermuxShelfSession(
             update(view.copy(message = catalogMessage))
         if (wantMenu) {
             wantMenu = false
-            request = send("catalog", JSONObject().put("session", session).put("operation", JSONObject().put("kind", "shelf").put("path", path).put("diagnostics", slot == 0)))
+            val operation = JSONObject().put("kind", "shelf").put("path", path).put("diagnostics", slot == 0)
+            val args = JSONObject().put("session", session).put("operation", operation)
+            if (slot == 0) operation.put("known_icons", org.json.JSONArray(LauncherIconCache.knownTermuxIcons(context)))
+            request = send("catalog", args)
             if (request == null) fail("Termux の一覧取得を開始できません")
         }
         if (request != null) {
@@ -271,7 +274,8 @@ internal class TermuxShelfSession(
                 val entries = List(rows.length()) {
                     val row = rows.getJSONObject(it)
                     LauncherEntry(row.getString("id"), row.getString("label"), row.getString("icon"), row.getBoolean("available"),
-                        row.optString("error").takeUnless { row.isNull("error") }, row.opt("desktop_id") as? String)
+                        row.optString("error").takeUnless { row.isNull("error") }, row.opt("desktop_id") as? String,
+                        row.opt("icon_hash") as? String, row.opt("icon_png") as? String)
                 }
                 update(LauncherUi(runtime = owner, session = session, path = path, connected = true, canStop = true,
                     entries = entries, total = entries.size, revision = data.getString("revision"), builtin = data.getBoolean("builtin"),

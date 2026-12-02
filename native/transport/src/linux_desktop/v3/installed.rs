@@ -6,8 +6,11 @@ use std::collections::BTreeSet;
 use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const SOURCE: &str =
-    include_str!("../../../../../scripts/linux/eidolon_desktop_entries.py");
+pub(crate) const SOURCE: &str = concat!(
+    include_str!("../../../../../scripts/launcher_icons.py"),
+    "\n",
+    include_str!("../../../../../scripts/linux/eidolon_desktop_entries.py")
+);
 const MAX_CATALOG_BYTES: usize = 512 * 1024;
 const MAX_ENTRIES: usize = 1024;
 
@@ -18,6 +21,10 @@ pub struct InstalledApp {
     name: String,
     revision: Hash,
     disabled_reason: Option<DisabledReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon_hash: Option<Hash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon_png: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -85,6 +92,10 @@ pub(crate) async fn discover<H: client::Handler>(
                         .chars()
                         .chain(entry.name.chars())
                         .any(char::is_control)
+                    || entry
+                        .icon_png
+                        .as_ref()
+                        .is_some_and(|png| png.len() > 10_924)
                     || !seen_ids.insert(&entry.id)
                     || !seen_revisions.insert(entry.revision.as_str())
             })
