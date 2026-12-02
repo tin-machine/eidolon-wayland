@@ -26,8 +26,8 @@ internal class TermuxShelfSession(
     private var attempt: LauncherFailures.Attempt? = null
     private var observation: TermuxAppObservation? = null
     private val failures get() = NativeSessionHost.appFailures
-    private fun endObservation() {
-        attempt?.let(failures::finish)
+    private fun endObservation(disconnected: Boolean = false) {
+        attempt?.let { if (disconnected) failures.unconfirmed(it) else failures.finish(it) }
         attempt = null
         observation = null
     }
@@ -63,7 +63,7 @@ internal class TermuxShelfSession(
 
     fun unavailable(reason: String) = update(LauncherUi(message = reason, firstFailure = "TERMUX_UNAVAILABLE"))
     private fun fail(reason: String, log: String = "Termux · 起動要求の完了を確認できませんでした") {
-        attempt?.takeIf { observation != null && !presentedApp }?.let { failures.record(it, AppFailure(reason, log)) }
+        attempt?.takeIf { !presentedApp }?.let { failures.record(it, AppFailure(reason, log)) }
         endObservation()
         queuedApp = null
         if (slot > 0) stop()
@@ -189,6 +189,7 @@ internal class TermuxShelfSession(
                 AppObservation.Displayed -> if (!presentedApp) {
                     launchRequest = null
                     presentedApp = true
+                    failures.running(active)
                     failures.record(active, null)
                     val owner = tx.optJSONObject("app_forward")?.optJSONObject("remote")
                     val leaseMessage = if (owner?.opt("gui_lease_supported") == false)
@@ -210,7 +211,7 @@ internal class TermuxShelfSession(
         }
         if (presentedApp && (running in setOf(null, "stopped") || phase in setOf("Failed", "Disconnected"))) {
             presentedApp = false
-            endObservation()
+            endObservation(disconnected = phase in setOf("Failed", "Disconnected"))
             if (slot > 0) stop()
         }
         if (stopping) {
@@ -259,7 +260,10 @@ internal class TermuxShelfSession(
             update(view.copy(message = catalogMessage))
         if (wantMenu) {
             wantMenu = false
-            request = send("catalog", JSONObject().put("session", session).put("operation", JSONObject().put("kind", "shelf").put("path", path).put("diagnostics", slot == 0)))
+            val operation = JSONObject().put("kind", "shelf").put("path", path).put("diagnostics", slot == 0)
+            val args = JSONObject().put("session", session).put("operation", operation)
+            if (slot == 0) operation.put("known_icons", org.json.JSONArray(LauncherIconCache.knownTermuxIcons(context)))
+            request = send("catalog", args)
             if (request == null) fail("Termux の一覧取得を開始できません")
         }
         if (request != null) {
@@ -273,7 +277,8 @@ internal class TermuxShelfSession(
                     val row = rows.getJSONObject(it)
                     LauncherEntry(row.getString("id"), row.getString("label"), row.getString("icon"), row.getBoolean("available"),
                         row.optString("error").takeUnless { row.isNull("error") }, row.opt("desktop_id") as? String,
-                        (row.opt("waypipe_compression") as? String)?.takeIf { it in setOf("none", "lz4", "zstd") })
+                        waypipeCompression = (row.opt("waypipe_compression") as? String)?.takeIf { it in setOf("none", "lz4", "zstd") },
+                        iconHash = row.opt("icon_hash") as? String, iconPng = row.opt("icon_png") as? String)
                 }
                 update(LauncherUi(runtime = owner, session = session, path = path, connected = true, canStop = true,
                     entries = entries, total = entries.size, revision = data.getString("revision"), builtin = data.getBoolean("builtin"),

@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 
-def desktop_rows(roots):
+def desktop_rows(roots, icons=None):
     seen = set()
     for root in roots:
         applications = root / "applications"
@@ -33,8 +33,10 @@ def desktop_rows(roots):
                     continue
             except (KeyError, UnicodeError, OSError, configparser.Error):
                 continue
-            yield dict(id="xdg-" + hashlib.sha256(desktop_id.encode()).hexdigest()[:40],
-                       label=name, icon="builtin:script", available=False,
+            app_id = "xdg-" + hashlib.sha256(desktop_id.encode()).hexdigest()[:40]
+            if icons is not None:
+                icons[app_id] = entry.get("Icon")
+            yield dict(id=app_id, label=name, icon="builtin:script", available=False,
                        error="GUI_NOT_VERIFIED", desktop_id=desktop_id)
 
 
@@ -117,7 +119,7 @@ def recent_crashes(home, catalog):
         return []
 
 
-def main(path, expected_hash, diagnostics=False):
+def main(path, expected_hash, diagnostics=False, known_icons=()):
     home = Path.home()
     helper = home / ".local/lib/eidolon/eidolon-session.py"
     source = helper.read_bytes()
@@ -135,12 +137,18 @@ def main(path, expected_hash, diagnostics=False):
     prefix = Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"))
     roots = [Path(os.environ.get("XDG_DATA_HOME", home / ".local/share"))]
     roots.extend(Path(item) for item in os.environ.get("XDG_DATA_DIRS", str(prefix / "share")).split(":") if item)
-    entries.extend(desktop_rows(roots))
+    icons = {app['id']: app.get('icon') for app in catalog.apps}
+    entries.extend(desktop_rows(roots, icons))
     if len(entries) > 2048:
         raise ValueError("catalog_limit")
-    print(json.dumps(dict(revision=catalog.revision, builtin=catalog.path is None, entries=entries,
-                          crashes=recent_crashes(home, catalog) if diagnostics else [])))
+    payload = dict(revision=catalog.revision, builtin=catalog.path is None, entries=entries,
+                   crashes=recent_crashes(home, catalog) if diagnostics else [])
+    add_icons = globals().get('add_launcher_pngs')
+    if add_icons is not None:
+        add_icons(payload, icons, roots, known_icons, os.environ.get('GTK_THEME', ''))
+    print(json.dumps(payload, ensure_ascii=False))
 
 
 if __name__ == "__main__":
-    main(bytes.fromhex(sys.argv[1]).decode(), sys.argv[2], sys.argv[3:] == ["1"])
+    main(bytes.fromhex(sys.argv[1]).decode(), sys.argv[2], sys.argv[3:4] == ["1"],
+         set(sys.argv[4].split(",")) if len(sys.argv) > 4 else ())

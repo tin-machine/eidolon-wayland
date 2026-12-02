@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:installLocation="auto">
     <uses-feature android:name="android.hardware.vr.headtracking" android:required="true" />
     <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false" />
@@ -10,6 +11,9 @@
     <uses-permission android:name="com.oculus.permission.USE_ANCHOR_API" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
+    <!-- 利用者が Android の「使用状況へのアクセス」で許可したときに履歴を読む。 -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
     <queries><package android:name="com.termux" /></queries>
     <application android:allowBackup="false" android:label="Eidolon"
         android:theme="@style/EidolonTheme" android:supportsRtl="true">

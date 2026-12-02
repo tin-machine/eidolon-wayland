@@ -35,15 +35,31 @@ pub(crate) async fn shelf<H: russh::client::Handler>(
     client: &russh::client::Handle<H>,
     path: &str,
     diagnostics: bool,
+    known_icons: &[String],
     cancel: &CancellationToken,
 ) -> Result<serde_json::Value, &'static str> {
-    const SOURCE: &str = include_str!("../../../scripts/termux/eidolon-shelf.py");
+    const SOURCE: &str = concat!(
+        include_str!("../../../scripts/launcher_icons.py"),
+        "\n",
+        include_str!("../../../scripts/termux/eidolon-shelf.py")
+    );
+    if known_icons.len() > 128
+        || known_icons.iter().any(|hash| {
+            hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        })
+    {
+        return Err("INVALID_ARGUMENT");
+    }
     let encoded: String = path.bytes().map(|b| format!("{b:02x}")).collect();
     let command = format!(
-        "exec {PYTHON} -I -B -c '{}' {encoded} {},{PRE_APP_COMPRESSION_SCRIPT},{PRE_GUI_LEASE_SCRIPT} {}",
+        "exec {PYTHON} -I -B -c '{}' {encoded} {},{PRE_APP_COMPRESSION_SCRIPT},{PRE_GUI_LEASE_SCRIPT} {} '{}'",
         SOURCE.replace(char::from(39), "'\\''"),
         script_hash(),
-        u8::from(diagnostics)
+        u8::from(diagnostics),
+        known_icons.join(",")
     );
     let read = async {
         let channel = client

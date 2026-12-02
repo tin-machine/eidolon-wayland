@@ -117,6 +117,7 @@ class MainActivity : AppSystemActivity() {
     }
     private val mouse by lazy { PhysicalMouse(applicationContext, nativePanels) }
     private val openDetails = mutableIntStateOf(0)
+    private val settingsResumeCount = mutableIntStateOf(0)
     private var handExtensions = emptySet<String>()
     private val spatialLauncher: SpatialLauncher by lazy {
         SpatialLauncher(applicationContext, ::ownsScene, { view, window ->
@@ -210,7 +211,9 @@ class MainActivity : AppSystemActivity() {
                     setContent {
                         MaterialTheme {
                             ControlPanel(
-                                ::chooseTheme, ::allowTermux, ::openTermux, mouse.enabled.value,
+                                ::chooseTheme, ::allowTermux, ::openTermux,
+                                { TermuxServiceSettings(this@MainActivity, settingsResumeCount.intValue, ::openTermux) },
+                                mouse.enabled.value,
                                 { if (ownsScene()) mouse.toggle() },
                                 { hud.enabled.value }, hud::toggle, hud::recenter, { hud.rotation.value }, hud::toggleRotation,
                                 hud.preset.value, hud::selectPreset,
@@ -300,12 +303,22 @@ class MainActivity : AppSystemActivity() {
     }
     private fun openTermux() {
         NativeSessionHost.resetInput()
-        packageManager.getLaunchIntentForPackage("com.termux")?.let {
-            try {startActivity(it)} catch(_:android.content.ActivityNotFoundException) { }
+        val intent = packageManager.getLaunchIntentForPackage("com.termux")
+        if (intent == null) {
+            Toast.makeText(this, "Termux が見つかりません", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            startActivity(intent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            Toast.makeText(this, "Termux を開けませんでした", Toast.LENGTH_SHORT).show()
+        } catch (_: SecurityException) {
+            Toast.makeText(this, "Termux の起動が許可されていません", Toast.LENGTH_SHORT).show()
         }
     }
     override fun onResume() {
         super.onResume()
+        settingsResumeCount.intValue++
         deviceMetrics.start()
         resumed=true
         hud.setActive(ownsScene() && observedXr in setOf("VISIBLE", "FOCUSED"))

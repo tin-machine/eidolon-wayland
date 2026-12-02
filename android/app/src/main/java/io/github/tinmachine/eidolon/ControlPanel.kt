@@ -18,6 +18,7 @@ internal fun ControlPanel(
     chooseTheme: () -> Unit,
     allowTermux: () -> Unit,
     openTermux: () -> Unit,
+    termuxServiceControls: @Composable () -> Unit,
     mouseEnabled: Boolean,
     toggleMouse: () -> Unit,
     hudEnabled: () -> Boolean,
@@ -113,10 +114,9 @@ internal fun ControlPanel(
             Text("Runtime: ${NativeSessionHost.summary.value}",color=Color.White)
             Text(NativeSessionHost.credentialSummary.value,color=Color.White)
             ConnectionSettings()
-            if(!linux) Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                Button(onClick=allowTermux) {Text("Termux連携を許可")}
-                Button(onClick=openTermux) {Text("Termuxを開く")}
-            }
+            WorkingSetControls()
+            if(!linux) Button(onClick=allowTermux) {Text("Termux連携を許可")}
+            termuxServiceControls()
             for (window in NativeSessionHost.windowChoices.value) {
                 Text("ウィンドウ ${window.window} · 初期枠: ${WindowBudget.position(window.slot)}",color=Color.White)
                 if(window.ambiguous) Text("同じアプリを複数開いているため、配置は今回の接続中に保持します",color=Color.White)
@@ -163,6 +163,7 @@ internal fun ControlPanel(
                 Button(onClick={NativeSessionHost.setBackground("passthrough")}) { Text("現実を背景に") }
                 Button(onClick={NativeSessionHost.setBackground("virtual")}) { Text("単色の背景に") }
             }
+            InputShortcutSettings()
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 Button(onClick={NativeSessionHost.setKeyboardLayout("us")}) { Text("US配列") }
                 Button(onClick={NativeSessionHost.setKeyboardLayout("jis")}) { Text("JIS配列") }

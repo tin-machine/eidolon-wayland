@@ -114,7 +114,8 @@ internal fun HandTapSettings(launcher: HandTapLauncher, close: () -> Unit) {
                                         onClick = { HandTapAssignment.create(source, entry)?.let { launcher.assign(selected, it) } },
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Text("${launcherIcon(entry.icon)}  ${entry.label}", Modifier.weight(1f),
+                                        LauncherAppIcon(source, state, entry)
+                                        Text(entry.label, Modifier.padding(start = 6.dp).weight(1f),
                                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }

@@ -349,6 +349,7 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
     val host = launcherSourceKey(source)
     val key = remember(host, state.path, entry.id, entry.desktopId) { launcherAppKey(source, state, entry) }
     val failure = NativeSessionHost.appFailures.reason(key)
+    val runState = NativeSessionHost.appFailures.runState(key)
     val favorite = launcherFavoriteKey(source, entry)
     val refusal = NativeSessionHost.launcherCapacity.value.refusal(source)
     val live = refusal == null && state.connected && !state.menuRefreshFailed && !state.busy && entry.available &&
@@ -361,10 +362,12 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
         }
     }, colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFF402E48)), border = BorderStroke(1.dp, Color(0xFFA987A5))) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(launcherIcon(entry.icon), color = candy)
+            LauncherAppIcon(source, state, entry)
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                 Text(entry.label, color = Color.White, style = MaterialTheme.typography.titleMedium)
                 Text(hostName(source), color = Color(0xFFBBF2DC))
+                if (runState != null) Text(runState.label, color = Color(0xFFBBF2DC),
+                    style = MaterialTheme.typography.bodySmall)
                 if (showDesktopId) entry.desktopId?.let {
                     Text(it, color = Color.White, style = MaterialTheme.typography.bodySmall)
                 }
