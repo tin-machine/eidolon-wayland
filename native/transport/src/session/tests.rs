@@ -1088,7 +1088,8 @@ async fn pending_receipt_blocks_remote_start_then_survives_controller_recreation
             request(20),
             crate::catalog::Operation::Shelf {
                 path: "registered-apps.toml".into(),
-                diagnostics: false
+                diagnostics: false,
+                known_icons: vec![],
             }
         ),
         Status::Accepted
