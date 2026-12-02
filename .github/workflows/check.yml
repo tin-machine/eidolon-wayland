@@ -66,7 +66,7 @@ jobs:
       - name: Resolve the registered documentation-system smoke-test
         run: python3 scripts/docs.py context --feature documentation-system --task D3 --format json
 
-  host:
+  host-native:
     needs: scope
     if: ${{ needs.scope.outputs.host == 'true' }}
     runs-on: ubuntu-24.04
@@ -85,16 +85,48 @@ jobs:
           key: ${{ runner.os }}-host-debug-rust1.95.0-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - name: Rust固定版を導入
         run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy --target aarch64-linux-android
-      - name: SSH・GTK fixture用の依存を導入
-        run: python3 scripts/ci/install_apt_deps.py openssh-server ninja-build bison perl patch cmake pkg-config libgtk-3-dev xvfb
-      - name: host suiteを検証
-        run: scripts/check-host --suite all
+      - name: SSH・nativeビルド用の依存を導入
+        run: python3 scripts/ci/install_apt_deps.py openssh-server ninja-build bison perl patch cmake pkg-config
+      - name: Hostのnative suiteを検証
+        run: scripts/check-host --suite native
       - name: Waypipe経由clipboardの上限と仲介bufferの範囲を確認
         run: scripts/check-waypipe-clipboard
       - name: Waypipe両端でIMEの配送・失効・資源回収を検証
         run: scripts/check-waypipe-ime
 
-  android:
+  host-python:
+    needs: scope
+    if: ${{ needs.scope.outputs.host == 'true' || needs.scope.outputs.android == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: GTK fixture用の依存を導入
+        run: python3 scripts/ci/install_apt_deps.py pkg-config libgtk-3-dev xvfb
+      - name: HostのPython suiteを検証
+        if: ${{ needs.scope.outputs.host == 'true' }}
+        run: scripts/check-host --suite python
+      - name: Androidでも使うPythonテストを検証
+        if: ${{ needs.scope.outputs.host != 'true' }}
+        run: python3 -m unittest discover -s scripts/tests -v
+
+  host:
+    needs: [scope, host-native, host-python]
+    if: ${{ always() && needs.scope.outputs.host == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: HostのnativeとPythonの結果を確認
+        env:
+          NATIVE_RESULT: ${{ needs.host-native.result }}
+          PYTHON_RESULT: ${{ needs.host-python.result }}
+        run: |
+          printf 'Native=%s Python=%s\n' "$NATIVE_RESULT" "$PYTHON_RESULT"
+          [[ "$NATIVE_RESULT" == success && "$PYTHON_RESULT" == success ]]
+
+  android-apk:
     needs: scope
     if: ${{ needs.scope.outputs.android == 'true' }}
     runs-on: ubuntu-24.04
@@ -119,8 +151,8 @@ jobs:
         run: |
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy --target aarch64-linux-android
           cargo install cargo-ndk --version 4.1.2 --locked
-      - name: native・host GTK検査の依存を導入
-        run: python3 scripts/ci/install_apt_deps.py ninja-build bison patch cmake pkg-config libgtk-3-dev xvfb
+      - name: nativeビルド用の依存を導入
+        run: python3 scripts/ci/install_apt_deps.py ninja-build bison patch cmake pkg-config
       - name: Android SDK・NDK固定版を導入
         run: |
           python3 - <<'PY'
@@ -131,10 +163,61 @@ jobs:
           subprocess.run([str(manager), '--sdk_root=' + str(sdk), '--licenses'], input='y\n' * 100, text=True, check=True)
           subprocess.run([str(manager), '--sdk_root=' + str(sdk), 'platforms;android-36', 'build-tools;35.0.0', 'ndk;27.3.13750724'], check=True)
           PY
-      - name: debug APK・lint・ELF/版/同梱検査
+      - name: debug APK・ELF/版/同梱検査
         env:
           EIDOLON_ARTIFACT_ROOT: ${{ runner.temp }}/eidolon-ci-build
-        run: scripts/build-android 1
+        run: scripts/build-android --apk-only 1
+      - name: 実APKの拒否検査
+        env:
+          EIDOLON_TEST_APK: android/app/build/outputs/apk/debug/app-debug.apk
+        run: python3 -m unittest discover -s scripts/tests -p test_native_package.py -v
+      - name: License and NOTICE gate (APK download/publication)
+        run: python3 scripts/check-apk-license --apk android/app/build/outputs/apk/debug/app-debug.apk
+      # Source may become public before every third-party APK notice is reviewed.
+      # Never expose newly built debug APKs from a public repository automatically.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ success() && github.event.repository.private }}
+        with:
+          name: eidolon-debug-${{ github.sha }}
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  android-jvm:
+    needs: scope
+    if: ${{ needs.scope.outputs.android == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle.kts
+            android/gradle.properties
+            android/gradle/wrapper/gradle-wrapper.properties
+            ci/toolchains.lock.json
+      - name: Android SDK固定版を導入
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          sdk = pathlib.Path(os.environ['ANDROID_HOME'])
+          manager = sdk / 'cmdline-tools/latest/bin/sdkmanager'
+          assert manager.is_file(), 'Android command-line toolsがありません'
+          subprocess.run([str(manager), '--sdk_root=' + str(sdk), '--licenses'], input='y\n' * 100, text=True, check=True)
+          subprocess.run([str(manager), '--sdk_root=' + str(sdk), 'platforms;android-36', 'build-tools;35.0.0'], check=True)
+          PY
+      - name: AndroidのJVM単体テストとlintを実行
+        working-directory: android
+        run: |
+          python3 ../scripts/check-build-tools
+          ./gradlew --no-daemon --console=plain -PeidolonVersionCode=1 :app:lintDebug :app:testDebugUnitTest
       - name: JUnitの実行件数とskipを記録
         if: ${{ always() }}
         run: |
@@ -178,22 +261,21 @@ jobs:
           path: android/app/build/test-results/testDebugUnitTest/TEST-*.xml
           if-no-files-found: warn
           retention-days: 3
-      - name: 実APKの拒否検査
+
+  android:
+    needs: [scope, android-apk, android-jvm, host-python]
+    if: ${{ always() && needs.scope.outputs.android == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: APK、JVM、共通Pythonの結果を確認
         env:
-          EIDOLON_TEST_APK: android/app/build/outputs/apk/debug/app-debug.apk
-        run: python3 -m unittest discover -s scripts/tests -v
-      - name: License and NOTICE gate (APK download/publication)
-        run: python3 scripts/check-apk-license --apk android/app/build/outputs/apk/debug/app-debug.apk
-      # Source may become public before every third-party APK notice is reviewed.
-      # Never expose newly built debug APKs from a public repository automatically.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: ${{ success() && github.event.repository.private }}
-        with:
-          name: eidolon-debug-${{ github.sha }}
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
+          APK_RESULT: ${{ needs.android-apk.result }}
+          JVM_RESULT: ${{ needs.android-jvm.result }}
+          PYTHON_RESULT: ${{ needs.host-python.result }}
+        run: |
+          printf 'APK=%s JVM=%s Python=%s\n' "$APK_RESULT" "$JVM_RESULT" "$PYTHON_RESULT"
+          [[ "$APK_RESULT" == success && "$JVM_RESULT" == success && "$PYTHON_RESULT" == success ]]
 
   report:
     if: ${{ always() && github.event_name != 'pull_request' && needs.scope.result == 'success' && (needs.scope.outputs.host == 'true' || needs.scope.outputs.android == 'true') }}

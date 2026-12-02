@@ -5,6 +5,7 @@
 Both `.github/workflows/check.yml` and `.github/workflows/linux-real-app.yml` define checks planned as required in the Public `protect-main` Ruleset. GitHub leaves required checks **Pending** when the workflow itself is skipped by a path filter. The desired mechanism is an **always-triggered workflow with a lightweight scope job and conditional expensive jobs**.
 
 - `CI scope (host/android)` controls `host` and `android`.
+- `host` requires `host-native` and `host-python`. `android` requires `android-apk`, `android-jvm` and `host-python`. The shared Python job runs whenever either check is in scope. APK-dependent rejection tests in `test_native_package.py` run after the APK build.
 - `CI scope (L7a)` controls `GIO policy and recovery guard` and `Pinned Mousepad and real Waypipe foundation`.
 - These two lightweight scope jobs **must themselves be added as required checks**, alongside the four existing check names. **D4 adds the always-running `Documentation integrity` check**, which should also be required after it has passed on main. If the scope computation fails, its required check fails and prevents a silent skip of build jobs.
 - Job-level conditional skips are reported by GitHub as successful for required checks. The scope result should nevertheless be inspected on nontrivial PRs.
@@ -59,7 +60,7 @@ python3 -m unittest discover -s scripts/tests -p test_ci_scope.py -v
 The initial implementation PR changes `scripts/**` and both workflows, so all four builds **must** run once for the PR. After it is merged:
 
 1. Open an ordinary docs-only PR changing a new `docs/*.md` file (do not change `docs/design/**`). Both CI scope jobs should succeed and the four expensive jobs should be marked **Skipped**. No APK artifact should be uploaded.
-2. Change an Android-only path and confirm only `android` is scheduled.
+2. Change an Android-only path and confirm `android` and its dependencies are scheduled, with `host` and `host-native` skipped.
 3. Change `docs/design/tasks.json` and confirm `host` is scheduled.
 4. Verify `workflow_dispatch` still runs everything even without a relevant diff.
 5. When activating `protect-main`, require the **six existing required checks plus `Documentation integrity`** (seven total), with expected source GitHub Actions. Confirm actual job names/sources and that the docs job is always emitted before changing the Ruleset.
