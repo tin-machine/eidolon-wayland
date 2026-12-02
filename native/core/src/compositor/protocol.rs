@@ -1048,37 +1048,37 @@ fn initial_configure_uses_large_size_only_for_first_termux_terminal() {
     run_serially(|| {
         let mut display = Display::<ProtocolState>::new().unwrap();
         let mut protocol = ProtocolState::new(&display.handle(), SessionId::new(1).unwrap());
-        let nonce = "0123456789abcdef";
+        let nonce_value = rand::random::<u64>();
+        let nonce = format!("{nonce_value:016x}");
+        let other_nonce = format!("{:016x}", nonce_value ^ 1);
+        let first_app_id = format!("io.github.tinmachine.eidolon.foot.t-{nonce}-1");
         for (mode, app_id, expected) in [
+            (AppMode::Foot, first_app_id.clone(), (2046, 1498)),
             (
                 AppMode::Foot,
-                "io.github.tinmachine.eidolon.foot.t-0123456789abcdef-1",
-                (2046, 1498),
-            ),
-            (
-                AppMode::Foot,
-                "io.github.tinmachine.eidolon.foot.t-0123456789abcdef-2",
+                format!("io.github.tinmachine.eidolon.foot.t-{nonce}-2"),
                 (1024, 768),
             ),
             (
                 AppMode::Foot,
-                "io.github.tinmachine.eidolon.foot.t-fedcba9876543210-1",
+                format!("io.github.tinmachine.eidolon.foot.t-{other_nonce}-1"),
                 (1024, 768),
             ),
-            (AppMode::Foot, "org.gnome.TextEditor", (1024, 768)),
             (
-                AppMode::FootFixture,
-                "io.github.tinmachine.eidolon.foot.t-0123456789abcdef-1",
+                AppMode::Foot,
+                "org.gnome.TextEditor".to_owned(),
                 (1024, 768),
             ),
+            (AppMode::FootFixture, first_app_id, (1024, 768)),
         ] {
-            protocol.set_termux_terminal_context(mode, nonce);
+            protocol.set_termux_terminal_context(mode, &nonce);
             let (server, client) = UnixStream::pair().unwrap();
             protocol.accept(&display.handle(), server).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let interrupt = client.try_clone().unwrap();
+            let fixture_app_id = app_id.clone();
             let worker = FixtureWorker::spawn(interrupt, stop.clone(), move || {
-                let _ = run_with_app_id(client, Mode::Pattern, stop, app_id);
+                let _ = run_with_app_id(client, Mode::Pattern, stop, &fixture_app_id);
             });
 
             let deadline = Instant::now() + Duration::from_secs(5);

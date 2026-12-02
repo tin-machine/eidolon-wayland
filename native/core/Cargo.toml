@@ -27,6 +27,7 @@ debug-fixtures = ["dep:eidolon-shm-fixture", "eidolon-render/debug-fixtures", "e
 eidolon-transport = { workspace = true, features = ["debug-fixtures"] }
 eidolon-render = { workspace = true, features = ["debug-fixtures"] }
 eidolon-shm-fixture = { path = "../fixtures/shm-client" }
+rand = "0.10"
 
 [build-dependencies]
 serde_json.workspace = true
