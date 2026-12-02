@@ -1102,6 +1102,10 @@ impl Runtime {
                             && pending_app.as_ref().is_none_or(|(session, nonce, _, _, _)| slots.can_begin(*session, nonce))
                             && let Some((session, nonce, mode, virtual_clock, linux)) = pending_app.take()
                         {
+                            let compression = shelf_start.as_ref()
+                                .filter(|(owner, _)| owner == &nonce)
+                                .and_then(|(_, launch)| launch.waypipe_compression)
+                                .unwrap_or_default();
                             let mut created_session = false;
                             let started = (|| {
                                 if ssh.session != Some(session)
@@ -1118,6 +1122,7 @@ impl Runtime {
                                         return Err("NOT_READY");
                                     }
                                     if app_linux!=linux {return Err("NOT_READY");}
+                                    if current.compression() != compression {return Err("TRANSFER_MODE_MISMATCH");}
                                     current.select_app(&nonce, mode)?;
                                     if !virtual_clock { slots.begin(session, &nonce).map_err(|_| "NOT_READY")?; }
                                     return Ok(());
@@ -1139,6 +1144,7 @@ impl Runtime {
                                     &nonce,
                                     mode,
                                     crate::session::Options {
+                                        compression,
                                         virtual_clock,
                                         keyboard_layout,
                                         pixels: gl.pixel_budget(),
@@ -2188,6 +2194,7 @@ impl Runtime {
                                                     &std::path::Path::new(&paths.native_library_dir).join("libwaypipe_bin.so"),
                                                     &permit,
                                                     crate::session::Options {
+                                                        compression: Default::default(),
                                                         virtual_clock: false,
                                                         keyboard_layout: state.workspace.keyboard_layout(),
                                                         pixels: gl.pixel_budget(),

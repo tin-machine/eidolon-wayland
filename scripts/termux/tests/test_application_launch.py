@@ -127,7 +127,7 @@ class ApplicationLaunchTests(unittest.TestCase):
             channel.close()
         self.assertTrue(launcher.cleanup(self.home, self.nonce, creator=True)['cleaned'])
 
-    def supervise(self, *, stop_pending=False, spawn_fails=False):
+    def supervise(self, *, stop_pending=False, spawn_fails=False, compression=None):
         read, write = os.pipe()
         events, threads = [], []
         directory = self.home / '.eidolon' / ('s-' + self.nonce)
@@ -139,7 +139,12 @@ class ApplicationLaunchTests(unittest.TestCase):
         def emit(value):
             events.append(value)
             if value['type'] == 'prepared': send('inspect_tools', mode='foot')
-            elif value['type'] == 'tools': send('start_terminal_v1', schema=1, session='1', terminal_id='1', mode='foot')
+            elif value['type'] == 'tools':
+                if compression is None:
+                    send('start_terminal_v1', schema=1, session='1', terminal_id='1', mode='foot')
+                else:
+                    send('start_application_v1', schema=1, session='1', terminal_id='1', mode='foot',
+                         target=dict(kind='temporary', definition={**self.app, 'waypipe_compression': compression}))
             elif value['type'] == 'terminal_opened':
                 if value['request_id'] is None:
                     if stop_pending:
@@ -152,15 +157,18 @@ class ApplicationLaunchTests(unittest.TestCase):
                         threads.append(thread)
                         thread.start()
                     else:
-                        application('2', '100', {**self.app, 'executable': 'absent'})
+                        invalid = ({**self.app, 'executable': 'absent'} if compression is None
+                                   else {**self.app, 'waypipe_compression': 'none'})
+                        application('2', '100', invalid)
                 elif value['request_id'] == '100':
-                    self.assertEqual(value['error'], 'PATH_MISSING')
+                    self.assertEqual(value['error'], 'PATH_MISSING' if compression is None else 'TRANSFER_MODE_MISMATCH')
                     self.assertEqual(value['ordinal'], 1)
                     leader = next(event['child']['pid'] for event in events if event['type'] == 'child_started')
                     os.kill(leader, 0)
                     application('3', '101', self.app)
                 else: send('stop')
-        def factory(mode, nonce):
+        def factory(mode, nonce, **options):
+            self.assertEqual(options, {} if compression is None else {'compression': compression})
             return [sys.executable, '-c', f'import socket,time;s=socket.socket(socket.AF_UNIX);s.bind({str(directory / "f")!r});time.sleep(30)']
         def command(directory, mode, terminal, **options):
             if options.get('application') and spawn_fails: return ['/nonexistent/eidolon-test-footclient']
@@ -191,6 +199,15 @@ class ApplicationLaunchTests(unittest.TestCase):
         self.assertEqual([result['success'] for result in results], [True, False, True])
         self.assertEqual([result['ordinal'] for result in results], [1, 1, 2])
         self.assertIsNone(results[-1]['error'])
+
+    def test_initial_selection_sets_waypipe_compression_without_mutating_a_live_pipe(self):
+        results = self.supervise(compression='lz4')
+        self.assertEqual([result['success'] for result in results], [True, False, True])
+        with patch.object(launcher, 'checked'):
+            command = launcher.child_command('foot', self.nonce, compression='zstd')
+        self.assertEqual(command[command.index('--compress') + 1], 'zstd')
+        with self.assertRaises(ValueError):
+            launcher.child_command('foot', self.nonce, compression='unsupported')
 
     def test_footclient_spawn_failure_is_nonfatal_and_reclaims_definition(self):
         results = self.supervise(spawn_fails=True)

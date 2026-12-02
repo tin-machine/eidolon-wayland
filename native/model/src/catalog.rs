@@ -36,6 +36,25 @@ impl ExecutionProfile {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaypipeCompression {
+    #[default]
+    None,
+    Lz4,
+    Zstd,
+}
+
+impl WaypipeCompression {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Lz4 => "lz4",
+            Self::Zstd => "zstd",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
@@ -51,6 +70,8 @@ pub struct Definition {
     pub interpreter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waypipe_compression: Option<WaypipeCompression>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_profile: Option<ExecutionProfile>,
 }
@@ -159,12 +180,15 @@ pub enum Error {
     CwdUnavailable,
     InterpreterUnavailable,
     GuiNotVerified,
+    TransferModeMismatch,
     AppNotFound,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waypipe_compression: Option<WaypipeCompression>,
     pub label: String,
     pub mode: Mode,
     pub icon: String,
@@ -229,8 +253,15 @@ impl Reply {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
-    Registered { revision: String, id: String },
-    Temporary { definition: Definition },
+    Registered {
+        revision: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waypipe_compression: Option<WaypipeCompression>,
+    },
+    Temporary {
+        definition: Definition,
+    },
 }
 impl Target {
     pub fn valid(&self) -> bool {
@@ -238,6 +269,7 @@ impl Target {
             Self::Registered {
                 revision,
                 id: app_id,
+                ..
             } => hash(revision) && id(app_id),
             Self::Temporary { definition } => {
                 definition.valid()
@@ -306,6 +338,8 @@ mod tests {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShelfStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waypipe_compression: Option<WaypipeCompression>,
     pub path: String,
     pub builtin: bool,
     pub revision: String,

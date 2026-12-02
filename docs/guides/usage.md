@@ -69,6 +69,12 @@ sv status eidolon-sshd
 `adb -s USB_SERIAL tcpip 5555`、その時点のIPへ`adb connect IP:5555`を行う。
 USBを充電器へ替えても、製品のlocalhost SSHはWi-Fi ADBに依存しない。
 
+### Termux アプリごとの Waypipe 圧縮
+
+登録済みアプリの `launcher.toml` の `[[apps]]` に `waypipe_compression = "lz4"` または `"zstd"` を追加できます。省略時は既存の動作で、新規の Waypipe 接続では圧縮なしです。`"none"` を明示すると、そのアプリは圧縮なしの接続を要求します。
+
+Termux の `eidolon-session.py` を対応版へ更新し、アプリ一覧を再読込してください。アプリ一覧から新しい枠で起動したときに、Termux が送る Wayland バッファの可逆圧縮が変わります。追加タブで方式を省略すると現在の接続を共有します。異なる方式を明示したアプリは別の枠で起動してください。
+
 ## 初回のTermux準備（ADBなし）
 
 APKと**同じbuild**の`eidolon-termux-tools.zip`をTermux内の作業directoryへ展開する。

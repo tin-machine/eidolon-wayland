@@ -81,6 +81,7 @@ pub struct Session {
     display: Option<Display<ProtocolState>>,
     protocol: Option<ProtocolState>,
     local: Option<LocalClient>,
+    compression: eidolon_model::catalog::WaypipeCompression,
     termux_ime: Option<crate::termux_ime::Connection>,
     ime_attempt: u64,
     startup_allocation_absent: bool,
@@ -104,6 +105,7 @@ pub struct Session {
     v3_input_allowed: BTreeSet<WindowId>,
 }
 pub struct Options {
+    pub compression: eidolon_model::catalog::WaypipeCompression,
     pub virtual_clock: bool,
     pub keyboard_layout: eidolon_model::keyboard::KeyboardLayout,
     pub pixels: eidolon_model::pixels::PixelBudget,
@@ -165,10 +167,12 @@ impl Session {
         before_bind: impl FnOnce(&Path),
     ) -> Self {
         let Options {
+            compression,
             virtual_clock,
             keyboard_layout,
             pixels,
         } = options;
+        current.compression = compression;
         let setup = (|| {
             if virtual_clock && !cfg!(debug_assertions) {
                 return Err("NOT_READY");
@@ -212,7 +216,7 @@ impl Session {
             current.protocol = Some(protocol);
             // This is the last fallible construction step. On synchronous failure no worker
             // or child can exist, and the partial Session still owns all earlier allocations.
-            current.local = Some(LocalClient::start(executable, path)?);
+            current.local = Some(LocalClient::start(executable, path, compression)?);
             Ok(())
         })();
         if let Err(error) = setup {
@@ -254,6 +258,7 @@ impl Session {
             display: None,
             protocol: None,
             local: None,
+            compression: Default::default(),
             termux_ime: None,
             ime_attempt: 0,
             startup_allocation_absent: true,
@@ -861,6 +866,10 @@ impl Session {
     pub fn closed(&self) -> bool {
         self.report.state == "stopped"
     }
+    pub fn compression(&self) -> eidolon_model::catalog::WaypipeCompression {
+        self.compression
+    }
+
     pub fn select_app(&mut self, nonce: &str, mode: AppMode) -> Result<(), &'static str> {
         if !eidolon_transport::forward_probe::valid_nonce(nonce) {
             return Err("INVALID_ARGUMENT");
@@ -1623,6 +1632,7 @@ mod tests {
             &files,
             Path::new("/missing-waypipe-v3-setup-test"),
             Options {
+                compression: Default::default(),
                 virtual_clock: true,
                 keyboard_layout: Default::default(),
                 pixels: Default::default(),
@@ -1656,6 +1666,7 @@ mod tests {
         let nonce = "1122334455667788";
         let directory = files.join("rt").join(nonce);
         let options = || Options {
+            compression: Default::default(),
             virtual_clock: false,
             keyboard_layout: Default::default(),
             pixels: Default::default(),
@@ -1751,6 +1762,7 @@ mod tests {
             nonce,
             AppMode::LinuxDesktop,
             Options {
+                compression: Default::default(),
                 virtual_clock: false,
                 keyboard_layout: Default::default(),
                 pixels: Default::default(),
@@ -1795,6 +1807,17 @@ mod tests {
     #[test]
     fn real_waypipe_server_producer_and_owned_compositor_verify_100_frames() {
         let _guard = crate::compositor::FIXTURE_LOCK.lock().unwrap();
+        use eidolon_model::catalog::WaypipeCompression;
+        for compression in [
+            WaypipeCompression::None,
+            WaypipeCompression::Lz4,
+            WaypipeCompression::Zstd,
+        ] {
+            verify_real_waypipe_frames(compression);
+        }
+    }
+
+    fn verify_real_waypipe_frames(compression: eidolon_model::catalog::WaypipeCompression) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let marker: serde_json::Value = serde_json::from_slice(
             &fs::read(root.join("native/generated/waypipe-host.json")).unwrap(),
@@ -1806,7 +1829,11 @@ mod tests {
             producer.is_file(),
             "先にcargo build -p eidolon-shm-fixture --bin eidolon-shm-fixtureを実行する"
         );
-        let files = std::env::temp_dir().join(format!("ew5-{}", std::process::id()));
+        let files = std::env::temp_dir().join(format!(
+            "ew5-{}-{}",
+            std::process::id(),
+            compression.as_str()
+        ));
         fs::create_dir(&files).unwrap();
         let remote = files.join("remote");
         fs::create_dir(&remote).unwrap();
@@ -1817,6 +1844,7 @@ mod tests {
             "1122334455667788",
             AppMode::Pattern,
             Options {
+                compression,
                 virtual_clock: true,
                 keyboard_layout: Default::default(),
                 pixels: Default::default(),
@@ -1848,7 +1876,7 @@ mod tests {
                             .args([
                                 "--no-gpu",
                                 "--compress",
-                                "none",
+                                compression.as_str(),
                                 "--threads",
                                 "1",
                                 "--socket",

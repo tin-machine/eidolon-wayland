@@ -6,6 +6,7 @@ import org.json.JSONObject
 data class LauncherEntry(
     val id: String, val label: String, val icon: String, val available: Boolean, val error: String?,
     val desktopId: String? = null,
+    val waypipeCompression: String? = null,
 )
 
 internal fun LauncherEntry.matchesShelfQuery(query: String, linux: Boolean, host: String, source: String): Boolean =
@@ -94,6 +95,7 @@ object LauncherMessages {
         "EXECUTABLE_NOT_FILE" -> "通常の実行ファイルを指定してください"
         "CWD_UNAVAILABLE" -> "作業ディレクトリを利用できません"
         "GUI_NOT_VERIFIED" -> "GUIの起動は準備中です"
+        "TRANSFER_MODE_MISMATCH" -> "この Waypipe 接続は別の圧縮方式を使用中です。アプリ一覧から別枠で起動してください。"
         "APP_NOT_FOUND" -> "登録が見つかりません。再読込してください"
         else -> "操作できませんでした。接続状態とファイルを確認してください"
     }
