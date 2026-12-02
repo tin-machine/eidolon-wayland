@@ -6,6 +6,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LauncherFailuresTest {
+    @Test fun runningCopiesRemainIndependentAcrossHostsAndAttempts() {
+        val launches = LauncherFailures()
+        val ubuntu = launches.begin("ubuntu:editor")
+        val termux = launches.begin("termux:editor")
+        launches.running(ubuntu)
+        val second = launches.begin("ubuntu:editor")
+        assertEquals(LauncherRunState.Running, launches.runState("ubuntu:editor"))
+        assertEquals(LauncherRunState.Starting, launches.runState("termux:editor"))
+        launches.unconfirmed(ubuntu)
+        assertEquals(LauncherRunState.Starting, launches.runState("ubuntu:editor"))
+        launches.finish(second)
+        assertEquals(LauncherRunState.Unknown, launches.runState("ubuntu:editor"))
+        val retry = launches.begin("ubuntu:editor")
+        launches.finish(retry)
+        assertNull(launches.runState("ubuntu:editor"))
+        launches.finish(termux)
+        launches.running(termux)
+        assertNull(launches.runState("termux:editor"))
+    }
+
     @Test fun aDesktopEntryIdSelectsOnlyTheExactUbuntuRegistration() {
         val selected = LauncherEntry("1", "PDF Studio 2024", "", true, null, "pdfstudio2024.desktop")
         val old = selected.copy(id = "2", desktopId = "old-pdfstudio2024.desktop")
