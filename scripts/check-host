@@ -16,9 +16,10 @@ SUITES = {"model": ["eidolon-model"], "theme": ["eidolon-theme"], "render": ["ei
           "transport": ["eidolon-transport"], "compositor": ["eidolon-core", "eidolon-shm-fixture"], "input": ["eidolon-model", "eidolon-core"],
           "spatial-anchor": ["eidolon-spatial-anchor"]}
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--suite", required=True, choices=[*SUITES, "all"])
+parser.add_argument("--suite", required=True, choices=[*SUITES, "all", "native", "python"])
 args = parser.parse_args()
-if args.suite != "all" and not SUITES[args.suite]:
+workspace_suite = args.suite in {"all", "native"}
+if args.suite in SUITES and not SUITES[args.suite]:
     print(json.dumps({"suite": args.suite, "result": "not_run", "reason": "未実装"}, ensure_ascii=False))
     raise SystemExit(2)
 
@@ -54,7 +55,7 @@ def renderer_static_link():
 
 
 try:
-    if args.suite == "all":
+    if workspace_suite:
         run([os.environ.get("EIDOLON_TEST_SSHD", "/usr/sbin/sshd"), "-V"])
         run(["python3", "scripts/check-design"])
         run(["python3", "scripts/check-build-tools"])
@@ -73,18 +74,18 @@ try:
         run(["python3", "scripts/build-waypipe", "--target", "host"])
         run(["cargo", "build", "--locked", "-p", "eidolon-shm-fixture", "--bin", "eidolon-shm-fixture"])
     for name, packages in SUITES.items():
-        if args.suite not in {"all", name}:
+        if not workspace_suite and args.suite != name:
             continue
         if not packages:
             print(json.dumps({"suite": name, "result": "not_run", "reason": "未実装"}, ensure_ascii=False))
             continue
-        if args.suite == "all" and name == "input":
+        if workspace_suite and name == "input":
             print(json.dumps({"suite": name, "result": "included", "in": ["model", "lifecycle"]}))
             continue
         count = 0
         for package in packages:
-            # core内のcompositor testは独立suiteでも使う。allではlifecycle側で一度だけ実行する。
-            if args.suite == "all" and name == "compositor" and package == "eidolon-core":
+            # workspaceの検査ではcore内のcompositor testをlifecycle側で一度だけ実行する。
+            if workspace_suite and name == "compositor" and package == "eidolon-core":
                 print(json.dumps({"suite": name, "result": "included", "in": "lifecycle"}))
                 continue
             command = ["cargo", "test", "--locked", "-p", package]
@@ -105,7 +106,7 @@ try:
         print(json.dumps({"suite": name, "result": "pass", "tests": count}))
         if name == "render":
             renderer_static_link()
-    if args.suite == "all":
+    if args.suite in {"all", "python"}:
         python_tests(ROOT / "scripts/tests")
         # subreaperは専用process fixtureで検査し、通常のunittest discoveryとは分ける。
         subprocess.run([sys.executable, str(ROOT / "scripts/test_linux_process_owner.py")], cwd=ROOT, check=True)
