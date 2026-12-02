@@ -199,6 +199,7 @@ impl Session {
                 current.session(),
                 pixels.for_owner(),
             );
+            protocol.set_termux_terminal_context(current.mode(), current.nonce());
             current.memfd_owner = protocol.memfd_owner.clone();
             // Bind before a worker or first dispatch can accept a client.
             // The retained capture already exists if any setup step fails.
@@ -871,7 +872,9 @@ impl Session {
         {
             return Err("STALE");
         }
-        self.base = self.protocol.as_ref().unwrap().counters;
+        let protocol = self.protocol.as_mut().unwrap();
+        protocol.set_termux_terminal_context(mode, nonce);
+        self.base = protocol.counters;
         self.copied = self.base.copies;
         self.report.nonce = nonce.into();
         self.report.mode = Some(mode);

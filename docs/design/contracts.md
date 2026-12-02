@@ -184,7 +184,7 @@ external fun nativeProvideCredential(
 | render snapshot | windowごとに描画中1＋最新待機1。古い待機画像を所有権ごと解放 |
 | 論理toplevel / 表示panel | 8 / 最初1、I05後2。診断UIとpassthroughは別に消費を観測 |
 | client / surface | 4 / 合計64。超過は対象clientへprotocolエラー/切断 |
-| buffer | width/height 1〜2048、最大16 MiB。stride/offset込みの実mappingも検査 |
+| buffer | 幅・高さは装飾を含め1〜2064 px、最大16 MiB。stride/offset込みの実mappingも検査 |
 | SHM mapping | client 64 MiB、全体128 MiB、pool 8/client |
 | 所有済みpixel | 全体128 MiB。cache・pending・描画中の重複参照は同じallocationとして計上 |
 | SSH forward channel | 8。同時copyを無制限にspawnしない |

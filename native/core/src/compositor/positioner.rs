@@ -12,8 +12,8 @@ use smithay::{
 fn size(width: i32, height: i32) -> bool {
     width > 0
         && height > 0
-        && width as u32 <= limits::BUFFER_DIMENSION
-        && height as u32 <= limits::BUFFER_DIMENSION
+        && width as u32 <= limits::WINDOW_DIMENSION
+        && height as u32 <= limits::WINDOW_DIMENSION
 }
 fn position(x: i32, y: i32) -> bool {
     x.unsigned_abs() <= limits::POSITIONER_COORDINATE

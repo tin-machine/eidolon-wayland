@@ -248,7 +248,7 @@ def resize_result(snapshot, nonce, expected, uid, termux_uid, package):
         forward=transport.get('app_forward',{})
         if len(windows)!=1 or len(panels)!=1: raise ValueError('resize対象window/panelが一枚ではありません')
         window=windows[0];sizing=window.get('sizing',{});resize=window.get('resize',{})
-        size=dict(width=1024,height=768) if i==0 else dict(width=800,height=500) if i==1 else dict(width=1280,height=720)
+        size=dict(width=2046,height=1498) if i==0 else dict(width=800,height=500) if i==1 else dict(width=1280,height=720)
         physical=[1.2,.9] if i<3 else [1.44,1.08]
         if (state.get('state')!='Ready' or state.get('activity_visible') is not True or state.get('xr_state')!='FOCUSED'
                 or state.get('scene')!=target['scene'] or app.get('session')!=target['session'] or app.get('mode')!='foot' or app.get('callback_clock')!='target-driven'
