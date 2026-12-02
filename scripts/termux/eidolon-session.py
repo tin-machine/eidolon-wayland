@@ -86,7 +86,7 @@ def catalog_text(value, limit, *, empty=False, multiline=False):
 def catalog_definition(value):
     """TOMLと一時起動に同じ構造を使う。shell展開や暗黙のPATH探索はしない。"""
     required = {'id', 'label', 'mode', 'executable'}
-    optional = {'args', 'cwd', 'interpreter', 'icon', 'execution_profile'}
+    optional = {'args', 'cwd', 'interpreter', 'icon', 'execution_profile', 'waypipe_compression'}
     if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - optional:
         raise CatalogError('CATALOG_INVALID')
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}', catalog_text(value['id'], 48)):
@@ -97,6 +97,11 @@ def catalog_definition(value):
                   executable=catalog_text(value['executable'], 1024),
                   cwd=catalog_text(value.get('cwd', '.'), 1024),
                   icon=catalog_text(value.get('icon', 'builtin:script'), 1024))
+    if 'waypipe_compression' in value:
+        compression = value['waypipe_compression']
+        if compression not in ('none', 'lz4', 'zstd'):
+            raise CatalogError('CATALOG_INVALID')
+        result['waypipe_compression'] = compression
     args = value.get('args', [])
     if not isinstance(args, list) or len(args) > 64:
         raise CatalogError('CATALOG_LIMIT')
@@ -311,6 +316,7 @@ class LauncherCatalog:
         icon = app['icon'] if app['icon'] in {'builtin:terminal', 'builtin:editor', 'builtin:script', 'builtin:game'} else 'builtin:script'
         result=dict(id=app['id'], label=app['label'], mode=app['mode'], icon=icon, available=error is None, error=error)
         if 'execution_profile' in app:result['execution_profile']=app['execution_profile'].copy()
+        if 'waypipe_compression' in app:result['waypipe_compression']=app['waypipe_compression']
         return result
 
     def selected_command(self, revision, app_id):
@@ -333,7 +339,8 @@ class LauncherCatalog:
     def launch_definition(self, target):
         if not isinstance(target, dict):
             raise CatalogError('CATALOG_INVALID')
-        if target.get('kind') == 'registered' and set(target) == {'kind', 'revision', 'id'}:
+        if target.get('kind') == 'registered' and set(target) in (
+                {'kind', 'revision', 'id'}, {'kind', 'revision', 'id', 'waypipe_compression'}):
             app = self.selected_definition(target['revision'], target['id'])
         elif target.get('kind') == 'temporary' and set(target) == {'kind', 'definition'}:
             app = catalog_definition(target['definition'])
@@ -1582,14 +1589,16 @@ class Tail:
         return {"bytes": self.total, "truncated": self.total > RING_BYTES, "retained": len(self.data)}
 
 
-def child_command(mode, nonce):
+def child_command(mode, nonce, *, compression='none'):
+    if compression not in ('none', 'lz4', 'zstd') or compression != 'none' and mode != 'foot':
+        raise ValueError("CONTROL_INVALID")
     if mode == "echo":
         return [sys.executable, str(Path(__file__).resolve()), "echo", nonce]
     if mode not in {"pattern", "foot", "foot_fixture"}:
         raise ValueError("DEPENDENCY_NOT_READY")
     _, directory = paths(TERMUX_HOME, nonce)
     checked(directory)
-    command = [str(TERMUX_PREFIX / 'bin/waypipe'), '--no-gpu', '--compress', 'none', '--threads', '1',
+    command = [str(TERMUX_PREFIX / 'bin/waypipe'), '--no-gpu', '--compress', compression, '--threads', '1',
                '--socket', str(directory / 'p'), '--display', str(directory / 'w'), 'server', '--']
     if mode == 'pattern':
         command += [str(TERMUX_HOME / '.local/lib/eidolon/eidolon-shm-fixture'), '--pattern']
@@ -1884,6 +1893,7 @@ def supervise(home, nonce, control_fd, emit, *, lease_seconds=60.0, grace_second
               "cleaned": False, "group_alive": False, "pipes_closed": False}
     child, child_reaped = None, False
     started_mode = None
+    compression = 'none'
     checked_tools = None
     terminals = None
     guis,gui_summary=None,None
@@ -2086,6 +2096,8 @@ def supervise(home, nonce, control_fd, emit, *, lease_seconds=60.0, grace_second
                                     if terminals.deadline is not None:
                                         raise CatalogError('CATALOG_LIMIT')
                                     definition = catalog.launch_definition(value['target'])
+                                    if definition.get('waypipe_compression', compression) != compression:
+                                        raise CatalogError('TRANSFER_MODE_MISMATCH')
                                     if definition['mode']=='gui':
                                         if guis is None:
                                             policy=gui_policy(home);guis=policy.GuiChildren(home,directory,terminal_session,policy.SOURCE_BYTES)
@@ -2126,7 +2138,13 @@ def supervise(home, nonce, control_fd, emit, *, lease_seconds=60.0, grace_second
                                         or not valid_terminal_id(terminal) or not valid_terminal_id(terminal_session)):
                                     raise ValueError('CONTROL_INVALID')
                                 last_terminal = int(terminal)
-                                if kind=='start_application_v1':initial_definition=catalog.launch_definition(value['target'])
+                                if kind == 'start_application_v1':
+                                    target = value['target']
+                                    initial_definition = catalog.launch_definition(target)
+                                    expected = (target.get('waypipe_compression', 'none') if target['kind'] == 'registered'
+                                                else initial_definition.get('waypipe_compression', 'none'))
+                                    if expected != initial_definition.get('waypipe_compression', 'none'):
+                                        raise CatalogError('TRANSFER_MODE_MISMATCH')
                                 try:
                                     observer = WorkloadObserver(directory, nonce, terminal_session)
                                     if initial_definition is None or initial_definition['mode']=='terminal':observer.allow(terminal)
@@ -2134,7 +2152,10 @@ def supervise(home, nonce, control_fd, emit, *, lease_seconds=60.0, grace_second
                                     publish(dict(**marker(nonce), type='workload_v1', session=terminal_session,
                                                  epoch=secrets.token_hex(16), sequence='1', sampled_monotonic_ms=int(time.monotonic() * 1000),
                                                  boot=None, capability='unavailable', interval_seconds=None, scan_seconds=0, registrations=[], workloads=[]))
-                            command = factory(value["mode"], nonce)
+                            if initial_definition is not None:
+                                compression = initial_definition.get('waypipe_compression', 'none')
+                            command = (factory(started_mode, nonce) if compression == 'none'
+                                       else factory(started_mode, nonce, compression=compression))
                             child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                                      start_new_session=True, close_fds=True,
                                                      env=tool_environment(directory) if started_mode != 'echo' else None)

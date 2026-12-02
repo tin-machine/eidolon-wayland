@@ -249,7 +249,11 @@ pub(crate) struct LocalClient {
     worker: Option<thread::JoinHandle<()>>,
 }
 impl LocalClient {
-    pub(crate) fn start(executable: &Path, directory: &Path) -> Result<Self, Error> {
+    pub(crate) fn start(
+        executable: &Path,
+        directory: &Path,
+        compression: eidolon_model::catalog::WaypipeCompression,
+    ) -> Result<Self, Error> {
         let (executable, directory) = (executable.to_path_buf(), directory.to_path_buf());
         let state = Arc::new(Mutex::new(ClientReport {
             workers: 1,
@@ -290,7 +294,7 @@ impl LocalClient {
                             .args([
                                 "--no-gpu",
                                 "--compress",
-                                "none",
+                                compression.as_str(),
                                 "--threads",
                                 "1",
                                 "--socket",

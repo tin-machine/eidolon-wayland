@@ -111,18 +111,19 @@ internal class TermuxShelfSession(
             view.entries.none { it.id == id && it.available } || view.busy || !view.connected || view.menuRefreshFailed) return
         val app = state.optJSONObject("app")
         val running = app?.optString("state") == "running"
+        val entry = expected.entries.first { it.id == id }
         val args = JSONObject().put("session", view.session)
         val target = JSONObject().put("revision", view.revision).put("id", id)
         val type = if (running) {
             args.put("target", target.put("kind", "registered"))
             "launch_terminal"
         } else {
+            entry.waypipeCompression?.let { target.put("waypipe_compression", it) }
             args.put("nonce", UUID.randomUUID().toString().replace("-", "").take(16)).put("mode", "foot")
                 .put("selection", target.put("path", path).put("builtin", view.builtin))
                 .put(GuiSessionPolicy.WireField, NativeSessionHost.guiSessionPolicy.seconds)
             "start_app"
         }
-        val entry = expected.entries.first { it.id == id }
         if (attempt == null) attempt = failures.begin(launcherAppKey(LauncherSource.TERMUX, expected, entry))
         launchRequest = send(type, args)
         if (launchRequest == null) { fail("Termux で起動を受け付けられませんでした"); return }
@@ -276,7 +277,8 @@ internal class TermuxShelfSession(
                     val row = rows.getJSONObject(it)
                     LauncherEntry(row.getString("id"), row.getString("label"), row.getString("icon"), row.getBoolean("available"),
                         row.optString("error").takeUnless { row.isNull("error") }, row.opt("desktop_id") as? String,
-                        row.opt("icon_hash") as? String, row.opt("icon_png") as? String)
+                        waypipeCompression = (row.opt("waypipe_compression") as? String)?.takeIf { it in setOf("none", "lz4", "zstd") },
+                        iconHash = row.opt("icon_hash") as? String, iconPng = row.opt("icon_png") as? String)
                 }
                 update(LauncherUi(runtime = owner, session = session, path = path, connected = true, canStop = true,
                     entries = entries, total = entries.size, revision = data.getString("revision"), builtin = data.getBoolean("builtin"),

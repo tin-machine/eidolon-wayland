@@ -154,7 +154,7 @@ pub(crate) async fn run<H: client::Handler>(
                 return Err("CATALOG_CHANGED");
             }
             remote.start_app_target(mode.as_str(), session, Some(crate::catalog::Target::Registered {
-                revision: choice.revision, id: choice.id,
+                revision: choice.revision, id: choice.id, waypipe_compression: choice.waypipe_compression,
             })).await?;
         } else {
             remote.start_app(mode.as_str(), session).await?;

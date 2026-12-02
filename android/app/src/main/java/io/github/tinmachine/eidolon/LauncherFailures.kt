@@ -150,8 +150,12 @@ internal class TermuxAppObservation(val session: String, val nonce: String, val 
         val launch = remote.optJSONArray("terminal_launches").rows().singleOrNull(::matches) ?: return null
         if (launch.opt("accepted") == false) {
             val code = remote.optJSONObject("last_terminal")?.takeIf(::matches)?.optString("error")
-            return AppObservation.Failed(if (code == "GUI_NOT_VERIFIED") "Termux が GUI の起動条件を確認できませんでした。"
-                else "Termux がこのアプリの起動を受け付けませんでした。", "Termux · terminal_launch.accepted=false" + if (code == "GUI_NOT_VERIFIED") " · GUI_NOT_VERIFIED" else "")
+            val reason = when (code) {
+                "GUI_NOT_VERIFIED" -> "Termux が GUI の起動条件を確認できませんでした。"
+                "TRANSFER_MODE_MISMATCH" -> LauncherMessages.error(code)
+                else -> "Termux がこのアプリの起動を受け付けませんでした。"
+            }
+            return AppObservation.Failed(reason, "Termux · terminal_launch.accepted=false")
         }
         if (launch.opt("accepted") != true) return null
         val app = state.optJSONObject("app") ?: return null
