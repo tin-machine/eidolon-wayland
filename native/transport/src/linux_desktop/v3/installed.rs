@@ -6,10 +6,11 @@ use std::collections::BTreeSet;
 use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const SOURCE: &str = concat!(
+pub(crate) const SOURCE: &str =
+    include_str!("../../../../../scripts/linux/eidolon_desktop_entries.py");
+const DISCOVERY_WITH_ICONS: &str = concat!(
     include_str!("../../../../../scripts/launcher_icons.py"),
-    "\n",
-    include_str!("../../../../../scripts/linux/eidolon_desktop_entries.py")
+    "\nimport sys\nprint_ubuntu_catalog_with_icons(sys.argv[1])\n"
 );
 const MAX_CATALOG_BYTES: usize = 512 * 1024;
 const MAX_ENTRIES: usize = 1024;
@@ -72,8 +73,9 @@ pub(crate) async fn discover<H: client::Handler>(
             .await
             .map_err(|_| "SSH_IO_FAILED")?;
         let command = format!(
-            "exec /usr/bin/python3 -I -B -c '{}'",
-            SOURCE.replace('\'', "'\\''"),
+            "exec /usr/bin/python3 -I -B -c '{}' '{}'",
+            DISCOVERY_WITH_ICONS.replace(char::from(39), "'\\''"),
+            SOURCE.replace(char::from(39), "'\\''"),
         );
         let payload = crate::exec::json_bounded(channel, command, MAX_CATALOG_BYTES).await?;
         let catalog: InstalledCatalog =

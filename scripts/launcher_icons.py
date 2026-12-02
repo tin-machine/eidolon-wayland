@@ -80,3 +80,25 @@ def add_launcher_pngs(payload, references, roots, known=(), theme=''):
         if cost <= remaining:
             row.update(row_icon)
             remaining -= cost
+
+
+def print_ubuntu_catalog_with_icons(source):
+    import sys
+
+    scope = {'__name__': 'eidolon_desktop_entries'}
+    exec(compile(source, '<eidolon-desktop-entries>', 'exec'), scope)
+    entries = scope['desktop_entries']()
+    payload = scope['catalog'](entries)
+    if len(payload['entries']) > scope['MAX_ENTRIES']:
+        raise ValueError("desktop_entry_limit")
+    from gi.repository import GLib, Gio
+    theme = ""
+    schemas = Gio.SettingsSchemaSource.get_default()
+    if schemas is not None and schemas.lookup("org.gnome.desktop.interface", True) is not None:
+        theme = Gio.Settings.new("org.gnome.desktop.interface").get_string("icon-theme")
+    roots = [Path(GLib.get_user_data_dir()), *map(Path, GLib.get_system_data_dirs())]
+    add_launcher_pngs(payload, {entry.get_id(): entry.get_string("Icon") for entry in entries}, roots, theme=theme)
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) >= scope['MAX_CATALOG_BYTES']:
+        raise ValueError("desktop_entry_limit")
+    sys.stdout.buffer.write(raw + b'\n')
