@@ -394,7 +394,8 @@ class SpatialPanelAdapter internal constructor(
             val decoration = plan?.optJSONObject("decoration")
             // Install immutable callback ownership before adding Panel, which
             // can immediately invoke SDK producers on another thread.
-            val startsHidden = anchorDeferred || group == WindowGroupPresentation.Pending
+            val startsHidden = anchorDeferred || group == WindowGroupPresentation.Pending ||
+                plan != null && !NativeSessionHost.workingWindowVisible(handle, ownerKey)
             val components = buildList {
                 add(Transform(pose))
                 if (decoration != null) {
@@ -740,7 +741,19 @@ class SpatialPanelAdapter internal constructor(
             }
         }
         val host = snapshots[handle]?.optJSONObject("runtime")
-        if (host != null && !closed) NativeSessionHost.applyLauncherPlacement(handle, host)
+        if (host != null && !closed) {
+            NativeSessionHost.applyLauncherPlacement(handle, host)
+            NativeSessionHost.publishWorkingSetWindows(summonSnapshots.flatMap { (runtime, state) ->
+                val source = if (state.optJSONObject("transport")?.optString("profile_id") == LinuxConnectionProfile.ID) "Ubuntu" else "Termux"
+                val panels = state.optJSONArray("panels") ?: return@flatMap emptyList()
+                (0 until panels.length()).mapNotNull { index ->
+                    val plan = panels.getJSONObject(index)
+                    if (plan.optString("action") != "create" || !plan.optBoolean("applied") || !plan.isNull("error")) return@mapNotNull null
+                    val key = WorkingWindow.from(runtime, plan.getJSONObject("target"))
+                    WorkingWindowRow(key, "$source · 窓 ${key.window}")
+                }
+            })
+        }
         if(host!=null && !closed && scene>0 && host.optString("scene")==scene.toString()) applyBackground(handle,host)
         if (host != null && !closed && scene > 0 && host.optString("scene") == scene.toString()) {
             val target = host.optJSONObject("anchor_placement_target")?.optJSONObject("target")
@@ -782,6 +795,12 @@ class SpatialPanelAdapter internal constructor(
                     val reveal = current.anchorDeferred &&
                         mousepadAnchor?.awaitingPlacement(AnchorWindow.from(current.handle, current.key)) == false
                     if (reveal) current.anchorDeferred = false
+                    val workingVisible = NativeSessionHost.workingWindowVisible(current.handle, current.key)
+                    if (!workingVisible && current.groupVisible) {
+                        current.move?.cancelForGroup()
+                        current.menu?.cancelForGroup(state)
+                        cancelGrab(current)
+                    }
                     val grouped=applyGroup(current,state)
                     if (reveal && current.groupVisible) {
                         if (!grouped) current.input?.setSuppressed(false)
@@ -789,7 +808,7 @@ class SpatialPanelAdapter internal constructor(
                     }
                     if(plan?.optBoolean("applied")==true) {
                         if(!grouped) {
-                            if (!current.anchorDeferred) tickMove(current,state)
+                            if (!current.anchorDeferred && workingVisible) tickMove(current,state)
                             if(current.move?.blocksPose()!=true) {applyPose(current,state);applyPhysical(current,state)}
                         }
                         if (!current.anchorDeferred) applyControls(current,state)
@@ -1294,7 +1313,8 @@ class SpatialPanelAdapter internal constructor(
         }
         val visible=runtime.getBoolean("activity_visible") && runtime.getString("xr_state")=="FOCUSED"
         val group=current.group as? WindowGroupPresentation.Owned
-        val groupHidden=current.group==WindowGroupPresentation.Pending || group?.let {it.phase=="stable" && !it.inputAllowed}==true
+        val groupHidden=!NativeSessionHost.workingWindowVisible(current.handle, current.key) ||
+            current.group==WindowGroupPresentation.Pending || group?.let {it.phase=="stable" && !it.inputAllowed}==true
         current.controls?.setPinned(pinned == true)
         current.controls?.setVisible(visible && !groupHidden)
         current.controls?.setMenuOnly(group?.phase=="animating")
@@ -1334,7 +1354,8 @@ class SpatialPanelAdapter internal constructor(
             .put("ack_request",current.groupAckRequest ?: JSONObject.NULL).put("ack_failed",current.groupAckFailed ?: JSONObject.NULL)
     }
     private fun setPresentationVisibility(current: Binding, groupAllows: Boolean, groupCollision: Boolean) {
-        val value = groupAllows && !current.anchorDeferred
+        val value = groupAllows && !current.anchorDeferred &&
+            (current.role != "windows" || NativeSessionHost.workingWindowVisible(current.handle, current.key))
         val collision = groupCollision && value
         if(current.groupVisible!=value) {current.entity.setComponent(Visible(value));current.visual?.setComponent(Visible(value));current.groupVisible=value}
         setCollision(current, if (collision) checkNotNull(current.normalCollision) else MeshCollision.NoCollision)
@@ -1353,11 +1374,9 @@ class SpatialPanelAdapter internal constructor(
             if(current.group!=WindowGroupPresentation.Unowned) {
                 current.groupAckRequest?.let(NativeSessionHost::forgetWindowGroupGeometry);current.groupAckRequest=null;current.groupAckFor=null
                 current.groupAckStamp=null;current.groupAckFailed=null;current.groupBodyGeometry=false;current.groupControlGeometry=false;current.groupSize=null
-                current.input?.setSuppressed(current.anchorDeferred)
             }
-            if (current.group != selection || current.groupVisible != !current.anchorDeferred) {
-                setPresentationVisibility(current, true, true)
-            }
+            setPresentationVisibility(current, true, true)
+            current.input?.setSuppressed(!current.groupVisible || current.editing)
             current.group=selection;return false
         }
         current.move?.cancelForGroup()
@@ -1382,7 +1401,7 @@ class SpatialPanelAdapter internal constructor(
         val visible=state.getBoolean("activity_visible") && state.getString("xr_state")=="FOCUSED"
         // Settling colliders stay alive for real geometry probes; Host/native still reject all member input.
         setPresentationVisibility(current,visible,visible && (group.phase!="stable" || group.inputAllowed))
-        current.input?.setSuppressed(current.anchorDeferred || !group.inputAllowed || !group.sourceReady)
+        current.input?.setSuppressed(!current.groupVisible || !group.inputAllowed || !group.sourceReady)
         return true
     }
     private fun acknowledgeGroup(current:Binding,state:JSONObject) {
