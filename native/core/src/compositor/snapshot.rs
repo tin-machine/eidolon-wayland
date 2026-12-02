@@ -9,6 +9,7 @@ use eidolon_model::{
         BufferSizePx, BufferTransform, FrameClock, GeometryError, LogicalPoint, LogicalRect,
         LogicalSize, SurfaceLayer, WindowLife, WindowSnapshot,
     },
+    workload::claimed_terminal,
 };
 use smithay::{
     reexports::wayland_server::{
@@ -222,7 +223,6 @@ impl ProtocolState {
         };
         self.next_window = id.checked_next();
         let initial = surface.current_state();
-        surface.with_pending_state(|state| state.size = Some((1024, 768).into()));
         let origin = surface.wl_surface().client().and_then(|client| {
             client
                 .get_data::<super::ClientState>()
@@ -341,6 +341,33 @@ impl ProtocolState {
                 return window.surface.ensure_configured();
             }
             if !window.surface.is_initial_configure_sent() {
+                // The client sets app_id after get_toplevel and before its initial commit.
+                // This hint affects only layout, with no launch or input authority.
+                let is_first_termux_terminal =
+                    self.termux_terminal_nonce.as_deref().is_some_and(|nonce| {
+                        with_states(surface, |states| {
+                            states
+                                .data_map
+                                .get::<XdgToplevelSurfaceData>()
+                                .unwrap()
+                                .lock()
+                                .unwrap()
+                                .app_id
+                                .as_deref()
+                                .and_then(|id| claimed_terminal(id, nonce))
+                                .is_some_and(|terminal| terminal.get() == 1)
+                        })
+                    });
+                // A foot server shares its SHM budget across all of its terminals.
+                let size = if is_first_termux_terminal {
+                    // 186×64 cells at 11×23 px plus the 26 px title bar.
+                    (2046, 1498)
+                } else {
+                    (1024, 768)
+                };
+                window
+                    .surface
+                    .with_pending_state(|state| state.size = Some(size.into()));
                 window.surface.send_configure();
                 self.counters.configures += 1;
             }
@@ -416,9 +443,6 @@ impl ProtocolState {
             *cached.current() = SurfaceCachedState::default();
             *cached.pending() = SurfaceCachedState::default();
         });
-        window
-            .surface
-            .with_pending_state(|state| state.size = Some((1024, 768).into()));
         self.counters.unmaps += 1;
         for child in self.toplevels.values_mut() {
             if child
@@ -546,7 +570,11 @@ impl ProtocolState {
         if session != self.session {
             return Err("STALE");
         }
-        LogicalSize::new(size.width, size.height).map_err(|_| "INVALID_ARGUMENT")?;
+        if !(1..=limits::WINDOW_DIMENSION).contains(&size.width)
+            || !(1..=limits::WINDOW_DIMENSION).contains(&size.height)
+        {
+            return Err("INVALID_ARGUMENT");
+        }
         let record = self
             .toplevels
             .values()

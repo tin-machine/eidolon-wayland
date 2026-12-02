@@ -34,7 +34,9 @@ pub const SDK_BINDINGS: usize = crate::window_slots::CAPACITY;
 pub const CLIENTS: usize = 12;
 // 実foot 1.28: 六窓で61、九窓で少なくとも91surface。byte予算とは別の有限metadata枠。
 pub const SURFACES: usize = 128;
-pub const BUFFER_DIMENSION: u32 = 2048;
+pub const WINDOW_DIMENSION: u32 = 2048;
+// SHM decorations may extend beyond the dimensions of the window itself.
+pub const BUFFER_DIMENSION: u32 = 2064;
 pub const BUFFER_BYTES: usize = 16 * 1024 * 1024;
 pub const CLIENT_SHM_BYTES: usize = 64 * 1024 * 1024;
 pub const TOTAL_SHM_BYTES: usize = 128 * 1024 * 1024;

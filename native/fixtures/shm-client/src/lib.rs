@@ -270,7 +270,7 @@ pub fn run_with_app_id_mutation(
                 | Mode::InvalidFormat
         ) {
             let (width, height, stride, offset, format) = match mode {
-                Mode::InvalidDimensions => (2049, 1, 8196, 0, wl_shm::Format::Argb8888),
+                Mode::InvalidDimensions => (2065, 1, 8260, 0, wl_shm::Format::Argb8888),
                 Mode::InvalidStride => (WIDTH, HEIGHT, WIDTH * 4 - 1, 0, wl_shm::Format::Argb8888),
                 Mode::InvalidOffset => (WIDTH, HEIGHT, WIDTH * 4, 4, wl_shm::Format::Argb8888),
                 Mode::InvalidFormat => (WIDTH, HEIGHT, WIDTH * 4, 0, wl_shm::Format::Rgb565),

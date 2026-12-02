@@ -219,7 +219,14 @@ mod tests {
     #[test]
     fn invalid_sizes_and_failed_reservations_leave_no_charge() {
         let budget = PixelBudget::with_limit(15);
-        for (width, height) in [(0, 1), (1, 0), (2049, 1), (u32::MAX, u32::MAX)] {
+        assert_eq!(byte_len(2064, 5), Ok(2064 * 5 * 4));
+        for (width, height) in [
+            (0, 1),
+            (1, 0),
+            (2065, 1),
+            (2064, 2064),
+            (u32::MAX, u32::MAX),
+        ] {
             assert!(matches!(
                 budget.allocate(width, height),
                 Err(PixelError::InvalidDimensions)

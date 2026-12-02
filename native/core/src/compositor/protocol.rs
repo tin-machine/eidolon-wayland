@@ -4,6 +4,7 @@ use super::{
     shm_budget::{PoolBudget, PoolLease, Usage},
 };
 use eidolon_model::{
+    commands::AppMode,
     ids::{ContentSeq, SessionId, SurfaceId, WindowId},
     limits,
     linux_desktop_v3::presentation::NativeOrigin,
@@ -163,6 +164,7 @@ pub struct ProtocolState {
     popup_grab_serials: HashMap<ObjectId, u32>,
     popup_focused: Option<WlSurface>,
     session: SessionId,
+    termux_terminal_nonce: Option<String>,
     // Captured by Session::start_v3 before the first listener accept. No
     // second same-session "origin" can be substituted through this port.
     verified_origin: Option<NativeOrigin>,
@@ -270,6 +272,7 @@ impl ProtocolState {
             popup_grab_serials: HashMap::new(),
             popup_focused: None,
             session,
+            termux_terminal_nonce: None,
             verified_origin: None,
             accepted_any: false,
             new_roles_open: true,
@@ -293,6 +296,9 @@ impl ProtocolState {
 
     pub fn pixel_bytes(&self) -> usize {
         self.pixel_budget.used_bytes()
+    }
+    pub(crate) fn set_termux_terminal_context(&mut self, mode: AppMode, nonce: &str) {
+        self.termux_terminal_nonce = (mode == AppMode::Foot).then(|| nonce.to_owned());
     }
     /// The I2-owned Session installs a unique, immutable native origin before
     /// accepting its first client. Only the Session/permit path may call it.
@@ -1025,6 +1031,78 @@ delegate_global_dispatch!(ProtocolState: [WlDataDeviceManager: ()] => DataDevice
 #[cfg(test)]
 #[path = "v3_fixture_test_support.rs"]
 mod v3_fixture_test_support;
+
+#[cfg(test)]
+#[test]
+fn initial_configure_uses_large_size_only_for_first_termux_terminal() {
+    use self::v3_fixture_test_support::{FixtureWorker, drain_fixture, run_serially};
+    use eidolon_shm_fixture::{Mode, run_with_app_id};
+    use smithay::reexports::wayland_server::Display;
+    use std::{
+        os::unix::net::UnixStream,
+        sync::atomic::AtomicBool,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    run_serially(|| {
+        let mut display = Display::<ProtocolState>::new().unwrap();
+        let mut protocol = ProtocolState::new(&display.handle(), SessionId::new(1).unwrap());
+        let nonce = "0123456789abcdef";
+        for (mode, app_id, expected) in [
+            (
+                AppMode::Foot,
+                "io.github.tinmachine.eidolon.foot.t-0123456789abcdef-1",
+                (2046, 1498),
+            ),
+            (
+                AppMode::Foot,
+                "io.github.tinmachine.eidolon.foot.t-0123456789abcdef-2",
+                (1024, 768),
+            ),
+            (
+                AppMode::Foot,
+                "io.github.tinmachine.eidolon.foot.t-fedcba9876543210-1",
+                (1024, 768),
+            ),
+            (AppMode::Foot, "org.gnome.TextEditor", (1024, 768)),
+            (
+                AppMode::FootFixture,
+                "io.github.tinmachine.eidolon.foot.t-0123456789abcdef-1",
+                (1024, 768),
+            ),
+        ] {
+            protocol.set_termux_terminal_context(mode, nonce);
+            let (server, client) = UnixStream::pair().unwrap();
+            protocol.accept(&display.handle(), server).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let interrupt = client.try_clone().unwrap();
+            let worker = FixtureWorker::spawn(interrupt, stop.clone(), move || {
+                let _ = run_with_app_id(client, Mode::Pattern, stop, app_id);
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                display.dispatch_clients(&mut protocol).unwrap();
+                protocol.finish_dispatch(&display.handle());
+                display.flush_clients().unwrap();
+                if let Some(record) = protocol
+                    .toplevels
+                    .values()
+                    .find(|record| record.life == eidolon_model::window::WindowLife::Mapped)
+                {
+                    let size = record.surface.current_state().size.unwrap();
+                    assert_eq!((size.w, size.h), expected, "{mode:?} {app_id}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "fixture did not map: {app_id}");
+                thread::sleep(Duration::from_millis(1));
+            }
+            worker.join().unwrap();
+            drain_fixture(&mut display, &mut protocol);
+        }
+    });
+}
 
 #[cfg(test)]
 mod v3_accept_tests {

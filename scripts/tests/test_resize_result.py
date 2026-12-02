@@ -13,7 +13,7 @@ class ResizeSdkTests(unittest.TestCase):
         target=dict(session='1',window='1',scene='1',generation='1');rows=[]
         package=dict(dependencies=dict(keymaps=dict(us=dict(sha256='1'*64)),waypipe=dict(sha256='2'*64)))
         for i,stage in enumerate(['before','small','wide','physical','clicked','typed']):
-            size=dict(width=1024,height=768) if i==0 else dict(width=800,height=500) if i==1 else dict(width=1280,height=720)
+            size=dict(width=2046,height=1498) if i==0 else dict(width=800,height=500) if i==1 else dict(width=1280,height=720)
             physical=dict(width_m=1.2,height_m=.9) if i<3 else dict(width_m=1.44,height_m=1.08)
             window=dict(window='1',life='Mapped',logical_size=size,frame=str(i+1),
                         resize=dict(committed_size=size,requested_logical_size=None if i==0 else size,phase='idle' if i==0 else 'applied',error=None,configured_serial=None if i==0 else 10 if i==1 else 11),
