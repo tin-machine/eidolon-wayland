@@ -93,6 +93,17 @@ object NativeSessionHost {
     private var linuxV3Catalog: LinuxDesktopV3Catalog? = null
     private val linuxV3LaunchAdmission = LinuxDesktopV3LaunchAdmission()
     private var mainAppObservation: LinuxAppObservation? = null
+    private data class SystemdAppLaunch(
+        val session: String, val request: String, val desktopId: String, val attempt: LauncherFailures.Attempt,
+    )
+    private var systemdAppLaunch: SystemdAppLaunch? = null
+
+    private fun finishSystemdAppLaunch(failure: String? = null, disconnected: Boolean = false) {
+        val launch = systemdAppLaunch ?: return
+        if (failure != null) appFailures.record(launch.attempt, AppFailure(failure, "Ubuntu · systemd の起動要求"))
+        if (disconnected) appFailures.unconfirmed(launch.attempt) else appFailures.finish(launch.attempt)
+        systemdAppLaunch = null
+    }
     private var linuxV3FirstFailure: String? = null
     private data class LinuxAction(val kind: String, val session: String, val request: String,
         val deadline: Long = SystemClock.elapsedRealtime()+30000)
@@ -1195,11 +1206,18 @@ object NativeSessionHost {
             val request = requests.incrementAndGet().toString()
             val command = UbuntuSystemdLauncher.launchArgs(expected.session, entry.id, guiSessionPolicy)
                 .put("schema", 1).put("type", UbuntuSystemdLauncher.Launch).put("request_id", request)
+            val desktopId = entry.desktopId ?: return@safely
+            val attempt = appFailures.begin(launcherAppKey(LauncherSource.UBUNTU, owner, entry))
+            finishSystemdAppLaunch()
+            systemdAppLaunch = SystemdAppLaunch(expected.session, request, desktopId, attempt)
             val code = NativeBridge.nativeCommand(handle, command.toString())
             if (code == NativeBridge.ACCEPTED) {
                 linuxAction = LinuxAction("launch", expected.session, request)
                 linuxMessage = null
-            } else linuxMessage = "Ubuntu のアプリを起動できませんでした"
+            } else {
+                linuxMessage = "Ubuntu のアプリを起動できませんでした"
+                finishSystemdAppLaunch(linuxMessage)
+            }
         } }
     }
 
@@ -1241,11 +1259,23 @@ object NativeSessionHost {
         val label = systemdCatalog.firstOrNull { it.desktopId == appId }?.label ?: "Ubuntu アプリ"
         val awaitingCleanup = connected && (phase == "cleanup_pending" || transport.optBoolean("desktop_pending"))
         val active = phase in setOf("starting", "forwarded", "running")
-        linuxAction?.takeIf { it.kind == "launch" }?.let { action ->
-            if (action.session != session || running || awaitingCleanup ||
-                transport.optString("state") in setOf("Failed", "Disconnected") ||
-                SystemClock.elapsedRealtime() > action.deadline) linuxAction = null
+        val disconnected = transport.optString("state") in setOf("Failed", "Disconnected")
+        val launch = systemdAppLaunch
+        val requestMatches = launch != null && session == launch.session && appId == launch.desktopId &&
+            report?.optString("launch_request") == launch.request
+        val pendingLaunch = linuxAction?.takeIf { it.kind == "launch" }
+        val timedOut = pendingLaunch != null && SystemClock.elapsedRealtime() > pendingLaunch.deadline
+        if (launch != null) when {
+            disconnected || launch.session != session -> finishSystemdAppLaunch(disconnected = true)
+            running && requestMatches -> {
+                appFailures.running(launch.attempt)
+                appFailures.record(launch.attempt, null)
+            }
+            pendingLaunch == null && !active -> finishSystemdAppLaunch()
+            awaitingCleanup || timedOut -> finishSystemdAppLaunch("Ubuntu のアプリの起動を確認できませんでした")
         }
+        if (pendingLaunch != null && (pendingLaunch.session != session || running || awaitingCleanup ||
+            disconnected || timedOut)) linuxAction = null
         val busy = connectPending || pendingDisconnect != null || linuxAction != null ||
             phase == "stopping" || systemdWindowRequest != null
         val message = linuxMessage ?: when {
@@ -1504,8 +1534,10 @@ object NativeSessionHost {
         }
         val view=LinuxDesktopV3Status.observe(handle,session,runtime,linuxV3FirstFailure)
         mainAppObservation?.let {
-            if (it.read(handle, runtime, appFailures) || view.phase == "retired") {
-                it.finish(appFailures)
+            val finished = it.read(handle, runtime, appFailures)
+            val disconnected = phase in setOf("Failed", "Disconnected")
+            if (finished || disconnected || view.phase == "retired") {
+                it.finish(appFailures, disconnected = disconnected && !finished)
                 mainAppObservation = null
             }
         }
@@ -1538,6 +1570,10 @@ object NativeSessionHost {
                 action.kind=="inspect" && catalogRequest==action.request && catalogError!=null || SystemClock.elapsedRealtime()>action.deadline) {
                 linuxAction=null
                 linuxMessage="操作は未完了です。現在の状態と前回の回収を確認してください。"
+                if (action.kind == "launch") {
+                    mainAppObservation?.refuse(appFailures, checkNotNull(linuxMessage))
+                    mainAppObservation = null
+                }
             }
         }
         val native=runtime.optJSONObject("reclamation")
@@ -3562,6 +3598,9 @@ object NativeSessionHost {
         systemdCatalogSession = null
         systemdCatalog = emptyList()
         systemdWindowRequest = null
+        finishSystemdAppLaunch()
+        mainAppObservation?.finish(appFailures)
+        mainAppObservation = null
         clearImeForRetiredRuntime(old)
         catalogPending=null;launcherUpdate(LauncherUi(path=launcherState.path))
         linuxCredentialCapture?.close();linuxCredentialCapture=null;linuxAction=null;linuxCatalog=null;linuxMessage=null
@@ -3784,6 +3823,11 @@ object NativeSessionHost {
                 linuxAction?.let {operation ->
                     if(event.getString("request_id")==operation.request && event.getString("code")!="ACCEPTED") {
                         linuxAction=null;linuxMessage="操作を受け付けられませんでした。接続と回収の状態を確認してください。"
+                        if (systemdAppLaunch?.request == operation.request) finishSystemdAppLaunch(linuxMessage)
+                        if (operation.kind == "launch") {
+                            mainAppObservation?.refuse(appFailures, checkNotNull(linuxMessage))
+                            mainAppObservation = null
+                        }
                     }
                 }
                 pendingDisconnect?.let { operation ->

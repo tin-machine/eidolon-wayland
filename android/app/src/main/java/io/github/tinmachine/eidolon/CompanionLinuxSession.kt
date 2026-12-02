@@ -234,7 +234,10 @@ internal class CompanionLinuxSession(
             }
         }
         if (running && !stopping) {
-            if (!wasRunning) message = null
+            if (!wasRunning) {
+                message = null
+                attempt?.let { failures.running(it); failures.record(it, null) }
+            }
             if (browsing && !wasRunning) shelf = shelf.copy(busy = false, running = true, message = "起動しました")
             wasRunning = true
             pending = false
@@ -269,7 +272,14 @@ internal class CompanionLinuxSession(
             return
         }
         if (launchSent && !running && (owned == 0 ||
-            transport.optJSONObject("desktop_v3_transport")?.optBoolean("terminal_observed") == true)) stop()
+            transport.optJSONObject("desktop_v3_transport")?.optBoolean("terminal_observed") == true)) {
+            if (owned == 0 && transport.optString("state") in setOf("Failed", "Disconnected")) {
+                attempt?.let(failures::unconfirmed)
+                attempt = null
+                observation = null
+            }
+            stop()
+        }
         if (stopping || !browsing && selection == null && !launchSent) {
             if (stopping && owned == 1) {
                 if (session.toLongOrNull() != null) command("disconnect", JSONObject().put("session", session))
@@ -374,7 +384,7 @@ internal class CompanionLinuxSession(
 
     private fun fail(reason: String = "追加アプリの起動または回収を確認できません。") {
         if (!stopping) message = reason
-        if (observation != null && pending && !wasRunning && !stopping && snapshot?.optJSONObject("transport")?.optBoolean("desktop_pending") != true)
+        if (pending && !wasRunning && !stopping && snapshot?.optJSONObject("transport")?.optBoolean("desktop_pending") != true)
             attempt?.let { failures.record(it, AppFailure(reason, "Ubuntu · 追加アプリの起動要求")) }
         if (browsing) shelf = shelf.copy(busy = false, firstFailure = "NOT_READY", message = reason, menuRefreshFailed = true)
         pending = false

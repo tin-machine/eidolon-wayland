@@ -26,8 +26,8 @@ internal class TermuxShelfSession(
     private var attempt: LauncherFailures.Attempt? = null
     private var observation: TermuxAppObservation? = null
     private val failures get() = NativeSessionHost.appFailures
-    private fun endObservation() {
-        attempt?.let(failures::finish)
+    private fun endObservation(disconnected: Boolean = false) {
+        attempt?.let { if (disconnected) failures.unconfirmed(it) else failures.finish(it) }
         attempt = null
         observation = null
     }
@@ -63,7 +63,7 @@ internal class TermuxShelfSession(
 
     fun unavailable(reason: String) = update(LauncherUi(message = reason, firstFailure = "TERMUX_UNAVAILABLE"))
     private fun fail(reason: String, log: String = "Termux · 起動要求の完了を確認できませんでした") {
-        attempt?.takeIf { observation != null && !presentedApp }?.let { failures.record(it, AppFailure(reason, log)) }
+        attempt?.takeIf { !presentedApp }?.let { failures.record(it, AppFailure(reason, log)) }
         endObservation()
         queuedApp = null
         if (slot > 0) stop()
@@ -188,6 +188,7 @@ internal class TermuxShelfSession(
                 AppObservation.Displayed -> if (!presentedApp) {
                     launchRequest = null
                     presentedApp = true
+                    failures.running(active)
                     failures.record(active, null)
                     val owner = tx.optJSONObject("app_forward")?.optJSONObject("remote")
                     val leaseMessage = if (owner?.opt("gui_lease_supported") == false)
@@ -209,7 +210,7 @@ internal class TermuxShelfSession(
         }
         if (presentedApp && (running in setOf(null, "stopped") || phase in setOf("Failed", "Disconnected"))) {
             presentedApp = false
-            endObservation()
+            endObservation(disconnected = phase in setOf("Failed", "Disconnected"))
             if (slot > 0) stop()
         }
         if (stopping) {

@@ -6,6 +6,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LauncherFailuresTest {
+    @Test fun runningCopiesRemainIndependentAcrossHostsAndAttempts() {
+        val launches = LauncherFailures()
+        val ubuntu = launches.begin("ubuntu:editor")
+        val termux = launches.begin("termux:editor")
+        launches.running(ubuntu)
+        val second = launches.begin("ubuntu:editor")
+        assertEquals(LauncherRunState.Running, launches.runState("ubuntu:editor"))
+        assertEquals(LauncherRunState.Starting, launches.runState("termux:editor"))
+        launches.unconfirmed(ubuntu)
+        assertEquals(LauncherRunState.Starting, launches.runState("ubuntu:editor"))
+        launches.finish(second)
+        assertEquals(LauncherRunState.Unknown, launches.runState("ubuntu:editor"))
+        val retry = launches.begin("ubuntu:editor")
+        launches.finish(retry)
+        assertNull(launches.runState("ubuntu:editor"))
+        launches.finish(termux)
+        launches.running(termux)
+        assertNull(launches.runState("termux:editor"))
+    }
+
     @Test fun aDesktopEntryIdSelectsOnlyTheExactUbuntuRegistration() {
         val selected = LauncherEntry("1", "PDF Studio 2024", "", true, null, "pdfstudio2024.desktop")
         val old = selected.copy(id = "2", desktopId = "old-pdfstudio2024.desktop")
@@ -61,6 +81,25 @@ class LauncherFailuresTest {
         assertEquals(watch.event(snapshot), crash.event)
         assertEquals(AppObservation.Cancelled, watch.read(state(reason = "cancel", code = -15)))
         assertEquals(AppObservation.Completed, watch.read(state(code = 0)))
+    }
+
+    @Test fun closingOnlyTheSelectedTerminalDoesNotKeepItsCardRunning() {
+        val snapshot = state("47")
+        val transport = snapshot.getJSONObject("transport").put("state", "Ready")
+        val remote = transport.getJSONObject("app_forward").getJSONObject("remote")
+        remote.remove("gui_receipts")
+        remote.getJSONArray("terminal_launches").getJSONObject(0).put("mode", "terminal")
+        val own = JSONObject().put("life", "Mapped").put("app_id", "io.github.tinmachine.eidolon.foot.t-$nonce-1")
+        val other = JSONObject().put("life", "Mapped").put("app_id", "io.github.tinmachine.eidolon.foot.t-$nonce-2")
+        val app = JSONObject().put("session", "7").put("nonce", nonce).put("windows", JSONArray().put(own).put(other))
+        snapshot.put("app", app)
+        val watch = TermuxAppObservation("7", nonce, "47")
+        assertEquals(AppObservation.Displayed, watch.read(snapshot))
+        app.put("windows", JSONArray().put(other))
+        transport.put("state", "Failed")
+        assertNull(watch.read(snapshot))
+        transport.put("state", "Ready")
+        assertEquals(AppObservation.Completed, watch.read(snapshot))
     }
 
     @Test fun aHelperWindowDoesNotClearTheWarning() {

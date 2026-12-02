@@ -28,9 +28,14 @@ internal data class AppFailure(val reason: String, val log: String, val event: S
     }
 }
 
+internal enum class LauncherRunState(val label: String) {
+    Running("実行中"), Starting("起動中"), Unknown("実行状態を確認できません"),
+}
+
 internal class LauncherFailures {
     class Attempt internal constructor(val key: String) { internal var event: String? = null }
     private val newest = mutableMapOf<String, Attempt>()
+    private val live = mutableStateMapOf<Attempt, LauncherRunState>()
     private val reasons = mutableStateMapOf<String, AppFailure>()
     private var preferences: SharedPreferences? = null
 
@@ -41,7 +46,16 @@ internal class LauncherFailures {
 
     fun reason(key: String): AppFailure? = reasons[key]
 
+    fun runState(key: String): LauncherRunState? = live.entries.asSequence()
+        .filter { it.key.key == key }.map { it.value }.minOrNull()
+
+    @Synchronized fun running(attempt: Attempt) {
+        if (live[attempt] == LauncherRunState.Starting) live[attempt] = LauncherRunState.Running
+    }
+
     @Synchronized fun begin(key: String) = Attempt(key).also {
+        live.keys.filter { old -> old.key == key && live[old] == LauncherRunState.Unknown }.forEach(live::remove)
+        live[it] = LauncherRunState.Starting
         newest[key] = it
         // Imported pre-update crashes have no local attempt. Subsequent imports must match the exact launch.
         preferences?.edit()?.remove("event:$key")?.putBoolean("attempted:$key", true)?.apply()
@@ -100,7 +114,15 @@ internal class LauncherFailures {
     }
 
     @Synchronized fun finish(attempt: Attempt) {
+        live.remove(attempt)
         if (newest[attempt.key] === attempt) newest.remove(attempt.key)
+    }
+
+    @Synchronized fun unconfirmed(attempt: Attempt) {
+        if (live[attempt] == LauncherRunState.Running) {
+            live[attempt] = LauncherRunState.Unknown
+            if (newest[attempt.key] === attempt) newest.remove(attempt.key)
+        } else finish(attempt)
     }
 }
 
@@ -116,6 +138,8 @@ private fun JSONArray?.rows(): Sequence<JSONObject> =
 
 /** Receipts use a null request for start_app, and a command ID for launch_terminal. */
 internal class TermuxAppObservation(val session: String, val nonce: String, val request: String?) {
+    private var mappedTerminal = false
+
     fun read(state: JSONObject): AppObservation? {
         val remote = remoteForLaunch(state) ?: return null
         val receipt = (remote.optJSONArray("gui_receipts").rows() +
@@ -138,8 +162,14 @@ internal class TermuxAppObservation(val session: String, val nonce: String, val 
             else -> return null
         }
         val cookie = prefix + nonce + "-" + launch.optString("terminal_id")
-        return if (app.optJSONArray("windows").rows().any { it.opt("app_id") == cookie && it.opt("life") == "Mapped" })
-            AppObservation.Displayed else null
+        val matchingWindows = app.optJSONArray("windows").rows().filter { it.opt("app_id") == cookie }.toList()
+        if (matchingWindows.any { it.opt("life") == "Mapped" }) {
+            if (launch.optString("mode") == "terminal") mappedTerminal = true
+            return AppObservation.Displayed
+        }
+        if (mappedTerminal && matchingWindows.isEmpty() &&
+            state.optJSONObject("transport")?.optString("state") == "Ready") return AppObservation.Completed
+        return null
     }
 
     fun event(state: JSONObject): String? {
@@ -196,6 +226,7 @@ internal class LinuxAppObservation(private val session: String, private val requ
         }
         if (view.ready && !wasReady) {
             wasReady = true
+            failures.running(attempt)
             failures.record(attempt, null)
         }
         if (!wasReady && report.optBoolean("terminal_observed") && report.opt("terminal_reason") == "process_exited" &&
@@ -206,5 +237,11 @@ internal class LinuxAppObservation(private val session: String, private val requ
         return report.optBoolean("terminal_observed")
     }
 
-    fun finish(failures: LauncherFailures) = failures.finish(attempt)
+    fun refuse(failures: LauncherFailures, message: String) {
+        failures.record(attempt, AppFailure(message, "Ubuntu · アプリの起動要求"))
+        finish(failures)
+    }
+
+    fun finish(failures: LauncherFailures, disconnected: Boolean = false) =
+        if (disconnected) failures.unconfirmed(attempt) else failures.finish(attempt)
 }
