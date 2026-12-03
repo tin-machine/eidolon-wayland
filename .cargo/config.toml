@@ -1,0 +1,6 @@
+# Quest の SHM 画像の確保・RGBA 変換は、開発時も速度を測れる設定でビルドする。
+[profile.dev.package.eidolon-core]
+opt-level = 2
+
+[profile.dev.package.eidolon-model]
+opt-level = 2

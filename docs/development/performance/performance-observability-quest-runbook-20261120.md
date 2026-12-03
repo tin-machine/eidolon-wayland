@@ -160,6 +160,64 @@ CPU はプロファイラを止めて約26秒ずつ3回採ったスレッド別 
 
 `/proc` はプロファイラを止めて約26秒を各3回測定。窓なしの各回は 0.719–0.741 → 0.730–0.748 コア分、1窓は 1.018–1.044 → 1.030–1.044 コア分と範囲が重なった。Simpleperf は各条件15秒1回で、取得した約2,000～2,900サンプルの一部を手首に帰属した。FPS は各約27秒の有効区間の VrApi 平均で、Perfetto のスケジューリング記録には一部欠測がある。別途採った6秒のアプリトレースで、窓なしの探索は80回（平均75.4 ms間隔）、1窓では79回（75.5 ms）だった。手首の探索負荷は両方で下がった。全体の CPU 使用量の改善は今回の比較では確認できなかった。
 
+<a id="foot-output-latency"></a>
+
+### foot の文字出力から窓の描画バッファ受け渡しまでを測る
+
+1. 重い操作を一つ選ぶ。スクロール、文字の反映、窓の移動を個別に試し、同じ窓数・サイズ・表示 Hz で再現できる場面を記録する。§1 の FPS・アプリ GPU 時間・前フレーム再利用と、foot 本文の更新を見比べる。
+2. §2 の短い Perfetto `sched` トレースで Eidolon のスレッド別 CPU 時間と実行待ちを調べる。CPU 使用が多い場合は別の run で Simpleperf を採り、`report --children` の呼び出し元を製品コードまでたどる。CPU サンプルの比率と1文字の待ち時間は別の単位で記録する。
+3. 原因候補を一つ変え、以下の PTY 出力試験を変更前後で繰り返す。SSH を経由する体感は、同じ接続先・同じ tmux 画面で別途確認する。
+
+#### 1文字ずつ10回出力する実機試験
+
+Quest の Eidolon に**試験専用の新しい Termux の foot** を開き、ローカルの bash で `printf 'foot_pid=%s shell_pid=%s\n' "$PPID" "$$"` を実行する。表示された2つの数値を ADB ホストのシェルに設定する。カーソルを表示した待機中のプロンプトで、出力の止まった状態から始める。試験は専用の窓の先頭列に固定文字を出力する。普段の SSH や tmux の窓はそのまま使える。
+
+以下はリポジトリ直下から実行する。§2 と同じ確認済みの `EIDOLON_QUEST_SERIAL` と非公開の `EIDOLON_PROFILE_DIR` を使う。Quest 側には Python 3.10 以降を導入した開発用 Termux、ホスト側の集計には Python 3.10 以降と `perfetto` パッケージが必要になる。
+
+```bash
+set -eu
+umask 077
+mkdir -p "$EIDOLON_PROFILE_DIR"
+run=$(mktemp -d "$EIDOLON_PROFILE_DIR/foot.XXXXXXXX")
+trace="/data/misc/perfetto-traces/$(basename "$run").pftrace"
+quest=(adb -s "$EIDOLON_QUEST_SERIAL")
+"${quest[@]}" shell -T perfetto --background-wait --txt -c - -o "$trace" <<'PBTXT'
+duration_ms: 18000
+buffers { size_kb: 98304 fill_policy: RING_BUFFER }
+data_sources { config { name: "linux.process_stats" process_stats_config { scan_all_processes_on_start: true } } }
+data_sources { config { name: "linux.ftrace" ftrace_config {
+  ftrace_events: "sched/sched_switch" ftrace_events: "ftrace/print" atrace_categories: "gfx"
+  buffer_size_kb: 2048 drain_period_ms: 100
+} } }
+PBTXT
+"${quest[@]}" shell -T run-as com.termux /data/data/com.termux/files/usr/bin/python3 \
+    - emit "$foot_pid" "$shell_pid" < scripts/quest-foot-latency > "$run/writes.json"
+sleep 18
+"${quest[@]}" pull "$trace" "$run/output.pftrace"
+"${quest[@]}" shell rm "$trace"
+python3 scripts/quest-foot-latency report "$run/writes.json" "$run/output.pftrace"
+```
+
+採取器はカーソルを隠し、約0.8～1.1秒の異なる間隔で10文字を書き、カーソルを戻す。書き込み直前の `CLOCK_BOOTTIME` と、Eidolon の `eidolon-gl` にある Perfetto `gfx/queueBuffer` 区間の終了を比較する。対象窓で前後を含む12更新が得られ、各文字と次の出力の間にそれぞれ1更新が収まることを確かめる。集計は候補が一つの場合に各回の ms・中央値・範囲・端末サイズを返す。欠測や候補数のエラーが出たら、窓の可視性、余分な再描画、採取時間とデータ欠落を確認する。[Perfetto CLI](https://perfetto.dev/docs/reference/perfetto-cli)
+
+#### 開発 APK 213 と 214 の実測（Quest 3、2026-12-03）
+
+窓の移動は滑らかでも文字の反映が遅い場合は、本文更新を単独で測る。開発 APK 213 の実機では、Perfetto のスケジューリングトレースで `eidolon-core` の CPU 使用が多く、続く 12 秒の Simpleperf でアプリのユーザー空間 CPU サンプルの 49.28% が `shm::copy_rows` の呼び出し配下にあった。SHM の commit を取り込むたびに画像を確保し、行をコピーして全画素を RGBA に変換する経路である。
+
+同じ Quest で、開発 APK の `eidolon-core` と `eidolon-model` のコンパイラ最適化を変えて比較した。各回、専用の foot（186 列 × 64 行）の PTY に 1 文字ずつ異なる間隔で 10 回出力した。カーソルを試験中だけ隠し、`CLOCK_BOOTTIME` の書き込み直前時刻と Perfetto の `gfx` にある対象 GL スレッドの `queueBuffer` 終了を対応付けた。両 run ともカーソルの非表示・復帰を含む 12 更新と出力順が一致した。
+
+| 開発 APK | 出力からバッファ受け渡し完了までの中央値 | 最小–最大 |
+| --- | ---: | ---: |
+| 213（既定の最適化なし） | 591.5 ms | 563.2–665.7 ms |
+| 214（対象 2 クレートを `opt-level=2`） | 36.0 ms | 33.8–43.0 ms |
+
+同じ実機で 1024 × 768 の画像変換を単独実行して画素を照合すると、ARGB と XRGB のどちらも中央値が約 150 ms から約 3.8 ms に短縮した。PTY 出力からの測定範囲には物理キーボード、SSH 往復、パネルの実発光は含まれない。
+
+更新後、利用者は Quest の foot から Ubuntu Desktop へ SSH 接続し、両方で同じ tmux 画面を表示した。Quest のパススルー越しに並べて見た範囲では、文字の反映にほぼ違和感がなく、普段の作業に使えるという報告だった。
+
+通常のローカルビルドと GitHub Actions は[共通の Cargo 設定](../../../.cargo/config.toml)を使う。
+開発・テスト時は画像を確保する `eidolon-model` と変換する `eidolon-core` に `opt-level=2` が適用される。リリースビルドは Cargo の release プロファイル（`opt-level=3`）を使う。
+
 ## 3. P2: Host → Questフレームと入力相関
 
 **まだ実装されていない将来の操作。** 設計PR後の別実装PRでevent schema / ID / clock精度のテストを先に固定する。

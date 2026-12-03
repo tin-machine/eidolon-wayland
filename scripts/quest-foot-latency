@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""専用 foot の PTY 出力と Perfetto の queueBuffer を同じ端末時計で照合する。"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import sys
+import time
+
+
+GAPS = (.81, 1.03, .94, .88, 1.07, 1.13, .84, .99, 1.09, .97)
+
+
+def emit(foot_pid, shell_pid):
+    shell = Path("/proc") / str(shell_pid)
+    parent = Path("/proc") / str(foot_pid)
+    if ((parent / "comm").read_text().strip() != "foot"
+            or (shell / "comm").read_text().strip() != "bash"
+            or not re.search(rf"^PPid:\s+{foot_pid}$", (shell / "status").read_text(), re.M)):
+        raise ValueError("専用 foot と、その子 bash の PID を確認してください")
+    output = shell / "fd/1"
+    tty_path = os.readlink(output)
+    if not re.fullmatch(r"/dev/pts/[0-9]+", tty_path):
+        raise ValueError("専用 bash の標準出力が PTY ではありません")
+
+    times = []
+    with os.fdopen(os.open(tty_path, os.O_WRONLY | os.O_NOCTTY), "wb", buffering=0) as tty:
+        if not os.path.samestat(os.fstat(tty.fileno()), output.stat()):
+            raise ValueError("専用 bash の出力先が変わりました")
+        columns, rows = os.get_terminal_size(tty.fileno())
+        hide = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        try:
+            tty.write(b"\x1b[?25l")
+            time.sleep(1.05)
+            for letter, gap in zip(b"ABCDEFGHIJ", GAPS, strict=True):
+                times.append(time.clock_gettime_ns(time.CLOCK_BOOTTIME))
+                tty.write(b"\r" + bytes([letter]))
+                time.sleep(gap)
+        finally:
+            show = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+            tty.write(b"\r \r\x1b[?25h")
+    return dict(rows=rows, cols=columns, times=times, hide=hide, show=show)
+
+
+def report(writes, trace):
+    from perfetto.trace_processor import TraceProcessor
+
+    data = json.loads(writes.read_text())
+    with TraceProcessor(trace=str(trace)) as tp:
+        if list(tp.query("SELECT name FROM stats WHERE severity = 'data_loss' AND value > 0")):
+            raise ValueError("トレースに欠測があります")
+        events = tp.query("""
+            SELECT t.utid, s.ts, s.dur
+            FROM slice s JOIN thread_track tt ON tt.id = s.track_id
+            JOIN thread t USING (utid) JOIN process p USING (upid)
+            WHERE p.name = 'io.github.tinmachine.eidolon'
+              AND t.name = 'eidolon-gl' AND s.name = 'queueBuffer'
+            ORDER BY s.ts
+        """)
+        threads = {}
+        for event in events:
+            threads.setdefault(event.utid, []).append((event.ts, event.ts + event.dur))
+
+    return match_frames(data, threads.values())
+
+
+def match_frames(data, candidates):
+    times = data["times"]
+    if (len(times) != len(GAPS) or any(type(t) is not int for t in times)
+            or any(a >= b for a, b in zip(times, times[1:]))):
+        raise ValueError("単調増加する10回の出力時刻が必要です")
+    matches = []
+    for frames in candidates:
+        if len(frames) != len(times) + 2 or any(end < start for start, end in frames):
+            continue
+        if frames[0][1] > times[0] or ("hide" in data and frames[0][0] < data["hide"]):
+            continue
+        if "show" in data and frames[-1][0] < data["show"]:
+            continue
+        next_writes = [*times[1:], data.get("show", frames[-1][0])]
+        if all(t <= start <= end < limit for t, (start, end), limit
+               in zip(times, frames[1:-1], next_writes, strict=True)):
+            matches.append([(end - t) / 1e6 for t, (_, end) in zip(times, frames[1:-1], strict=True)])
+    if len(matches) != 1:
+        raise ValueError(f"10回の出力と前後のカーソル更新に対応する GL スレッドが {len(matches)} 件です")
+    samples, = matches
+    return dict(cols=data["cols"], rows=data["rows"], samples_ms=samples,
+                median_ms=statistics.median(samples), min_ms=min(samples), max_ms=max(samples))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    stimulus = modes.add_parser("emit", help="Quest の Termux から、専用 foot に10回出力する")
+    stimulus.add_argument("foot_pid", type=int)
+    stimulus.add_argument("shell_pid", type=int)
+    analysis = modes.add_parser("report", help="ホストで出力時刻と描画時刻を照合する")
+    analysis.add_argument("writes", type=Path)
+    analysis.add_argument("trace", type=Path)
+    args = parser.parse_args()
+    try:
+        result = emit(args.foot_pid, args.shell_pid) if args.mode == "emit" else report(args.writes, args.trace)
+    except (ValueError, OSError, KeyError, ImportError) as error:
+        sys.exit(str(error))
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

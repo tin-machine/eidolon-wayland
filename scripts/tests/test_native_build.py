@@ -45,6 +45,14 @@ class IdentityTests(unittest.TestCase):
         self.assertNotEqual(native.canonical(first), native.canonical(self.info(version=4)))
         self.assertNotEqual(native.canonical(first), native.canonical(self.info(profile="release")))
 
+    def test_cargo_profile_change_invalidates_native_build(self):
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text("[profile.dev.package.eidolon-core]\nopt-level = 0\n")
+        first = self.info()
+        config.write_text("[profile.dev.package.eidolon-core]\nopt-level = 2\n")
+        self.assertNotEqual(first["source_digest"], self.info()["source_digest"])
+
     def test_embedded_linux_helper_changes_build_identity(self):
         helper = self.root / "scripts/linux/eidolon-linux-session.py"
         helper.parent.mkdir(parents=True)
