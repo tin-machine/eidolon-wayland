@@ -37,12 +37,7 @@ command = ["cargo", "ndk", "-t", ABI, "--platform", str(API),
 if args.profile == "release":
     command.append("--release")
 else:
-    # Quest上でSHM画像を毎回確保・RGBA変換する2クレートはdebugでも最適化する。
-    command.extend([
-        "--config", "profile.dev.package.eidolon-model.opt-level=2",
-        "--config", "profile.dev.package.eidolon-core.opt-level=2",
-        "-p", "eidolon-helper-fixture", "--features", "eidolon-core/debug-fixtures",
-    ])
+    command.extend(["-p", "eidolon-helper-fixture", "--features", "eidolon-core/debug-fixtures"])
 subprocess.run(command, cwd=ROOT, env=env, check=True)
 source_library = Path(env["CARGO_TARGET_DIR"]) / TARGET / args.profile / "libeidolon_native.so"
 if canonical(info).encode() not in source_library.read_bytes():
