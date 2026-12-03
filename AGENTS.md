@@ -16,6 +16,7 @@ This repository implements an experimental spatial Wayland desktop for Quest 3. 
 
 ## Quest development sessions
 
+- Quest で文字の反映や描画が遅いときは、[実機プロファイルと foot の出力遅延を測る手順](docs/development/performance/performance-observability-quest-runbook-20261120.md#foot-output-latency)を使う。Perfetto で対象スレッド、Simpleperf で CPU を使う関数を絞り、同じ操作で変更前後を比較する。
 - For a Quest connected by USB to Ubuntu Desktop, list devices on the desktop host. In the local Codex container, the existing SSH route is `ssh localhost /opt/android-sdk/platform-tools/adb devices -l` when the SDK is installed there. Verify the authorized USB row (`device`, `usb:`, `model:Quest_3`) and pass its serial explicitly on that host. If Wi-Fi ADB also lists the headset, compare `ro.serialno` privately and reuse the physical device's lock. Check the host's existing Meta VR CLI installation if it is missing from PATH.
 - After enabling Wi-Fi ADB over USB, verify that the Wi-Fi transport reaches the same authorized Quest and prefer it for subsequent development operations. Use USB again for recovery if Wi-Fi ADB is unavailable after a reboot or disconnect. Follow the reconnect steps in the Quest development preflight.
 - On an already authorized development headset, identify the physical device, select an explicit ADB transport, and establish exclusive session ownership before changing settings. USB serial and Wi-Fi IP:port may identify the same headset. Do not select an arbitrary connected device.
