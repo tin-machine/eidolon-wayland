@@ -23,6 +23,8 @@ object WindowControlMeshes {
     const val FOCUS_ICON="mesh://eidolon-control-focus-icon"
     const val PIN_ICON="mesh://eidolon-control-pin-icon"
     const val CLOSE_ICON="mesh://eidolon-control-close-icon"
+    const val HAND_TAP_STARTING = "mesh://eidolon-hand-tap-starting"
+    const val HAND_TAP_RUNNING = "mesh://eidolon-hand-tap-running"
     const val MOUSE_CURSOR = "mesh://eidolon-mouse-cursor"
     private fun material(color: Int)=SceneMaterial(SceneTexture(Color.valueOf(Color.WHITE)),AlphaMode.OPAQUE,SceneMaterial.UNLIT_SHADER).apply {
         setAlbedoColor(Color.valueOf(color));setUnlit(true);setSidedness(MaterialSidedness.DOUBLE_SIDED)
@@ -32,6 +34,12 @@ object WindowControlMeshes {
             activity.registerMeshCreator(uri) { _:Entity -> SceneMesh.sphere(.5f,material(color)) }
         for (ink in HandTapInk.entries) {
             activity.registerMeshCreator(ink.uri.toString()) { _: Entity -> handPad(ink) }
+        }
+        activity.registerMeshCreator(HAND_TAP_STARTING) { _: Entity ->
+            handTapIndicator(segments = 9, color = Color.WHITE)
+        }
+        activity.registerMeshCreator(HAND_TAP_RUNNING) { _: Entity ->
+            handTapIndicator(segments = 2, color = 0xff82ffb6.toInt())
         }
         activity.registerMeshCreator(MOVE_ICON) { _:Entity -> icon(false,true) }
         activity.registerMeshCreator(FOCUS_ICON) { _:Entity -> icon(false) }
@@ -66,6 +74,28 @@ object WindowControlMeshes {
         return SceneMesh.meshWithMaterials(vertices.toFloatArray(), FloatArray(count * 3) { if (it % 3 == 1) 1f else 0f },
             FloatArray(count * 2), IntArray(count) { -1 }, indices.toIntArray(), intArrayOf(0, dark, dark, indices.size - dark),
             arrayOf(material(0xff26313d.toInt()), material(ink.color)), true)
+    }
+
+    private fun handTapIndicator(segments: Int, color: Int): SceneMesh {
+        val vertices = FloatArray((segments + 1) * 6)
+        for (i in 0..segments) {
+            val angle = (i - segments / 2.0) * Math.PI / 18
+            val x = sin(angle).toFloat()
+            val z = -cos(angle).toFloat()
+            vertices[i * 6] = x * .80f
+            vertices[i * 6 + 2] = z * .80f
+            vertices[i * 6 + 3] = x * .92f
+            vertices[i * 6 + 5] = z * .92f
+        }
+        val indices = IntArray(segments * 6)
+        for (i in 0 until segments) {
+            val a = i * 2
+            intArrayOf(a, a + 1, a + 3, a, a + 3, a + 2).copyInto(indices, i * 6)
+        }
+        val count = vertices.size / 3
+        return SceneMesh.meshWithMaterials(vertices, FloatArray(count * 3) { if (it % 3 == 1) 1f else 0f },
+            FloatArray(count * 2), IntArray(count) { Color.WHITE }, indices, intArrayOf(0, indices.size),
+            arrayOf(material(color)), true)
     }
 
     private fun mouseCursor(): SceneMesh {

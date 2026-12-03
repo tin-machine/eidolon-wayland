@@ -229,6 +229,64 @@ class HandTapTest {
         assertEquals(listOf(0), HandTapTargets.from(WristSide.RIGHT, curled).pads.map { it.index })
     }
 
+    @Test fun angleUsesTheLineToTheViewerAtStraightDiagonalAndSidePositions() {
+        val viewer = HandTapPoint(0f, 1.5f, 0f)
+        val directions = listOf(
+            HandTapPoint(0f, 0f, 1f),
+            HandTapPoint(.6f, 0f, .8f),
+            HandTapPoint(1f, 0f, 0f),
+        )
+        for (direction in directions) {
+            val surface = hand.copy(palm = hand.palm.copy(center = viewer - direction), palmNormal = direction)
+            for (face in HandTapFace.entries) {
+                val normal = if (face == HandTapFace.PALM) direction else direction * -1f
+                val facing = checkNotNull(HandTapFacing.measure(surface.copy(palmNormal = normal), viewer))
+                assertEquals(face, facing.face)
+                assertEquals(90.0, facing.degrees, .001)
+            }
+            assertEquals(0.0, checkNotNull(HandTapFacing.measure(surface.copy(palmNormal = up), viewer)).degrees, .001)
+        }
+    }
+
+    @Test fun angularVisibilityHasHysteresisOnlyForTheSameTrackedFace() {
+        val gate = HandTapVisibility()
+        fun update(time: Long, angle: Double, face: HandTapFace = HandTapFace.PALM, threshold: Int = 70) =
+            gate.update(time, HandTapFacing(face, angle), threshold)
+        assertFalse(update(0, 70.0))
+        assertTrue(update(25, 72.0))
+        assertTrue(update(50, 67.0))
+        assertFalse(update(75, 67.0, HandTapFace.BACK))
+        assertTrue(update(100, 72.0, HandTapFace.BACK))
+        assertFalse(update(125, 64.0, HandTapFace.BACK))
+        assertTrue(update(150, 72.0))
+        assertFalse(gate.update(175, null, 70))
+        assertFalse(update(200, 67.0))
+        assertTrue(update(225, 67.0, threshold = 60))
+        assertFalse(update(400, 58.0, threshold = 60))
+    }
+
+    @Test fun faceTowardViewerCanPointDownAndHidingCancelsThePendingTap() {
+        val listener = HandTapRecognizer()
+        val down = up * -1f
+        val surface = hand.copy(palmNormal = down)
+        fun frame(point: HandTapPoint) = HandTapHands(
+            HandTapReading.read(WristSide.LEFT, surface, HandTapJoint(point, .006f), HandTapFace.PALM),
+            untracked,
+        )
+        val outside = above * -1f
+        val inside = middle * -1f
+        listener.update(0, frame(outside))
+        listener.update(25, frame(inside))
+        assertEquals(center, listener.inside?.slot)
+        val hidden = HandTapReading(HandTapStage.FACING, null)
+        assertNull(listener.update(50, HandTapHands(hidden, untracked)))
+        assertNull(listener.inside)
+        assertNull(listener.update(75, frame(inside)))
+        assertNull(listener.update(100, frame(outside)))
+        listener.update(125, frame(inside))
+        assertEquals(center, listener.update(150, frame(outside))?.slot)
+    }
+
     @Test fun assignmentRetainsStableDesktopIdentityAndHost() {
         val saved = HandTapAssignment(LauncherSource.UBUNTU, "ubuntu:host-a", "org.example.App.desktop",
             true, "An app", "example", "Ubuntu desktop")

@@ -25,6 +25,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 
 @Composable
 internal fun HandTapSettings(launcher: HandTapLauncher, grip: HandTapGrip, close: () -> Unit) {
@@ -50,6 +51,24 @@ internal fun HandTapSettings(launcher: HandTapLauncher, grip: HandTapGrip, close
                 Text(if (launcher.enabled.value) "有効" else "無効")
                 Switch(checked = launcher.enabled.value, onCheckedChange = launcher::enable)
                 TextButton(onClick = close) { Text("閉じる") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("リングを常時表示")
+                Switch(checked = launcher.alwaysShow.value, onCheckedChange = {
+                    grip.cancel()
+                    launcher.setAlwaysShow(it)
+                })
+                var angle by remember(launcher.showAngle.value) { mutableFloatStateOf(launcher.showAngle.value.toFloat()) }
+                Text("表示開始角度 ${angle.roundToInt()}°")
+                Slider(
+                    value = angle, onValueChange = { angle = it },
+                    onValueChangeFinished = {
+                        grip.cancel()
+                        launcher.setShowAngle(angle.roundToInt())
+                    },
+                    valueRange = handTapAngleRange.first.toFloat()..handTapAngleRange.last.toFloat(),
+                    enabled = !launcher.alwaysShow.value, modifier = Modifier.weight(1f),
+                )
             }
             Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                 Column(Modifier.width(254.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -172,7 +191,8 @@ private fun <T> Modifier.handTapHit(areas: MutableSet<() -> Pair<Rect, T>?>, val
 
 private fun trackingLine(side: String, hand: HandTapHandStatus): String {
     val system = if (hand.menu) "・Questメニュー" else if (hand.reserved) "・システム姿勢" else ""
-    return "$side　${hand.face?.label ?: "手の姿勢 —"}・輪${hand.pads}　人差し指 ${if (hand.tip) "○" else "—"}$system"
+    val facing = hand.facing?.let { "・${it.face.label} ${it.degrees.roundToInt()}°" }.orEmpty()
+    return "$side　${hand.face?.label ?: "手の姿勢 —"}・輪${hand.pads}　人差し指 ${if (hand.tip) "○" else "—"}$system$facing"
 }
 
 @Composable
