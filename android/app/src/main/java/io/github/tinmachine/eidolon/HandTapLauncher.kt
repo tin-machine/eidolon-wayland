@@ -15,6 +15,11 @@ internal class HandTapAssignment(
 ) {
     fun matches(entry: LauncherEntry) = app == (if (desktop) entry.desktopId else entry.id)
 
+    fun catalogEntries(state: LauncherUi): List<LauncherEntry> {
+        if (host != launcherSourceKey(source)) return emptyList()
+        return state.entries.ifEmpty { NativeSessionHost.shelfCatalogs[host]?.entries.orEmpty() }
+    }
+
     fun encode() = JSONObject().put("source", source.name).put("host", host)
         .put("app", app).put("desktop", desktop).put("label", label)
         .put("icon", icon).put("hostLabel", hostLabel).toString()
@@ -52,16 +57,17 @@ internal data class HandTapHandStatus(
 internal data class HandTapTracking(
     val left: HandTapHandStatus = HandTapHandStatus(), val right: HandTapHandStatus = HandTapHandStatus(),
     val busy: Boolean = false,
-) {
-    val available get() = left.face != null && right.tip || right.face != null && left.tip
-}
+)
 
 internal data class HandTapProgress(
     val left: HandTapStage = HandTapStage.TRACKING,
     val right: HandTapStage = HandTapStage.TRACKING,
 )
 
-internal class HandTapLauncher(private val preferences: SharedPreferences) {
+internal class HandTapLauncher(
+    private val preferences: SharedPreferences,
+    private val debugLog: (String) -> Unit = { android.util.Log.d("EidolonHandTap", it) },
+) {
     private val scope = "hand_tap:"
     private val recognizer = HandTapRecognizer()
     val enabled = mutableStateOf(preferences.getBoolean("${scope}enabled", false))
@@ -70,9 +76,13 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
     val showAngle = mutableStateOf(
         preferences.getInt("${scope}show_angle", DEFAULT_HAND_TAP_ANGLE).coerceIn(handTapAngleRange),
     )
+    val ringSizePercent = mutableStateOf(
+        preferences.getInt("${scope}ring_size_percent", DEFAULT_HAND_TAP_RING_SIZE_PERCENT).coerceIn(handTapRingSizePercentRange),
+    )
     val assignments = androidx.compose.runtime.mutableStateMapOf<HandTapSlot, HandTapAssignment>()
     val detected = mutableStateOf<HandTapSlot?>(null)
     val confirmed = mutableStateOf<HandTapSlot?>(null)
+    private var confirmationUntil = 0L
     val tracking = mutableStateOf(HandTapTracking())
     val previewing = mutableStateOf(false)
     val progress = mutableStateOf(HandTapProgress())
@@ -95,13 +105,12 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
 
     fun edit(value: Boolean) {
         editing = value
-        setPreview(false)
+        setPreview(value)
     }
 
     fun setPreview(value: Boolean) {
         previewing.value = editing && value
         reset()
-        confirmed.value = null
     }
 
     fun enable(value: Boolean) {
@@ -114,7 +123,6 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         if (alwaysShow.value == value) return
         alwaysShow.value = value
         preferences.edit().putBoolean("${scope}always_show", value).apply()
-        confirmed.value = null
         reset()
     }
 
@@ -123,7 +131,14 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         if (showAngle.value == angle) return
         showAngle.value = angle
         preferences.edit().putInt("${scope}show_angle", angle).apply()
-        confirmed.value = null
+        reset()
+    }
+
+    fun setRingSizePercent(value: Int) {
+        val size = value.coerceIn(handTapRingSizePercentRange)
+        if (ringSizePercent.value == size) return
+        ringSizePercent.value = size
+        preferences.edit().putInt("${scope}ring_size_percent", size).apply()
         reset()
     }
 
@@ -139,13 +154,14 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         }
         editor.apply()
         reset()
-        confirmed.value = null
     }
 
     fun reset() {
         recognizer.reset()
         visibility.values.forEach(HandTapVisibility::reset)
         detected.value = null
+        confirmed.value = null
+        confirmationUntil = 0L
         tracking.value = HandTapTracking()
         loggedTracking = null
         progress.value = HandTapProgress()
@@ -153,7 +169,7 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
 
     private fun observation(now: Long, status: HandTapTracking) {
         if (status != loggedTracking && previewing.value && BuildConfig.DEBUG && now - lastTrackingLog >= 750L) {
-            android.util.Log.d("EidolonHandTap", status.toString())
+            debugLog(status.toString())
             lastTrackingLog = now
             loggedTracking = status
         }
@@ -164,7 +180,7 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         val confirmed = value.left == HandTapStage.CONFIRMED || value.right == HandTapStage.CONFIRMED
         if (value != progress.value && previewing.value && BuildConfig.DEBUG &&
             (confirmed || now - lastProgressLog >= 400L)) {
-            android.util.Log.d("EidolonHandTap", value.toString())
+            debugLog(value.toString())
             lastProgressLog = now
         }
         progress.value = value
@@ -179,6 +195,7 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         launch: (HandTapSlot) -> Unit,
     ): Boolean {
         if (!needsTracking) return false
+        if (confirmed.value != null && now >= confirmationUntil) confirmed.value = null
         val left = pair?.leftTap
         val right = pair?.rightTap
         val paused = busy || left?.aim?.pausesTap == true || right?.aim?.pausesTap == true
@@ -189,11 +206,15 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         val leftFacing = facing(left)
         val rightFacing = facing(right)
         fun read(side: WristSide, support: HandTapPose?, pointer: HandTapPose?, facing: HandTapFacing?): HandTapReading {
-            if (alwaysShow.value) return HandTapReading.fromHands(side, support, pointer, show = ::show)
+            if (alwaysShow.value) {
+                return HandTapReading.fromHands(side, support, pointer, ringSizePercent = ringSizePercent.value, show = ::show)
+            }
             if (!visibility.getValue(side).update(now, facing, showAngle.value)) {
                 return HandTapReading(if (facing == null) HandTapStage.TRACKING else HandTapStage.FACING, null)
             }
-            return HandTapReading.fromHands(side, support, pointer, checkNotNull(facing).face, ::show)
+            return HandTapReading.fromHands(
+                side, support, pointer, checkNotNull(facing).face, ringSizePercent.value, ::show,
+            )
         }
         val readings = HandTapHands(
             read(WristSide.LEFT, left, right, leftFacing),
@@ -222,8 +243,10 @@ internal class HandTapLauncher(private val preferences: SharedPreferences) {
         val stages = HandTapProgress(showHand(WristSide.LEFT), showHand(WristSide.RIGHT))
         if (previewing.value) observeProgress(now, stages)
         if (exited != null) {
-            if (editing) confirmed.value = exited.slot
-            else if (enabled.value) launch(exited.slot)
+            if (editing) {
+                confirmed.value = exited.slot
+                confirmationUntil = now + 2_000L
+            } else if (enabled.value) launch(exited.slot)
         }
         return selected != null
     }

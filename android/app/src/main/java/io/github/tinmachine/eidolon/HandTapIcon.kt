@@ -7,11 +7,15 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.RectF
+import android.graphics.Typeface
+import android.text.TextPaint
+import android.text.TextUtils
 import androidx.core.graphics.createBitmap
 import com.meta.spatial.core.Entity
 import com.meta.spatial.core.Pose
 import com.meta.spatial.core.Vector3
 import com.meta.spatial.runtime.AlphaMode
+import com.meta.spatial.runtime.DepthTest
 import com.meta.spatial.runtime.DepthWrite
 import com.meta.spatial.runtime.MaterialSidedness
 import com.meta.spatial.runtime.SamplerConfig
@@ -23,6 +27,7 @@ import com.meta.spatial.runtime.SceneTexture
 import com.meta.spatial.toolkit.Hittable
 import com.meta.spatial.toolkit.MeshCollision
 import com.meta.spatial.toolkit.SceneObjectSystem
+import com.meta.spatial.toolkit.Visible
 import java.nio.ByteBuffer
 import java.util.concurrent.CompletableFuture
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +39,7 @@ import kotlinx.coroutines.withContext
 internal data class HandTapIconSource(
     val host: String,
     val app: String,
+    val label: String,
     val fallback: String,
     val hash: String?,
     val png: String?,
@@ -50,6 +56,12 @@ internal class HandTapIcon(
     private val buffer = ByteBuffer.allocateDirect(pixels.rowBytes * SIZE)
     private val canvas = Canvas(pixels)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val captionPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textSize = 22f
+        textAlign = Paint.Align.CENTER
+    }
     private var texture: SceneTexture? = null
     private var material: SceneMaterial? = null
     private var mesh: SceneMesh? = null
@@ -70,16 +82,19 @@ internal class HandTapIcon(
             material = ink
             ink.setUnlit(true)
             ink.setSidedness(MaterialSidedness.DOUBLE_SIDED)
+            // The icon is a hand guide. The tracked hand's mesh can cover its center even while
+            // the ring around the fingers stays visible.
+            ink.setDepthTest(DepthTest.ALWAYS)
             ink.setDepthWrite(DepthWrite.DISABLE)
             val quad = SceneMesh.meshWithMaterials(
-                floatArrayOf(-.45f, 0f, -.45f, -.45f, 0f, .45f, .45f, 0f, .45f, .45f, 0f, -.45f),
+                floatArrayOf(-.55f, 0f, -.55f, -.55f, 0f, .55f, .55f, 0f, .55f, .55f, 0f, -.55f),
                 floatArrayOf(0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f, 0f),
                 floatArrayOf(0f, 0f, 0f, 1f, 1f, 1f, 1f, 0f),
                 IntArray(4) { Color.WHITE }, intArrayOf(0, 1, 2, 0, 2, 3), intArrayOf(0, 6),
                 arrayOf(ink), true,
             )
             mesh = quad
-            val owner = Entity.create(listOf(Hittable(MeshCollision.NoCollision)))
+            val owner = Entity.create(listOf(Hittable(MeshCollision.NoCollision), Visible(false)))
             entity = owner
             val node = SceneObject(scene, quad, "eidolon-hand-tap-icon", owner)
             obj = node
@@ -112,7 +127,7 @@ internal class HandTapIcon(
             redraw = true
         }
         if (redraw) {
-            upload(next.fallback)
+            upload(next)
             redraw = false
         }
         val node = checkNotNull(obj)
@@ -122,28 +137,43 @@ internal class HandTapIcon(
             node.setScale(Vector3(radius))
             lastRadius = radius
         }
-        if (!visible) node.setIsVisible(true)
+        if (!visible) {
+            entity?.setComponent(Visible(true))
+            node.setIsVisible(true)
+        }
         visible = true
     }
 
-    private fun upload(fallback: String) {
+    private fun upload(source: HandTapIconSource) {
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        val iconSize = 84f
+        val center = SIZE / 2f
+        val iconY = 46f
         val appIcon = bitmap
         if (appIcon == null) {
+            val radius = iconSize / 2f
+            paint.color = 0xff20303f.toInt()
+            canvas.drawRoundRect(center - radius, iconY - radius, center + radius, iconY + radius, 18f, 18f, paint)
             paint.color = Color.WHITE
-            paint.textSize = 74f
+            paint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            paint.textSize = 52f
             paint.textAlign = Paint.Align.CENTER
-            val baseline = SIZE / 2f - (paint.ascent() + paint.descent()) / 2f
-            canvas.drawText(launcherIcon(fallback), SIZE / 2f, baseline, paint)
+            val baseline = iconY - (paint.ascent() + paint.descent()) / 2f
+            canvas.drawText(launcherIcon(source.fallback), center, baseline, paint)
         } else {
-            val scale = SIZE.toFloat() / maxOf(appIcon.width, appIcon.height)
+            val scale = iconSize / maxOf(appIcon.width, appIcon.height)
             val halfWidth = appIcon.width * scale / 2
             val halfHeight = appIcon.height * scale / 2
-            val center = SIZE / 2f
             canvas.drawBitmap(appIcon, null, RectF(
-                center - halfWidth, center - halfHeight, center + halfWidth, center + halfHeight,
+                center - halfWidth, iconY - halfHeight, center + halfWidth, iconY + halfHeight,
             ), paint)
         }
+        paint.color = 0xff20303f.toInt()
+        canvas.drawRoundRect(1f, 92f, SIZE - 1f, 126f, 8f, 8f, paint)
+        val singleLine = source.label.replace('\n', ' ').replace('\r', ' ')
+        val clipped = TextUtils.ellipsize(singleLine, captionPaint, SIZE - 12f, TextUtils.TruncateAt.END)
+        val baseline = 109f - (captionPaint.ascent() + captionPaint.descent()) / 2f
+        canvas.drawText(clipped, 0, clipped.length, center, baseline, captionPaint)
         buffer.clear()
         pixels.copyPixelsToBuffer(buffer)
         buffer.rewind()
@@ -151,7 +181,10 @@ internal class HandTapIcon(
     }
 
     fun hide() {
-        if (visible) obj?.setIsVisible(false)
+        if (visible) {
+            entity?.setComponent(Visible(false))
+            obj?.setIsVisible(false)
+        }
         visible = false
     }
 
@@ -173,6 +206,6 @@ internal class HandTapIcon(
     }
 
     private companion object {
-        const val SIZE = 96
+        const val SIZE = 128
     }
 }

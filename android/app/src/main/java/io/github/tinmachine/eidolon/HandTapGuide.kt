@@ -71,7 +71,7 @@ internal class HandTapGuide(private val context: Context) : AutoCloseable {
         var indicator: Entity? = null
         var indicatorState: LauncherRunState? = null
     }
-    private val markers = WristSide.entries.associateWith { arrayOfNulls<Marker>(4) }
+    private val markers = WristSide.entries.associateWith { arrayOfNulls<Marker>(HandTapRegion.entries.size) }
 
     private var allocated = false
 

@@ -91,7 +91,7 @@ internal class SpatialLauncher(
     private val appContext = context.applicationContext
     private val handTapGuide = HandTapGuide(appContext)
     private data class HandTapCatalogApp(
-        val assignment: HandTapAssignment, val entries: List<LauncherEntry>?, val path: String,
+        val assignment: HandTapAssignment, val entries: List<LauncherEntry>, val path: String,
         val icon: HandTapIconSource, val key: String?,
     )
     private val handTapCatalogApps = mutableMapOf<HandTapSlot, HandTapCatalogApp>()
@@ -577,7 +577,7 @@ internal class SpatialLauncher(
 
     private fun updateHandTapGrip(sdk: Scene) {
         val panel = handTapPanel ?: return
-        if (handTap.previewing.value || movingShelf.value || placement.value != null ||
+        if (movingShelf.value || placement.value != null ||
             NativeSessionHost.isLayoutEditing() || NativeSessionHost.appDialog.value != null ||
             TerminalImeController.activeState.value) {
             handTapGrip.cancel()
@@ -608,13 +608,14 @@ internal class SpatialLauncher(
     private fun handTapApp(slot: HandTapSlot): HandTapGuide.App? {
         val assigned = handTap.assignments[slot] ?: return null
         val state = NativeSessionHost.shelfState(assigned.source)
-        val entries = state.entries.takeIf { assigned.host == launcherSourceKey(assigned.source) }
+        val entries = assigned.catalogEntries(state)
         val catalog = handTapCatalogApps[slot]?.takeIf {
             it.assignment === assigned && it.entries === entries && it.path == state.path
         } ?: run {
-            val entry = entries?.singleOrNull(assigned::matches)
+            val entry = entries.singleOrNull(assigned::matches)
             val icon = HandTapIconSource(
-                assigned.host, assigned.app, entry?.icon ?: assigned.icon, entry?.iconHash, entry?.iconPng,
+                assigned.host, assigned.app, entry?.label ?: assigned.label, entry?.icon ?: assigned.icon,
+                entry?.iconHash, entry?.iconPng,
             )
             val key = entry?.let { launcherAppKey(assigned.source, state, it) }
             HandTapCatalogApp(assigned, entries, state.path, icon, key).also { handTapCatalogApps[slot] = it }
@@ -740,6 +741,7 @@ internal class SpatialLauncher(
 
     private fun updateWrist() {
         if (handTapGrip.drag != null) {
+            handTap.reset()
             handTapGuide.close()
             if (wrist != null) dropWrist()
             return

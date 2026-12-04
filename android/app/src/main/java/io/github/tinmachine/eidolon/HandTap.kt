@@ -42,6 +42,8 @@ internal data class HandTapFacing(val face: HandTapFace, val degrees: Double) {
 
 internal const val DEFAULT_HAND_TAP_ANGLE = 70
 internal val handTapAngleRange = 1..89
+internal const val DEFAULT_HAND_TAP_RING_SIZE_PERCENT = 100
+internal val handTapRingSizePercentRange = 60..140
 
 /** A five-degree gap keeps a tracked ring visible through small movements near the threshold. */
 internal class HandTapVisibility {
@@ -69,7 +71,7 @@ internal data class HandTapSurface(
     val palmNormal: HandTapPoint,
     val wrist: HandTapPoint?,
     val middleBase: HandTapPoint?,
-    val fingers: List<HandTapJoint?>,
+    val middleFinger: HandTapJoint?,
 )
 
 /** Bit layout shared with native/spatial-anchor/src/xr/hands.rs, slot 8 of each hand. */
@@ -115,6 +117,7 @@ internal data class HandTapTargets(val face: HandTapFace, val normal: HandTapPoi
         fun from(
             side: WristSide, surface: HandTapSurface,
             face: HandTapFace = if (surface.palmNormal.y >= 0f) HandTapFace.PALM else HandTapFace.BACK,
+            ringSizePercent: Int = DEFAULT_HAND_TAP_RING_SIZE_PERCENT,
             show: (HandTapSlot) -> Boolean = { true },
         ): HandTapTargets {
             val normal = if (face == HandTapFace.PALM) surface.palmNormal else surface.palmNormal * -1f
@@ -126,16 +129,18 @@ internal data class HandTapTargets(val face: HandTapFace, val normal: HandTapPoi
                 val slot = HandTapSlot(side, face, region)
                 if (show(slot)) pads += HandTapPad(index, slot, joint.center + normal * skinRadius, radius)
             }
-            add(0, HandTapRegion.CENTER, surface.palm, (separation?.times(1.6f) ?: .048f).coerceIn(.036f, .066f))
+            val handRadius = (separation?.times(1.6f) ?: .048f).coerceIn(.036f, .066f)
+            val radius = handRadius * (ringSizePercent.coerceIn(handTapRingSizePercentRange) / 100f)
+            add(0, HandTapRegion.CENTER, surface.palm, radius)
             val wrist = surface.wrist
             val handLength = if (wrist != null && surface.middleBase != null) (surface.middleBase - wrist).length() else null
-            if (wrist != null && handLength != null && handLength in 0.035f..0.135f && separation != null) {
-                surface.fingers.forEachIndexed { i, joint ->
-                    if (joint != null && (joint.center - wrist).length() > handLength + .012f &&
-                        (joint.center - palm).planarLength(normal) > separation + .009f) {
-                        add(i + 1, HandTapRegion.FINGERS, joint, .036f)
-                    }
-                }
+            val middle = surface.middleFinger
+            if (wrist != null && middle != null && handLength != null &&
+                handLength in 0.035f..0.135f && separation != null &&
+                (middle.center - wrist).length() > handLength + .012f &&
+                (middle.center - palm).planarLength(normal) > separation + .009f
+            ) {
+                add(1, HandTapRegion.FINGERS, middle, radius)
             }
             return HandTapTargets(face, normal, pads)
         }
@@ -168,22 +173,24 @@ internal class HandTapReading(
     companion object {
         fun fromHands(
             side: WristSide, support: HandTapPose?, pointer: HandTapPose?,
-            face: HandTapFace? = null, show: (HandTapSlot) -> Boolean,
+            face: HandTapFace? = null, ringSizePercent: Int = DEFAULT_HAND_TAP_RING_SIZE_PERCENT,
+            show: (HandTapSlot) -> Boolean,
         ): HandTapReading {
             // Only the opposite hand supplies input. A system pose can still supply surface geometry.
             val tip = pointer?.tip?.takeUnless { pointer.aim.reserved }
-            val reading = read(side, support?.surface, tip, face, show)
+            val reading = read(side, support?.surface, tip, face, ringSizePercent, show)
             return if (pointer?.aim?.reserved == true) HandTapReading(HandTapStage.SYSTEM, reading.targets)
             else reading
         }
 
         fun read(
             side: WristSide, surface: HandTapSurface?, tip: HandTapJoint?,
-            face: HandTapFace? = null, show: (HandTapSlot) -> Boolean = { true },
+            face: HandTapFace? = null, ringSizePercent: Int = DEFAULT_HAND_TAP_RING_SIZE_PERCENT,
+            show: (HandTapSlot) -> Boolean = { true },
         ): HandTapReading {
             val targets = surface?.let { surface ->
-                if (face == null) HandTapTargets.from(side, surface, show = show)
-                else HandTapTargets.from(side, surface, face, show)
+                if (face == null) HandTapTargets.from(side, surface, ringSizePercent = ringSizePercent, show = show)
+                else HandTapTargets.from(side, surface, face, ringSizePercent, show)
             }
             if (targets == null || tip == null) return HandTapReading(HandTapStage.TRACKING, targets)
             if (face == null && targets.normal.y < .70f) return HandTapReading(HandTapStage.TILT, targets)
