@@ -87,9 +87,10 @@ internal class HandTapIcon(
             ink.setDepthTest(DepthTest.ALWAYS)
             ink.setDepthWrite(DepthWrite.DISABLE)
             val quad = SceneMesh.meshWithMaterials(
-                floatArrayOf(-.55f, 0f, -.55f, -.55f, 0f, .55f, .55f, 0f, .55f, .55f, 0f, -.55f),
-                floatArrayOf(0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f, 0f),
-                floatArrayOf(0f, 0f, 0f, 1f, 1f, 1f, 1f, 0f),
+                // Use the same front face and UV convention as the viewer-facing window badge.
+                floatArrayOf(-.55f, .55f, 0f, .55f, .55f, 0f, .55f, -.55f, 0f, -.55f, -.55f, 0f),
+                floatArrayOf(0f, 0f, -1f, 0f, 0f, -1f, 0f, 0f, -1f, 0f, 0f, -1f),
+                floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f),
                 IntArray(4) { Color.WHITE }, intArrayOf(0, 1, 2, 0, 2, 3), intArrayOf(0, 6),
                 arrayOf(ink), true,
             )

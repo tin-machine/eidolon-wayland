@@ -123,7 +123,7 @@ internal class HandTapGuide(private val context: Context) : AutoCloseable {
                 marker.radius = pad.radius
                 marker.visible = true
 
-                drawApp(marker, appAt(pad.slot), pad, n, upright, now)
+                drawApp(marker, appAt(pad.slot), pad, n, upright, viewer?.t, now)
             }
         }
         hand.forEachIndexed { i, marker ->
@@ -137,7 +137,8 @@ internal class HandTapGuide(private val context: Context) : AutoCloseable {
     }
 
     private fun drawApp(
-        marker: Marker, app: App?, pad: HandTapPad, normal: HandTapPoint, upright: Quaternion, now: Long,
+        marker: Marker, app: App?, pad: HandTapPad, normal: HandTapPoint, upright: Quaternion,
+        eye: Vector3?, now: Long,
     ) {
         if (app == null) {
             hideApp(marker)
@@ -147,8 +148,23 @@ internal class HandTapGuide(private val context: Context) : AutoCloseable {
         val system = objects ?: return
         val center = pad.skin + normal * .005f
         val position = Vector3(center.x, center.y, center.z)
-        val icon = marker.icon ?: HandTapIcon(sdk, system, scope, context).also { marker.icon = it }
-        icon.draw(app.icon, Pose(position, upright), pad.radius)
+        val iconPose = eye?.let {
+            // Keep the label centered from the viewer's position and clear of the rendered hand.
+            // The ring and hit test still use the tracked hand surface.
+            val towardEye = HandTapPoint(it.x - center.x, it.y - center.y, it.z - center.z)
+            val distance = towardEye.length()
+            if (!distance.isFinite() || distance <= .018f) null
+            else {
+                val labelCenter = center + towardEye * (.018f / distance)
+                ViewerPanelPlacement.facing(it, Vector3(labelCenter.x, labelCenter.y, labelCenter.z))
+            }
+        }
+        if (iconPose == null) {
+            marker.icon?.hide()
+        } else {
+            val icon = marker.icon ?: HandTapIcon(sdk, system, scope, context).also { marker.icon = it }
+            icon.draw(app.icon, iconPose, pad.radius)
+        }
 
         val uri = when (app.state) {
             LauncherRunState.Starting -> WindowControlMeshes.HAND_TAP_STARTING
