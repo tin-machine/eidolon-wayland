@@ -49,6 +49,7 @@ internal class HandTapGuide(private val context: Context) : AutoCloseable {
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private var scene: Scene? = null
     private var objects: SceneObjectSystem? = null
+    private var iconAtlas: HandTapIconAtlas? = null
 
     fun bind(scene: Scene, objects: SceneObjectSystem) {
         this.scene = scene
@@ -162,7 +163,10 @@ internal class HandTapGuide(private val context: Context) : AutoCloseable {
         if (iconPose == null) {
             marker.icon?.hide()
         } else {
-            val icon = marker.icon ?: HandTapIcon(sdk, system, scope, context).also { marker.icon = it }
+            val atlas = iconAtlas ?: HandTapIconAtlas().also { iconAtlas = it }
+            val icon = marker.icon ?: HandTapIcon(
+                sdk, system, scope, context, atlas, HandTapIconCell(pad.slot.side, pad.slot.region),
+            ).also { marker.icon = it }
             icon.draw(app.icon, iconPose, pad.radius)
         }
 
@@ -208,6 +212,10 @@ internal class HandTapGuide(private val context: Context) : AutoCloseable {
 
     private fun aroundNormal(angle: Float): Quaternion = Quaternion(cos(angle / 2), 0f, sin(angle / 2), 0f)
 
+    fun flushIcons() {
+        iconAtlas?.flush()
+    }
+
     override fun close() {
         if (!allocated) return
         scope.coroutineContext.cancelChildren()
@@ -219,6 +227,8 @@ internal class HandTapGuide(private val context: Context) : AutoCloseable {
                 hand[i] = null
             }
         }
+        iconAtlas?.close()
+        iconAtlas = null
         allocated = false
     }
 }

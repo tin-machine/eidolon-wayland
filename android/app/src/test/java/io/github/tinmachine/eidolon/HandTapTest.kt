@@ -308,6 +308,22 @@ class HandTapTest {
         assertEquals(center, listener.update(150, frame(outside))?.slot)
     }
 
+    @Test fun iconMeshesSampleSeparateCellsForEachHandAndRegion() {
+        for (side in WristSide.entries) for (region in HandTapRegion.entries) {
+            val coordinates = HandTapIconCell(side, region).textureCoordinates()
+            val expectedLeft = side.ordinal * .5f
+            val expectedTop = region.ordinal * .5f
+            for (vertex in coordinates.indices step 2) {
+                val u = coordinates[vertex]
+                val v = coordinates[vertex + 1]
+                assertTrue(u > expectedLeft && u < expectedLeft + .5f)
+                assertTrue(v > expectedTop && v < expectedTop + .5f)
+            }
+            assertTrue(coordinates[0] < coordinates[2])
+            assertTrue(coordinates[1] < coordinates[5])
+        }
+    }
+
     @Test fun openingSettingsPreviewsByDefaultAndTapCannotLaunchUntilClosed() {
         val preferences = Proxy.newProxyInstance(
             SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java),

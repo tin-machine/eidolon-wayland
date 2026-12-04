@@ -796,6 +796,7 @@ internal class SpatialLauncher(
             },
             launch = ::launchHandTap,
         )
+        handTapGuide.flushIcons()
         if (handTapOwns) WristInputOwnership.handTailUntil = now + 100L
         if (next == null) return
         if (view == null) { resetWrist(); return }
