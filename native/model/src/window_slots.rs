@@ -385,9 +385,10 @@ impl Envelope {
     ) -> Option<Self> {
         use crate::window_controls::ControlAnchor;
         if !controls.valid()
-            || ![width, height]
-                .into_iter()
-                .all(|n| n.is_finite() && (0.25..=3.).contains(&n))
+            || ![width, height].into_iter().all(|n| {
+                n.is_finite()
+                    && (0.25..=f64::from(crate::resize::PhysicalSize::MAX_METERS)).contains(&n)
+            })
         {
             return None;
         }

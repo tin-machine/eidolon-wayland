@@ -5,6 +5,7 @@ use crate::{
     preferences,
 };
 use eidolon_model::{
+    commands::Command,
     ids::{CommandSeq, SceneEpoch, SessionId, WindowId},
     keyboard::KeyboardLayout,
     resize::PhysicalSize,
@@ -395,18 +396,43 @@ impl Controller {
                     .acknowledge(target, request, pose)
             })
     }
-    pub fn remember(&mut self, window: &WindowReport) {
+    pub fn remember_after_geometry_command(&mut self, window: &WindowReport, command: &Command) {
+        let paired = window.resize.request.is_some() && window.resize.restore_on_timeout;
+        let save = match command {
+            Command::SetPose { .. }
+            | Command::SummonPoseControl {
+                action: eidolon_model::workspace::SummonPoseAction::Keep,
+                ..
+            }
+            | Command::SetPhysicalSizeControl { .. } => true,
+            Command::ResizeLogical {
+                restore_on_timeout, ..
+            } => !restore_on_timeout,
+            Command::SetPhysicalSize { .. } => !paired,
+            Command::PhysicalSizeApplied {
+                size_command: Some(_),
+                ..
+            } => paired,
+            _ => false,
+        };
+        if save {
+            self.remember(window);
+        }
+    }
+
+    fn remember(&mut self, window: &WindowReport) {
         let Some(state) = self.windows.iter().find(|w| w.window == window.window) else {
             return;
         };
         let (Some(app_id), Some(slot)) = (state.app_id.as_ref(), state.slot) else {
             return;
         };
-        let logical = window
-            .resize
-            .requested_logical_size
-            .or(window.logical_size)
-            .filter(|s| eidolon_model::resize::logical_size(s.width, s.height).is_ok());
+        let logical = if window.resize.request.is_some() && window.resize.restore_on_timeout {
+            window.logical_size
+        } else {
+            window.resize.requested_logical_size.or(window.logical_size)
+        }
+        .filter(|s| eidolon_model::resize::logical_size(s.width, s.height).is_ok());
         let saved = SavedPlacement {
             app_id: app_id.clone(),
             slot,
@@ -472,6 +498,7 @@ mod tests {
             life: WindowLife::Mapped,
             frame: Some(FrameSeq::new(1).unwrap()),
             logical_size: Some(LogicalSize::new(1024, 768).unwrap()),
+            resize_limit: None,
             layers: 1,
             resize: Default::default(),
             sizing: Default::default(),
@@ -490,7 +517,7 @@ mod tests {
             slot,
             applied: true,
             error: None,
-            decoration: None,
+            layout: Default::default(),
             v3_evidence_required: false,
         }
     }
@@ -615,6 +642,83 @@ mod tests {
                 .is_err()
         );
         assert_eq!(workspace.windows[0].placement.pose, moved);
+    }
+
+    #[test]
+    fn gesture_saves_the_committed_dimensions_only_after_sdk_applies_geometry() {
+        let mut workspace = Controller::load(None);
+        workspace.scene(Some(scene()));
+        let mut window = window(1);
+        let target = panel(&window, 0, 1);
+        workspace.sync(
+            session(),
+            std::slice::from_ref(&window),
+            std::slice::from_ref(&target),
+        );
+        workspace.remember(&window);
+        let original = window.logical_size;
+        let requested = LogicalSize::new(1280, 960).unwrap();
+        let committed = LogicalSize::new(1279, 960).unwrap();
+        let logical_request = CommandSeq::new(5).unwrap();
+        window.resize.request = Some(eidolon_model::resize::ResizeRequest {
+            request_id: logical_request,
+            target: target.target,
+        });
+        window.resize.restore_on_timeout = true;
+        window.resize.requested_logical_size = Some(requested);
+        let resize = Command::ResizeLogical {
+            schema: 1,
+            request_id: logical_request,
+            target: target.target,
+            width: requested.width,
+            height: requested.height,
+            restore_on_timeout: true,
+        };
+        workspace.remember_after_geometry_command(&window, &resize);
+        assert_eq!(
+            workspace
+                .store
+                .value
+                .restore("terminal", 0, 1)
+                .unwrap()
+                .logical_size,
+            original
+        );
+
+        let size = PhysicalSize {
+            width_m: 1.5,
+            height_m: 1.125,
+        };
+        let physical_request = CommandSeq::new(6).unwrap();
+        window.logical_size = Some(committed);
+        window.sizing.request(physical_request, size).unwrap();
+        workspace.remember_after_geometry_command(
+            &window,
+            &Command::SetPhysicalSize {
+                schema: 1,
+                request_id: physical_request,
+                target: target.target,
+                size,
+            },
+        );
+        let provisional = workspace.store.value.restore("terminal", 0, 1).unwrap();
+        assert_eq!(provisional.logical_size, original);
+        assert_eq!(provisional.physical_size_m, PhysicalSize::default());
+
+        window.sizing.applied(Some(physical_request), size).unwrap();
+        workspace.remember_after_geometry_command(
+            &window,
+            &Command::PhysicalSizeApplied {
+                schema: 1,
+                request_id: CommandSeq::new(7).unwrap(),
+                target: target.target,
+                size_command: Some(physical_request),
+                size,
+            },
+        );
+        let saved = workspace.store.value.restore("terminal", 0, 1).unwrap();
+        assert_eq!(saved.logical_size, Some(committed));
+        assert_eq!(saved.physical_size_m, size);
     }
 
     #[test]

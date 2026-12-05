@@ -33,6 +33,7 @@ use eidolon_model::{
     state::Status,
     surface::{TargetKey, validate_dimensions},
     window::WindowSnapshot,
+    window_controls::WindowControls,
 };
 #[cfg(all(
     not(target_os = "android"),
@@ -201,6 +202,8 @@ struct Shared {
     theme_revision: u64,
     reduced_motion: bool,
     accepted_theme: Option<Arc<eidolon_theme::raster::CompiledTheme>>,
+    requested_controls: Option<WindowControls>,
+    accepted_controls: Option<WindowControls>,
     accepted_reduced: bool,
     #[cfg(test)]
     theme_hook: Option<Arc<platform::TestControl>>,
@@ -339,6 +342,8 @@ impl Controller {
                 theme_revision: 0,
                 reduced_motion: false,
                 accepted_theme: None,
+                requested_controls: None,
+                accepted_controls: None,
                 accepted_reduced: false,
                 #[cfg(test)]
                 theme_hook: None,
@@ -728,6 +733,15 @@ impl Controller {
         theme: Option<Arc<eidolon_theme::raster::CompiledTheme>>,
         reduced_motion: bool,
     ) -> Result<u64, Status> {
+        self.request_appearance(theme, reduced_motion, None)
+    }
+
+    pub fn request_appearance(
+        &self,
+        theme: Option<Arc<eidolon_theme::raster::CompiledTheme>>,
+        reduced_motion: bool,
+        controls: Option<WindowControls>,
+    ) -> Result<u64, Status> {
         let mut state = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.stop {
             return Err(Status::NotReady);
@@ -737,6 +751,7 @@ impl Controller {
         };
         state.theme = theme;
         state.theme_revision = next;
+        state.requested_controls = controls;
         state.reduced_motion = reduced_motion;
         self.state.1.notify_one();
         Ok(next)
@@ -749,6 +764,7 @@ impl Controller {
         }
         state.theme_revision = state.theme_revision.checked_add(1).ok_or(Status::Failed)?;
         state.theme = state.accepted_theme.clone();
+        state.requested_controls = state.accepted_controls.clone();
         state.reduced_motion = state.accepted_reduced;
         self.state.1.notify_one();
         Ok(state.snapshot.clone())
@@ -1054,6 +1070,7 @@ fn owner(state: &State) {
             requested_theme,
             requested_revision,
             requested_reduced,
+            requested_controls,
             semantic,
         ) = {
             let mut shared = state.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1082,6 +1099,7 @@ fn owner(state: &State) {
                 shared.theme.clone(),
                 shared.theme_revision,
                 shared.reduced_motion,
+                shared.requested_controls.clone(),
                 shared.semantic.clone(),
             )
         };
@@ -1318,13 +1336,18 @@ fn owner(state: &State) {
                 if current && result.is_ok() {
                     shared.accepted_theme = requested_theme.clone();
                     shared.accepted_reduced = requested_reduced;
+                    shared.accepted_controls = requested_controls.clone();
                     shared.snapshot.theme_revision = requested_revision;
                     shared.snapshot.theme_attempted_revision = requested_revision;
                     shared.snapshot.theme_id =
                         requested_theme.as_ref().map(|t| t.manifest.id.clone());
-                    shared.snapshot.window_controls = requested_theme
-                        .as_ref()
-                        .and_then(|t| t.manifest.controls.clone())
+                    shared.snapshot.window_controls = requested_controls
+                        .clone()
+                        .or_else(|| {
+                            requested_theme
+                                .as_ref()
+                                .and_then(|t| t.manifest.controls.clone())
+                        })
                         .unwrap_or_default();
                     shared.snapshot.theme_error = None;
                 }
@@ -1363,9 +1386,8 @@ fn owner(state: &State) {
                     if result.is_ok() {
                         s.snapshot.theme_revision = theme_revision;
                         s.snapshot.theme_id = theme.as_ref().map(|t| t.manifest.id.clone());
-                        s.snapshot.window_controls = theme
-                            .as_ref()
-                            .and_then(|t| t.manifest.controls.clone())
+                        s.snapshot.window_controls = requested_controls
+                            .or_else(|| theme.as_ref().and_then(|t| t.manifest.controls.clone()))
                             .unwrap_or_default();
                     }
                 });

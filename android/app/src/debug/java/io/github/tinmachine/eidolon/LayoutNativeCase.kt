@@ -76,9 +76,11 @@ object LayoutNativeCase {
         fun attach(window:String):Consumer {
             var plan=JSONObject()
             waitFor {plan=plans().firstOrNull {it.getString("action")=="create" && it.getJSONObject("target").getString("window")==window && it.getJSONObject("target").getString("scene")==scene.toString()} ?: JSONObject();plan.has("target")}
-            val pixels=FootCase.Pixels();val reader=ImageReader.newInstance(1024,768,PixelFormat.RGBA_8888,3);val c=Consumer(plan,reader,pixels);consumers[window]=c
+            val size=plan.getJSONObject("surface_size")
+            val width=size.getInt("width");val height=size.getInt("height")
+            val pixels=FootCase.Pixels();val reader=ImageReader.newInstance(width,height,PixelFormat.RGBA_8888,3);val c=Consumer(plan,reader,pixels);consumers[window]=c
             reader.setOnImageAvailableListener({source ->source.acquireLatestImage()?.use {pixels.add(it)}},handler)
-            val key=c.target;check(NativeBridge.nativeAttachWindowSurface(handle,key.getString("session").toLong(),window.toLong(),scene,key.getString("generation").toLong(),reader.surface,1024,768)==NativeBridge.ACCEPTED)
+            val key=c.target;check(NativeBridge.nativeAttachWindowSurface(handle,key.getString("session").toLong(),window.toLong(),scene,key.getString("generation").toLong(),reader.surface,width,height)==NativeBridge.ACCEPTED)
             waitFor {presented(state(),c) && pixels.summary().getInt("distinct_images")>=3}
             send(command("adapter_applied").put("target",key).put("action","create").put("command_seq",plan.getString("command_seq")))
             waitFor {plans().any {same(it.getJSONObject("target"),key) && it.optBoolean("applied")}}

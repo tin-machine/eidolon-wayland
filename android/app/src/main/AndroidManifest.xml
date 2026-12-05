@@ -14,7 +14,10 @@
     <!-- 利用者が Android の「使用状況へのアクセス」で許可したときに履歴を読む。 -->
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
-    <queries><package android:name="com.termux" /></queries>
+    <queries>
+        <package android:name="com.termux" />
+        <package android:name="com.oculus.vrshell" />
+    </queries>
     <application android:allowBackup="false" android:label="Eidolon"
         android:theme="@style/EidolonTheme" android:supportsRtl="true">
         <meta-data android:name="com.oculus.supportedDevices" android:value="quest3" />
@@ -28,6 +31,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="com.oculus.intent.category.VR" />
+            </intent-filter>
+            <intent-filter android:label="@string/open_shared_youtube">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="com.oculus.intent.category.VR" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
     </application>

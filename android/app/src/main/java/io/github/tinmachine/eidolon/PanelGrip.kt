@@ -19,9 +19,11 @@ internal class PanelGrip(
     private val eye: () -> Vector3?,
     private val enabled: () -> Boolean,
     private val buttons: Int = SQUEEZE,
+    private val depthScale: ViewerPanelPlacement.DepthScale = ViewerPanelPlacement.DepthScale.CONTROLS,
     private val aim: (Entity, Int) -> Pose? = { source, _ -> getAbsoluteTransform(source) },
     private val accepts: (Pose) -> Boolean = { true },
     private val finished: (Pose?) -> Unit = {},
+    private val acceptsPress: (HitInfo, Int) -> Boolean = { _, _ -> true },
 ) : InputListener {
     companion object { val SQUEEZE = ButtonBits.ButtonSqueezeL or ButtonBits.ButtonSqueezeR }
     private val handler = Handler(Looper.getMainLooper())
@@ -35,6 +37,7 @@ internal class PanelGrip(
                          changed: Int, state: Int, downTime: Long): Boolean {
         val button = changed and state and buttons
         if (disposed || !enabled() || hitInfo.entity?.id != panel.id || Integer.bitCount(button) != 1) return false
+        if (!acceptsPress(hitInfo, button)) return false
         handler.post { begin(sourceOfInput, button) }
         return true
     }
@@ -45,7 +48,7 @@ internal class PanelGrip(
         if (!controller.isActive || controller.buttonState and button == 0) return
         val from = runCatching { aim(source, button) }.getOrNull() ?: return
         val start = getAbsoluteTransform(panel)
-        val drag = ViewerPanelPlacement.Drag.start(start.t, eye() ?: return) ?: return
+        val drag = ViewerPanelPlacement.Drag.start(start.t, eye() ?: return, depthScale) ?: return
         hold = Hold(source, button, start, from.inverse() * start, drag)
         handler.post(frame)
     }

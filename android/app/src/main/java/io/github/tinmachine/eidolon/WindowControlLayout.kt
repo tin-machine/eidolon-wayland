@@ -9,13 +9,13 @@ data class WindowControlLayout(val anchor: String="top-right", val offsetX: Doub
         listOf(offsetX,offsetY).all {it.isFinite() && it in 0.0..0.2} && diameter.isFinite() && diameter in 0.06..0.12 && gap.isFinite() && gap in 0.02..0.08
     data class Placement(val action: String,val x: Double,val y: Double,val diameter: Double)
     fun positions(width: Double,height: Double,anchorControl: Boolean = false): List<Placement> {
-        require(valid() && listOf(width,height).all {it.isFinite() && it in 0.25..3.0})
+        require(valid() && listOf(width,height).all {it.isFinite() && it in 0.25..WindowPhysicalSize.MAX_METERS.toDouble()})
         val side=if(anchor.endsWith("right")) 1 else -1
         val vertical=if(anchor.startsWith("top")) 1 else -1
         val x=side*(width/2+offsetX)
         val y=vertical*(height/2+gap+diameter/2+offsetY)
-        val actions = if (anchorControl) listOf("pin", "menu", "move", "close")
-            else listOf("menu", "move", "close")
+        val actions = if (anchorControl) listOf("pin", "resize", "menu", "move", "close")
+            else listOf("resize", "menu", "move", "close")
         return actions.mapIndexed { i, action ->
             Placement(action, x - side * (actions.lastIndex - i) * (diameter + gap), y, diameter)
         }

@@ -20,6 +20,7 @@ class WindowControls(private val parent: Entity, private val target: String, pri
     private val pin: ((NativeSessionHost.WindowControlTicket) -> Boolean)? = null,
     initiallyPinned: Boolean = false,
     private val hoverChanged: () -> Unit,
+    private val resize: (NativeSessionHost.WindowControlTicket) -> Boolean,
     private val menu:(NativeSessionHost.WindowControlTicket)->Boolean) : AutoCloseable {
     private val ui=Handler(Looper.getMainLooper())
     private var closed=false
@@ -27,6 +28,7 @@ class WindowControls(private val parent: Entity, private val target: String, pri
     private var visible=true
     private var menuOnly=false
     private var pinned=initiallyPinned
+    private var resizing=false
     private val buttons=mutableListOf<Button>()
     private val hover = WindowControlHover()
     private val positions = layout.positions(width, height, anchorControl = pin != null)
@@ -61,9 +63,9 @@ class WindowControls(private val parent: Entity, private val target: String, pri
                 var icon: Entity?=null
                 var adopted=false
                 try {
-                    face=create(when(position.action) {"pin"->pinFace(); "menu"->WindowControlMeshes.MENU;"move"->WindowControlMeshes.MOVE;else->WindowControlMeshes.CLOSE},
+                    face=create(when(position.action) {"pin"->pinFace(); "resize"->resizeFace(); "menu"->WindowControlMeshes.MENU;"move"->WindowControlMeshes.MOVE;else->WindowControlMeshes.CLOSE},
                         MeshCollision.NoCollision,-.018f-d*.0125f,Vector3(d*.86f,d*.86f,d*.2375f))
-                    icon=create(when(position.action) {"pin"->WindowControlMeshes.PIN_ICON;"menu"->WindowControlMeshes.MENU_ICON;"move"->WindowControlMeshes.MOVE_ICON;else->WindowControlMeshes.CLOSE_ICON},
+                    icon=create(when(position.action) {"pin"->WindowControlMeshes.PIN_ICON;"resize"->WindowControlMeshes.RESIZE_ICON;"menu"->WindowControlMeshes.MENU_ICON;"move"->WindowControlMeshes.MOVE_ICON;else->WindowControlMeshes.CLOSE_ICON},
                         MeshCollision.NoCollision,-.018f-d*.14f,Vector3(d,d,d*.25f))
                     val button=Button(position.action,root,checkNotNull(face),checkNotNull(icon),d);buttons.add(button);adopted=true
                     observe(root, { !closed && live() && buttons.contains(button) }) { obj,error ->
@@ -109,6 +111,7 @@ class WindowControls(private val parent: Entity, private val target: String, pri
                     if(clicked && ticket!=null && live()) {
                         when (button.action) {
                             "menu" -> if (menu(ticket.second)) submitted++ else rejected++
+                            "resize" -> if (resize(ticket.second)) submitted++ else rejected++
                             "pin" -> if (pin?.invoke(ticket.second) == true) submitted++ else rejected++
                             "close" -> { NativeSessionHost.windowControl(ticket.second, "close"); submitted++ }
                         }
@@ -155,6 +158,7 @@ class WindowControls(private val parent: Entity, private val target: String, pri
     }
 
     private fun pinFace() = if (pinned) WindowControlMeshes.PIN_ACTIVE else WindowControlMeshes.MENU
+    private fun resizeFace() = if (resizing) WindowControlMeshes.PIN_ACTIVE else WindowControlMeshes.FOCUS
 
     fun setPinned(value: Boolean) {
         if (pinned == value) return
@@ -164,10 +168,19 @@ class WindowControls(private val parent: Entity, private val target: String, pri
         )
     }
 
+    fun setResizing(value: Boolean) {
+        if (resizing == value) return
+        resizing = value
+        buttons.firstOrNull { it.action == "resize" }?.face?.setComponent(
+            Mesh(Uri.parse(resizeFace()), MeshCollision.NoCollision),
+        )
+    }
+
     fun hoverLabel(): String? = when (hover.action()) {
         "pin" -> if (pinned) "位置の固定を解除" else "現在の位置に固定"
         "menu" -> "ウィンドウメニュー"
         "move" -> "ウィンドウを移動"
+        "resize" -> if (resizing) "リサイズを取消" else "リサイズ"
         "close" -> "ウィンドウを閉じる"
         else -> null
     }
@@ -234,7 +247,7 @@ class WindowControls(private val parent: Entity, private val target: String, pri
     fun metadata(): JSONObject=JSONObject().put("revision",revision).put("enabled",enabled).put("visible",visible).put("menu_only",menuOnly).put("requests_submitted",submitted).put("rejected",rejected)
         .put("failures",failures).put("entities",buttons.size*3).put("extra_android_displays",0).put("extra_surfaces",0)
         .put("buttons",JSONArray(buttons.map {JSONObject().put("action",it.action).put("entity",it.entity.id.toString())
-            .put("ready",it.listener!=null).put("active",if (it.action=="pin") pinned else null).put("target",JSONObject(target))}))
+            .put("ready",it.listener!=null).put("active",when (it.action) {"pin" -> pinned; "resize" -> resizing; else -> null}).put("target",JSONObject(target))}))
     override fun close() {
         if(closed) return
         closed=true

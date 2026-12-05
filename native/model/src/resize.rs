@@ -1,14 +1,15 @@
 //! configure serialは不透明なu32。送信順のticketとroot contentでack/画像commitを区別する。
 use crate::{
     ids::{CommandSeq, ContentSeq},
+    limits,
     window::{BufferSizePx, LogicalSize},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, time::Duration};
 
 pub fn logical_size(width: u32, height: u32) -> Result<LogicalSize, &'static str> {
-    if !(320..=crate::limits::WINDOW_DIMENSION).contains(&width)
-        || !(200..=crate::limits::WINDOW_DIMENSION).contains(&height)
+    if !(320..=limits::WINDOW_DIMENSION).contains(&width)
+        || !(200..=limits::WINDOW_DIMENSION).contains(&height)
     {
         return Err("INVALID_ARGUMENT");
     }
@@ -30,10 +31,12 @@ impl Default for PhysicalSize {
     }
 }
 impl PhysicalSize {
+    pub const MAX_METERS: f32 = 9.;
+
     pub fn valid(self) -> bool {
         [self.width_m, self.height_m]
             .into_iter()
-            .all(|v| v.is_finite() && (0.25..=3.).contains(&v))
+            .all(|v| v.is_finite() && (0.25..=Self::MAX_METERS).contains(&v))
     }
 }
 /// 窓横の固定操作。軸ごとのclampをせず、範囲外なら比率ごと拒否する。
@@ -116,6 +119,7 @@ pub enum Phase {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
     pub request: Option<ResizeRequest>,
+    pub request_commit: Option<ResizeCommit>,
     pub requested_logical_size: Option<LogicalSize>,
     pub configured_serial: Option<u32>,
     pub configured_logical_size: Option<LogicalSize>,
@@ -124,19 +128,30 @@ pub struct Report {
     pub committed_size: Option<LogicalSize>,
     pub phase: Phase,
     pub error: Option<&'static str>,
+    #[serde(skip)]
+    pub restore_on_timeout: bool,
 }
-/// 通常commandの受付と、そのconfigure/ACK/commit serialを同じreportへ結び付ける。
+/// 通常commandの受付と、その対象世代。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct ResizeRequest {
     pub request_id: CommandSeq,
     pub target: crate::surface::TargetKey,
 }
+/// 現在の所有付き要求を完了した ACK 済みの画像。通常の再描画では更新しない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ResizeCommit {
+    pub serial: u32,
+    pub size: LogicalSize,
+}
 #[derive(Clone, Copy)]
 struct Ticket {
     serial: u32,
     generation: u64,
+    request: Option<ResizeRequest>,
     size: LogicalSize,
     baseline: Option<ContentSeq>,
+    restore_on_timeout: bool,
+    restoring: bool,
 }
 struct Flight {
     ticket: Ticket,
@@ -152,16 +167,28 @@ pub struct ResizeState {
     flight: Option<Flight>,
     tickets: VecDeque<Ticket>,
     committed_content: Option<ContentSeq>,
+    restore_size: Option<LogicalSize>,
 }
 impl ResizeState {
     pub const TIMEOUT: Duration = Duration::from_secs(5);
+    const LARGE_FRAME_TIMEOUT: Duration = Duration::from_secs(20);
     const TICKETS: usize = 64;
+
+    fn timeout(size: LogicalSize) -> Duration {
+        if u64::from(size.width) * u64::from(size.height) > 2048 * 2048 {
+            Self::LARGE_FRAME_TIMEOUT
+        } else {
+            Self::TIMEOUT
+        }
+    }
+
     pub fn report(&self) -> Report {
         self.report.clone()
     }
     pub fn request(&mut self, size: LogicalSize) -> Result<(), &'static str> {
-        self.request_inner(size)?;
+        self.request_inner(size, false)?;
         self.report.request = None;
+        self.report.request_commit = None;
         Ok(())
     }
     pub fn request_owned(
@@ -169,12 +196,18 @@ impl ResizeState {
         request_id: CommandSeq,
         target: crate::surface::TargetKey,
         size: LogicalSize,
+        restore_on_timeout: bool,
     ) -> Result<(), &'static str> {
-        self.request_inner(size)?;
+        self.request_inner(size, restore_on_timeout)?;
+        self.report.request_commit = None;
         self.report.request = Some(ResizeRequest { request_id, target });
         Ok(())
     }
-    fn request_inner(&mut self, size: LogicalSize) -> Result<(), &'static str> {
+    fn request_inner(
+        &mut self,
+        size: LogicalSize,
+        restore_on_timeout: bool,
+    ) -> Result<(), &'static str> {
         logical_size(size.width, size.height)?;
         if self.tickets.len() >= Self::TICKETS {
             return Err("RESOURCE_LIMIT");
@@ -185,6 +218,8 @@ impl ResizeState {
             return Ok(());
         }
         self.generation = self.generation.checked_add(1).ok_or("ID_EXHAUSTED")?;
+        self.restore_size = None;
+        self.report.restore_on_timeout = restore_on_timeout;
         self.report.requested_logical_size = Some(size);
         self.report.error = None;
         if self.flight.is_none() && self.report.committed_size == Some(size) {
@@ -194,12 +229,16 @@ impl ResizeState {
         Ok(())
     }
     pub fn next_size(&self) -> Option<LogicalSize> {
-        (self.tickets.len() < Self::TICKETS
-            && self.flight.is_none()
-            && self.applied != self.generation
-            && self.timed_out != Some(self.generation))
-        .then_some(self.report.requested_logical_size)
-        .flatten()
+        if self.tickets.len() >= Self::TICKETS || self.flight.is_some() {
+            return None;
+        }
+        self.restore_size.or_else(|| {
+            if self.applied != self.generation && self.timed_out != Some(self.generation) {
+                self.report.requested_logical_size
+            } else {
+                None
+            }
+        })
     }
     pub fn sent(
         &mut self,
@@ -208,22 +247,29 @@ impl ResizeState {
         now: Duration,
     ) -> Result<(), &'static str> {
         let size = self.next_size().ok_or("NOT_READY")?;
+        let restoring = self.restore_size.is_some();
         let ticket = Ticket {
             serial,
             generation: self.generation,
+            request: self.report.request,
             size,
             baseline: content,
+            restore_on_timeout: self.report.restore_on_timeout && !restoring,
+            restoring,
         };
         self.push(ticket)?;
+        self.restore_size = None;
         self.flight = Some(Flight {
             ticket,
             since: now,
             acked: false,
         });
-        self.report.configured_serial = Some(serial);
-        self.report.configured_logical_size = Some(size);
+        if !restoring {
+            self.report.configured_serial = Some(serial);
+            self.report.configured_logical_size = Some(size);
+            self.report.error = None;
+        }
         self.report.acknowledged_serial = None;
-        self.report.error = None;
         self.update_phase();
         Ok(())
     }
@@ -284,6 +330,9 @@ impl ResizeState {
             && content.is_some()
             && content > ticket.baseline
         {
+            if ticket.restoring && ticket.size != size {
+                return false;
+            }
             self.report.committed_size = Some(size);
             self.report.committed_serial = serial;
             self.committed_content = content;
@@ -296,8 +345,18 @@ impl ResizeState {
                 self.flight = None;
             }
             self.tickets.drain(..index);
-            if self.applied == self.generation {
+            if self.applied == self.generation && !ticket.restoring {
                 self.report.error = None;
+                self.timed_out = None;
+                if ticket.generation == self.generation
+                    && ticket.request.is_some()
+                    && ticket.request == self.report.request
+                {
+                    self.report.request_commit = Some(ResizeCommit {
+                        serial: ticket.serial,
+                        size,
+                    });
+                }
             }
             self.update_phase();
             return true;
@@ -316,9 +375,18 @@ impl ResizeState {
     }
     pub fn tick(&mut self, now: Duration) {
         if let Some(flight) = &self.flight
-            && now.saturating_sub(flight.since) >= Self::TIMEOUT
+            && now.saturating_sub(flight.since) >= Self::timeout(flight.ticket.size)
         {
-            self.timed_out = Some(flight.ticket.generation);
+            let expired = flight.ticket;
+            self.timed_out = Some(expired.generation);
+            if expired.restore_on_timeout {
+                // A delayed image must not complete a gesture whose physical preview was cancelled.
+                self.tickets
+                    .retain(|ticket| ticket.generation > expired.generation);
+                if expired.generation == self.generation {
+                    self.restore_size = self.report.committed_size;
+                }
+            }
             self.flight = None;
             self.report.error = Some("RESIZE_TIMEOUT");
             self.update_phase();
@@ -328,7 +396,9 @@ impl ResizeState {
         *self = Self::default();
     }
     fn update_phase(&mut self) {
-        self.report.phase = if let Some(flight) = &self.flight {
+        self.report.phase = if self.timed_out == Some(self.generation) {
+            Phase::TimedOut
+        } else if let Some(flight) = &self.flight {
             if flight.ticket.generation != self.generation {
                 Phase::Queued
             } else if flight.acked {
@@ -336,8 +406,6 @@ impl ResizeState {
             } else {
                 Phase::AwaitingAck
             }
-        } else if self.timed_out == Some(self.generation) && self.applied != self.generation {
-            Phase::TimedOut
         } else if self.applied != self.generation {
             Phase::Queued
         } else if self.report.requested_logical_size.is_some() {
@@ -364,7 +432,7 @@ mod tests {
         assert!(
             super::PhysicalStep::Larger
                 .apply(super::PhysicalSize {
-                    width_m: 3.,
+                    width_m: super::PhysicalSize::MAX_METERS,
                     height_m: 1.
                 })
                 .is_err()
@@ -431,7 +499,7 @@ mod tests {
         let request = crate::ids::CommandSeq::new(7).unwrap();
         let target = owned_target(4);
         state
-            .request_owned(request, target, size(800, 500))
+            .request_owned(request, target, size(800, 500), false)
             .unwrap();
         state.sent(11, content(1), Duration::ZERO).unwrap();
         state.alias(12, size(800, 500)).unwrap();
@@ -451,6 +519,18 @@ mod tests {
         assert_eq!(report.committed_serial, Some(12));
         assert_eq!(report.requested_logical_size, Some(size(800, 500)));
         assert_eq!(report.committed_size, Some(size(800, 500)));
+        assert_eq!(
+            report.request_commit,
+            Some(ResizeCommit {
+                serial: 12,
+                size: size(800, 500)
+            })
+        );
+        // A subsequent non-resize configure can repaint before Android reads the report.
+        state.acknowledge(13);
+        assert!(state.commit(Some(13), content(3), size(800, 500)));
+        assert_eq!(state.report().committed_serial, Some(13));
+        assert_eq!(state.report().request_commit, report.request_commit);
     }
     #[test]
     fn replacement_request_and_unowned_restore_cannot_keep_old_resize_receipt() {
@@ -458,12 +538,17 @@ mod tests {
         let first = crate::ids::CommandSeq::new(7).unwrap();
         let second = crate::ids::CommandSeq::new(8).unwrap();
         let target = owned_target(4);
-        state.request_owned(first, target, size(800, 500)).unwrap();
+        state
+            .request_owned(first, target, size(800, 500), false)
+            .unwrap();
         state.sent(11, content(1), Duration::ZERO).unwrap();
-        state.request_owned(second, target, size(640, 360)).unwrap();
+        state
+            .request_owned(second, target, size(640, 360), false)
+            .unwrap();
         state.acknowledge(11);
         assert!(state.commit(Some(11), content(2), size(800, 500)));
         assert_ne!(state.report().phase, Phase::Applied);
+        assert_eq!(state.report().request_commit, None);
         assert_eq!(state.report().request.unwrap().request_id, second);
         state.sent(12, content(2), Duration::ZERO).unwrap();
         state.acknowledge(12);
@@ -472,6 +557,7 @@ mod tests {
         assert_eq!(state.report().request.unwrap().request_id, second);
         state.request(size(640, 360)).unwrap();
         assert!(state.report().request.is_none());
+        assert_eq!(state.report().request_commit, None);
         // The existing repaint policy may display later content once no configure is pending.
         // It must not revive either owned request or claim the requested 640x360 was applied.
         assert!(state.commit(Some(11), content(4), size(800, 500)));
@@ -484,7 +570,7 @@ mod tests {
         let request = crate::ids::CommandSeq::new(7).unwrap();
         let target = owned_target(4);
         state
-            .request_owned(request, target, size(800, 500))
+            .request_owned(request, target, size(800, 500), false)
             .unwrap();
         let before = state.report().request;
         assert!(
@@ -492,7 +578,8 @@ mod tests {
                 .request_owned(
                     crate::ids::CommandSeq::new(8).unwrap(),
                     owned_target(5),
-                    size(100, 100)
+                    size(100, 100),
+                    false,
                 )
                 .is_err()
         );
@@ -571,12 +658,74 @@ mod tests {
         assert!(!state.tickets.iter().any(|t| t.serial == 9));
     }
     #[test]
+    fn gesture_timeout_restores_previous_dimensions_once_and_rejects_the_late_resize() {
+        let mut state = ResizeState::default();
+        let old = size(640, 480);
+        let enlarged = size(800, 600);
+        let target = crate::surface::TargetKey::from_raw(1, 2, 3, 4).unwrap();
+        let request = crate::ids::CommandSeq::new(7).unwrap();
+        assert!(state.commit(None, content(1), old));
+        state
+            .request_owned(request, target, enlarged, true)
+            .unwrap();
+        state.sent(21, content(1), Duration::ZERO).unwrap();
+        state.alias(22, enlarged).unwrap();
+        state.tick(Duration::from_secs(5));
+        assert_eq!(state.report().phase, Phase::TimedOut);
+        assert_eq!(state.next_size(), Some(old));
+        state.sent(23, content(1), Duration::from_secs(5)).unwrap();
+        state.acknowledge(22);
+        assert!(!state.commit(Some(22), content(2), enlarged));
+        assert_eq!(state.report().committed_size, Some(old));
+        state.alias(24, old).unwrap();
+        state.tick(Duration::from_secs(10));
+        assert_eq!(state.next_size(), None);
+        state.acknowledge(24);
+        assert!(!state.commit(Some(24), content(3), enlarged));
+        assert!(state.commit(Some(24), content(4), old));
+        let failed = state.report();
+        assert_eq!(failed.request.unwrap().request_id, request);
+        assert_eq!(failed.configured_serial, Some(21));
+        assert_eq!(failed.committed_size, Some(old));
+        assert_eq!(failed.phase, Phase::TimedOut);
+        assert_eq!(failed.error, Some("RESIZE_TIMEOUT"));
+
+        state.request(enlarged).unwrap();
+        state.sent(25, content(4), Duration::from_secs(11)).unwrap();
+        state.acknowledge(25);
+        assert!(state.commit(Some(25), content(5), enlarged));
+        assert_eq!(state.report().phase, Phase::Applied);
+    }
+
+    #[test]
+    fn queued_resize_supersedes_timed_out_gesture_without_sending_restoration() {
+        let mut state = ResizeState::default();
+        let old = size(640, 480);
+        let first = size(800, 600);
+        let latest = size(840, 640);
+        let target = crate::surface::TargetKey::from_raw(1, 2, 3, 4).unwrap();
+        assert!(state.commit(None, content(1), old));
+        state
+            .request_owned(crate::ids::CommandSeq::new(7).unwrap(), target, first, true)
+            .unwrap();
+        state.sent(21, content(1), Duration::ZERO).unwrap();
+        state.request(latest).unwrap();
+        state.tick(Duration::from_secs(5));
+        assert_eq!(state.next_size(), Some(latest));
+        state.acknowledge(21);
+        assert!(!state.commit(Some(21), content(2), first));
+        state.sent(22, content(2), Duration::from_secs(5)).unwrap();
+        state.acknowledge(22);
+        assert!(state.commit(Some(22), content(3), latest));
+        assert_eq!(state.report().phase, Phase::Applied);
+    }
+    #[test]
     fn bounds_and_unresponsive_client_history_are_bounded() {
-        for (w, h) in [(319, 200), (320, 199), (2049, 200), (320, 2049)] {
+        for (w, h) in [(319, 200), (320, 199), (6145, 200), (320, 6145)] {
             assert!(logical_size(w, h).is_err());
         }
         assert!(logical_size(320, 200).is_ok());
-        assert!(logical_size(2048, 2048).is_ok());
+        assert!(logical_size(6144, 6144).is_ok());
         let mut state = ResizeState::default();
         state.request(size(800, 600)).unwrap();
         state.sent(1, None, Duration::ZERO).unwrap();
@@ -585,6 +734,24 @@ mod tests {
         }
         assert_eq!(state.alias(65, size(800, 600)), Err("RESOURCE_LIMIT"));
         assert_eq!(state.request(size(900, 700)), Err("RESOURCE_LIMIT"));
+    }
+
+    #[test]
+    fn large_frames_have_time_to_arrive_but_still_expire() {
+        let mut state = ResizeState::default();
+        let large = size(6144, 6144);
+        state.request(large).unwrap();
+        state.sent(31, content(1), Duration::ZERO).unwrap();
+        state.acknowledge(31);
+        state.tick(Duration::from_secs(8));
+        assert_eq!(state.report().phase, Phase::AwaitingCommit);
+        assert!(state.commit(Some(31), content(2), large));
+        assert_eq!(state.report().phase, Phase::Applied);
+
+        state.request(size(6000, 6000)).unwrap();
+        state.sent(32, content(2), Duration::ZERO).unwrap();
+        state.tick(Duration::from_secs(20));
+        assert_eq!(state.report().phase, Phase::TimedOut);
     }
     #[test]
     fn physical_meters_and_observed_producer_pixels_are_independent_and_ack_is_fenced() {
@@ -608,7 +775,7 @@ mod tests {
             Err("STALE")
         );
         sizing.applied(Some(id), size).unwrap();
-        for v in [0., 0.249, 3.001, f32::NAN, f32::INFINITY] {
+        for v in [0., 0.249, 9.001, f32::NAN, f32::INFINITY] {
             assert_eq!(
                 sizing.request(
                     id,

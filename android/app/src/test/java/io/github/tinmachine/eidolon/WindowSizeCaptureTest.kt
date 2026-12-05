@@ -10,7 +10,7 @@ class WindowSizeCaptureTest {
     @Test fun ratioPreservedAndOutOfRangeIsNotClamped() {
         val next=checkNotNull(size.step(true));assertEquals(size.width/size.height,next.width/next.height,.00001f)
         assertTrue(checkNotNull(next.step(false)).near(size))
-        assertNull(WindowPhysicalSize(3f,1f).step(true));assertNull(WindowPhysicalSize(1f,.25f).step(false))
+        assertNull(WindowPhysicalSize(WindowPhysicalSize.MAX_METERS,1f).step(true));assertNull(WindowPhysicalSize(1f,.25f).step(false))
         assertNull(WindowPhysicalSize(Float.NaN,1f).step(true));assertNull(WindowPhysicalSize(1f,Float.POSITIVE_INFINITY).step(false))
     }
     @Test fun menuWaitsForResetAckAndroidReleaseAndFreshEpoch() {

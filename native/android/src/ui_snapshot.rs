@@ -10,11 +10,15 @@ pub(crate) fn project(state: &Snapshot, panel: bool) -> Value {
         .targets
         .iter()
         .map(|target| {
-            json!({
+            let mut row = json!({
                 "key": target.key, "role": target.role, "frames": target.frames,
                 "content_frame": target.content_frame, "content_updates": target.content_updates,
                 "presentation_paused": target.presentation_paused,
-            })
+            });
+            if panel {
+                row["content_size"] = json!(target.content_size);
+            }
+            row
         })
         .collect();
     let app = state.app.as_ref().map(|app| {
@@ -86,7 +90,7 @@ pub(crate) fn project(state: &Snapshot, panel: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eidolon_model::{ids::FrameSeq, surface::TargetKey};
+    use eidolon_model::{ids::FrameSeq, surface::TargetKey, window::LogicalSize};
     use eidolon_render::{GpuInfo, RenderMode, TargetReport};
 
     #[test]
@@ -102,7 +106,7 @@ mod tests {
             content_updates: 3,
             role: RenderMode::Windows,
             canvas: None,
-            content_size: None,
+            content_size: Some(LogicalSize::new(640, 480).unwrap()),
             decoration_frames: 0,
             io_draw: None,
             frame_timing: Default::default(),
@@ -131,6 +135,10 @@ mod tests {
                 );
             }
             assert!(ui["render"]["targets"][0].get("frame_timing").is_none());
+            assert_eq!(
+                ui["render"]["targets"][0].get("content_size"),
+                panel.then_some(&full["render"]["targets"][0]["content_size"])
+            );
             assert_eq!(ui.get("theme").is_some(), !panel);
             assert_eq!(ui["render"].get("sdk_detached").is_some(), panel);
             if panel {

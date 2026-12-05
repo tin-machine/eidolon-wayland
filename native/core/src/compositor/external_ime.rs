@@ -53,6 +53,7 @@ pub(super) struct CandidatePopup {
     pub(super) window: eidolon_model::ids::WindowId,
     activation: u64,
     pub(super) rectangle: Option<eidolon_model::ime::ImeRectangle>,
+    pub(super) overflow: Option<std::sync::Arc<crate::candidate_overflow::CandidateOverflow>>,
 }
 impl ExternalIme {
     pub(super) fn connected(&self, dh: &DisplayHandle) -> bool {
@@ -181,6 +182,15 @@ impl ProtocolState {
             self.external_ime_activation() == Some(p.activation) && p.surface.is_alive()
         })
     }
+    pub(crate) fn candidate_overflow(
+        &self,
+    ) -> Option<std::sync::Arc<crate::candidate_overflow::CandidateOverflow>> {
+        let popup = self.candidate_popup()?;
+        self.pixels
+            .contains_key(&popup.surface.id())
+            .then(|| popup.overflow.clone())
+            .flatten()
+    }
     fn clear_candidate_popup(&mut self) {
         if let Some(p) = self.external_ime.popup.take()
             && let Some(root) = self.root_for_surface(&p.parent)
@@ -203,17 +213,19 @@ impl ProtocolState {
     pub(super) fn update_candidate_rectangle(
         &mut self,
         rectangle: eidolon_model::ime::ImeRectangle,
+        overflow: Option<std::sync::Arc<crate::candidate_overflow::CandidateOverflow>>,
     ) {
-        if let Some(p) = self.external_ime.popup.as_mut()
-            && p.rectangle != Some(rectangle)
-        {
-            p.object.text_input_rectangle(
-                rectangle.x,
-                rectangle.y,
-                rectangle.width,
-                rectangle.height,
-            );
-            p.rectangle = Some(rectangle);
+        if let Some(p) = self.external_ime.popup.as_mut() {
+            p.overflow = overflow;
+            if p.rectangle != Some(rectangle) {
+                p.object.text_input_rectangle(
+                    rectangle.x,
+                    rectangle.y,
+                    rectangle.width,
+                    rectangle.height,
+                );
+                p.rectangle = Some(rectangle);
+            }
         }
     }
     fn external_ime_activation(&self) -> Option<u64> {
@@ -329,6 +341,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for ProtocolState {
                         window,
                         activation,
                         rectangle: None,
+                        overflow: None,
                     });
                 }
             }

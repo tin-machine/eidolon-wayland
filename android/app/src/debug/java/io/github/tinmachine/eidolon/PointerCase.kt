@@ -46,6 +46,10 @@ object PointerCase {
         var capture = ""
         var motions = 0L
         var deadline = SystemClock.elapsedRealtime()+60000
+        private val fixedPose = JSONObject().put("position_m",JSONArray(listOf(0,1.4,1.5)))
+            .put("rotation_xyzw",JSONArray(listOf(0,0,0,1)))
+        private var poseRequested = false
+        private val poseRequest = "9700001"
         fun start() { NativeSessionHost.publishCheck(result); ui.post(this) }
         fun record(name: String, state: JSONObject) {
             rows.put(JSONObject().put("stage", name).put("runtime", state))
@@ -62,6 +66,23 @@ object PointerCase {
             val now = SystemClock.uptimeMillis()
             check(NativeSessionHost.sendPhysicalKey(KeyEvent(now,now,KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_SHIFT_LEFT,0,0,
                 Int.MAX_VALUE-8,42,0,InputDevice.SOURCE_KEYBOARD)))
+        }
+        private fun fixedPoseReady(state: JSONObject, key: JSONObject): Boolean {
+            val poses=state.getJSONObject("workspace").getJSONArray("windows")
+            val placement=(0 until poses.length()).map(poses::getJSONObject).singleOrNull {
+                it.optString("session")==key.optString("session") && it.optString("window")==key.optString("window")
+            }?.optJSONObject("placement") ?: return false
+            val applied=placement.optJSONObject("applied_pose")
+            if (applied!=null && listOf("session","window","scene","generation").all {
+                    applied.getJSONObject("target").optString(it)==key.getString(it)
+                } && PanelPoseCodec.near(applied.getJSONObject("pose"),fixedPose)) return true
+            if (!poseRequested) {
+                val command=JSONObject().put("schema",1).put("type","set_pose").put("request_id",poseRequest)
+                    .put("target",key).put("pose",fixedPose)
+                check(NativeBridge.nativeCommand(handle,command.toString())==NativeBridge.ACCEPTED) {"POINTER_FIXTURE_POSE"}
+                poseRequested=true
+            }
+            return false
         }
         fun cleanup() {
             try { sources.forEach { scene().onNoIntersectionInput(it,0,0) }; scene().resolveInput() }
@@ -93,9 +114,20 @@ object PointerCase {
                             result.put("cancelled",state).put("credential_base",transport.getLong("credential_requests"))
                             NativeSessionHost.openTerminal(); stage="display"
                         }
-                        "display" -> if(focused && app?.optString("mode")=="foot" && panel?.optString("role")=="windows" && panel.getLong("frames")>=3) {
-                            val key=checkNotNull(adapter.currentKey())
-                            if(NativeSessionHost.inputTarget(key.toString())!=null && adapter.currentSceneObject()!=null) {
+                        "display" -> if(focused && app?.optString("mode")=="foot" && panel?.optString("role")=="windows" && panel.getLong("frames")>0) {
+                            val key=adapter.currentKey()
+                            val drawKey=panel.getJSONObject("key")
+                            val windows=app.getJSONArray("windows")
+                            val drawn=panel.optString("content_frame").toLongOrNull()
+                            val imageCurrent=key!=null && listOf("session","window","scene","generation").all {
+                                drawKey.getString(it)==key.getString(it)
+                            } && (0 until windows.length()).any {
+                                val window=windows.getJSONObject(it)
+                                window.getString("window")==drawKey.getString("window") && window.optString("life")=="Mapped" &&
+                                    drawn!=null && drawn==window.optString("frame").toLongOrNull()
+                            }
+                            if(key!=null && imageCurrent && fixedPoseReady(state,key) &&
+                                NativeSessionHost.inputTarget(key.toString())!=null && adapter.currentSceneObject()!=null) {
                                 target=key
                                 if(sources.isEmpty()) { sources.add(Entity.create(emptyList())); sources.add(Entity.create(emptyList())) }
                                 if(points.length()<2) {

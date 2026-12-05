@@ -7,6 +7,7 @@ use crate::{
 use eidolon_model::{
     commands::{Command, RuntimeConfig},
     limits,
+    pointer::{PointerEvent, PointerPacket},
     state::{RuntimeState, Status, XrState},
 };
 use std::{
@@ -20,6 +21,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+const POINTER_MOVE_BACKLOG: usize = 16;
+
+fn is_pointer_move(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Pointer {
+            pointer: PointerPacket {
+                event: PointerEvent::Move,
+                ..
+            },
+            ..
+        }
+    )
+}
+
 pub(crate) struct ImeRoute {
     pub session: eidolon_model::ids::SessionId,
     pub window: eidolon_model::ids::WindowId,
@@ -32,6 +48,11 @@ struct Shared {
     ime_route_change: Option<Option<ImeRoute>>,
     // surroundingを含む。diagnostics::Snapshot/Eventへコピーしない。
     ime_ui: Option<eidolon_model::ime::ImeSnapshot>,
+    candidate: Option<(
+        eidolon_model::surface::TargetKey,
+        Arc<crate::candidate_overflow::CandidateOverflow>,
+    )>,
+    candidate_revision: u64,
     shutdown: crate::shutdown::Watch,
     sdk_bindings: Vec<eidolon_model::surface::TargetKey>,
     // SDK登録はSurface作成より先で、Surface世代の交換/退役後もownerKeyが残る。
@@ -584,11 +605,11 @@ impl Shared {
         let _ = request.reply.try_send(result);
     }
     fn refresh_ime(&mut self, app: Option<&crate::session::Session>) {
-        self.ime_ui = if self.snapshot.state == RuntimeState::Ready
+        let live = self.snapshot.state == RuntimeState::Ready
             && self.snapshot.activity_visible
             && self.snapshot.xr_state == XrState::Focused
-            && self.render_visibility.iter().all(|v| *v)
-        {
+            && self.render_visibility.iter().all(|v| *v);
+        self.ime_ui = if live {
             app.and_then(|current| current.ime_snapshot(self.snapshot.input_resets))
                 .filter(|ime| {
                     self.panels.snapshot().iter().any(|panel| {
@@ -604,6 +625,31 @@ impl Shared {
         } else {
             None
         };
+        let candidate = app.filter(|_| live).and_then(|app| {
+            let overflow = app.candidate_overflow()?;
+            let panel = self.panels.snapshot().into_iter().find(|panel| {
+                panel.target.session == app.session()
+                    && panel.target.window == overflow.window
+                    && Some(panel.target.scene) == self.snapshot.scene
+                    && panel.applied
+                    && self.snapshot.window_groups.input_allowed(panel.target)
+                    && panel.error.is_none()
+                    && panel.action == eidolon_model::commands::PanelAction::Create
+            })?;
+            Some((panel.target, overflow))
+        });
+        let unchanged = match (&self.candidate, &candidate) {
+            (None, None) => true,
+            (Some((old_key, old)), Some((key, current))) => {
+                old_key == key && Arc::ptr_eq(old, current)
+            }
+            _ => false,
+        };
+        if !unchanged {
+            self.candidate_revision = self.candidate_revision.saturating_add(1);
+            self.candidate = candidate;
+            crate::ui_changes::publish();
+        }
     }
     fn fail(&mut self, code: &'static str) {
         // 回収済みownerに遅いJNI例外が来てもStoppedを巻き戻さない。
@@ -954,6 +1000,8 @@ impl Runtime {
         let shared = Arc::new(Mutex::new(Shared {
             ime_route_change: None,
             ime_ui: None,
+            candidate: None,
+            candidate_revision: 0,
             shutdown: Default::default(),
             sdk_bindings: vec![],
             diagnostic_sdk_bindings: vec![],
@@ -1842,19 +1890,21 @@ impl Runtime {
                                 app.windows.iter()
                                     .filter(|w| !app.mode.is_some_and(|mode| mode.managed_desktop()) || app.gui_windows.contains(&w.window))
                                     .filter_map(|w| {
-                                    render.theme_id.as_ref()?;
                                     let content = w.logical_size?;
-                                    let canvas =
-                                        eidolon_render::theme_state::Canvas::for_content(content)
-                                            .ok()?;
-                                    Some((
-                                        app.session?,
-                                        w.window,
-                                        crate::panels::DecorationLayout {
+                                    let decoration = render.theme_id.as_ref().and_then(|_| {
+                                        let canvas =
+                                            eidolon_render::theme_state::Canvas::for_content(content)
+                                                .ok()?;
+                                        Some(crate::panels::DecorationLayout {
                                             content,
                                             canvas: canvas.size,
                                             content_origin: canvas.content_origin,
-                                        },
+                                        })
+                                    });
+                                    Some((
+                                        app.session?,
+                                        w.window,
+                                        crate::panels::PanelLayout::for_content(content, decoration),
                                     ))
                                 })
                             })
@@ -2527,7 +2577,7 @@ impl Runtime {
                                                     Err("STALE")
                                                 }
                                             }
-                                            Command::ResizeLogical { request_id, width, height, .. } => current
+                                            Command::ResizeLogical { request_id, width, height, restore_on_timeout, .. } => current
                                                 .resize_logical_owned(
                                                     *target,
                                                     *request_id,
@@ -2535,6 +2585,7 @@ impl Runtime {
                                                         width: *width,
                                                         height: *height,
                                                     },
+                                                    *restore_on_timeout,
                                                 ),
                                             Command::SetPhysicalSize {
                                                 request_id, size, ..
@@ -2558,20 +2609,10 @@ impl Runtime {
                                             _ => unreachable!(),
                                         };
                                         if outcome.is_ok()
-                                            && matches!(
-                                                command,
-                                                Command::SetPose { .. }
-                                                    | Command::SummonPoseControl {
-                                                        action: eidolon_model::workspace::SummonPoseAction::Keep, ..
-                                                    }
-                                                    | Command::ResizeLogical { .. }
-                                                    | Command::SetPhysicalSize { .. }
-                                                    | Command::SetPhysicalSizeControl { .. }
-                                            )
                                             && let Some(window) =
                                                 current.current_window(target.window)
                                         {
-                                            state.workspace.remember(&window);
+                                            state.workspace.remember_after_geometry_command(&window, &command);
                                         }
                                         match outcome {
                                             Ok(()) => Status::Accepted,
@@ -2659,7 +2700,7 @@ impl Runtime {
                                                             .snapshot()
                                                             .iter()
                                                             .find(|p| p.target == *target)
-                                                            .and_then(|p| p.decoration.as_ref())
+                                                            .and_then(|p| p.layout.decoration.as_ref())
                                                             .map_or(
                                                                 (t.gpu.width, t.gpu.height),
                                                                 |layout| {
@@ -2748,7 +2789,7 @@ impl Runtime {
                                             && *action
                                                 == eidolon_model::commands::PanelAction::Create
                                             && state.panels.snapshot().iter().any(|p| {
-                                                p.target == *target && p.decoration.is_some()
+                                                p.target == *target && p.layout.decoration.is_some()
                                             });
                                         let status = state.panels.acknowledge(
                                             *command_seq,
@@ -3775,6 +3816,20 @@ impl Runtime {
         if state.snapshot.state != RuntimeState::Ready || self.stop.load(Ordering::Acquire) {
             return Status::NotReady;
         }
+        // Motion is lossy. Keep room for key and button transitions and never request a
+        // keyboard reset because a motion packet could not be queued.
+        if is_pointer_move(&command)
+            && (state.commands.len() >= limits::CORE_COMMANDS - POINTER_MOVE_BACKLOG
+                || state
+                    .commands
+                    .iter()
+                    .filter(|queued| is_pointer_move(queued))
+                    .take(POINTER_MOVE_BACKLOG)
+                    .count()
+                    == POINTER_MOVE_BACKLOG)
+        {
+            return Status::Busy;
+        }
         if state.commands.len() == limits::CORE_COMMANDS {
             if matches!(
                 command,
@@ -4193,6 +4248,27 @@ impl Runtime {
         } else {
             state.ime_ui.clone()
         }
+    }
+    pub fn candidate_overflow(
+        &self,
+    ) -> Option<(
+        u64,
+        eidolon_model::surface::TargetKey,
+        Arc<crate::candidate_overflow::CandidateOverflow>,
+    )> {
+        let state = self.lock();
+        let (target, image) = state.candidate.as_ref()?;
+        if self.stop.load(Ordering::Acquire)
+            || self.reset.load(Ordering::Acquire)
+            || state.snapshot.state != RuntimeState::Ready
+            || !state.snapshot.activity_visible
+            || state.snapshot.xr_state != XrState::Focused
+            || !state.render_visibility.iter().all(|v| *v)
+            || state.snapshot.scene != Some(target.scene)
+        {
+            return None;
+        }
+        Some((state.candidate_revision, *target, image.clone()))
     }
     pub fn poll(&self, max: usize) -> Result<Vec<Event>, Status> {
         if !(1..=limits::POLL_EVENTS).contains(&max) {
@@ -4968,7 +5044,7 @@ mod tests {
         assert!(stopped.pending_owners.is_empty());
     }
     #[test]
-    fn full_key_queue_requests_urgent_reset_without_enqueuing_the_lost_key() {
+    fn pointer_move_backpressure_preserves_input_and_lost_transitions_request_urgent_reset() {
         use eidolon_model::{
             ids::{SessionId, SurfaceGeneration, WindowId},
             keyboard::{KeyAction, KeyPacket},
@@ -4983,60 +5059,71 @@ mod tests {
         .unwrap();
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         runtime.poll(64).unwrap();
-        for id in 1..=limits::CORE_COMMANDS {
-            assert_eq!(
-                runtime.command(Command::SetActivityState {
-                    schema: 1,
-                    expected_scene: None,
-                    request_id: CommandSeq::new(id as i64).unwrap(),
-                    visible: true
-                }),
-                Status::Accepted
-            );
-        }
         let target = TargetKey {
             session: SessionId::new(1).unwrap(),
             window: WindowId::new(1).unwrap(),
             scene: SceneEpoch::new(1).unwrap(),
             generation: SurfaceGeneration::new(1).unwrap(),
         };
+        let key = |id| Command::Key {
+            schema: 1,
+            request_id: CommandSeq::new(id).unwrap(),
+            target,
+            input_epoch: 0,
+            focus_token: CommandSeq::new(1).unwrap(),
+            key: KeyPacket {
+                device: 7,
+                scan_code: 42,
+                key_code: 59,
+                action: KeyAction::Released,
+                repeat: 0,
+                meta: 0,
+                time_ms: 1,
+            },
+        };
+        let pointer = |id, event| Command::Pointer {
+            schema: 1,
+            request_id: CommandSeq::new(id).unwrap(),
+            target,
+            input_epoch: 0,
+            pointer: PointerPacket {
+                source: eidolon_model::ids::InputSourceId::new(1).unwrap(),
+                uv: None,
+                event,
+                time_ms: 0,
+            },
+        };
+        for id in 1..=POINTER_MOVE_BACKLOG {
+            assert_eq!(
+                runtime.command(pointer(id as i64, PointerEvent::Move)),
+                Status::Accepted
+            );
+        }
         assert_eq!(
-            runtime.command(Command::Key {
-                schema: 1,
-                request_id: CommandSeq::new(999).unwrap(),
-                target,
-                input_epoch: 0,
-                focus_token: CommandSeq::new(1).unwrap(),
-                key: KeyPacket {
-                    device: 7,
-                    scan_code: 42,
-                    key_code: 59,
-                    action: KeyAction::Released,
-                    repeat: 0,
-                    meta: 0,
-                    time_ms: 1
-                }
-            }),
+            runtime.command(pointer(900, PointerEvent::Move)),
             Status::Busy
         );
+        assert!(!runtime.reset.load(Ordering::Acquire));
+        assert_eq!(runtime.command(key(901)), Status::Accepted);
+        for id in POINTER_MOVE_BACKLOG + 2..=limits::CORE_COMMANDS {
+            assert_eq!(runtime.command(queued_work(id as i64)), Status::Accepted);
+        }
+        assert_eq!(
+            runtime.command(pointer(998, PointerEvent::Move)),
+            Status::Busy
+        );
+        assert!(!runtime.reset.load(Ordering::Acquire));
+        assert_eq!(runtime.command(key(999)), Status::Busy);
         assert!(runtime.reset.load(Ordering::Acquire));
         runtime.reset.store(false, Ordering::Release);
         assert_eq!(
-            runtime.command(Command::Pointer {
-                schema: 1,
-                request_id: CommandSeq::new(1000).unwrap(),
-                target,
-                input_epoch: 0,
-                pointer: eidolon_model::pointer::PointerPacket {
-                    source: eidolon_model::ids::InputSourceId::new(1).unwrap(),
-                    uv: None,
-                    event: eidolon_model::pointer::PointerEvent::Buttons {
-                        changed: 1,
-                        state: 0
-                    },
-                    time_ms: 0,
+            runtime.command(pointer(
+                1000,
+                PointerEvent::Buttons {
+                    changed: 1,
+                    state: 0
                 }
-            }),
+            )),
             Status::Busy
         );
         assert!(runtime.reset.load(Ordering::Acquire));

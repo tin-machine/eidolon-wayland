@@ -40,6 +40,35 @@ class LauncherCapacityTest {
         assertEquals(3, empty.nextWorkspace)
     }
 
+    @Test fun termuxRetrySkipsEveryPreviouslyRejectedWorkspaceForThisLaunch() {
+        fun capacity(skipped: Set<Int> = emptySet()) =
+            LauncherCapacity.observe(1, true, true, true, true, skipped) { slot ->
+                if (slot == 3) LauncherCapacity.Workspace.APP else LauncherCapacity.Workspace.FREE
+            }
+        assertEquals(2, capacity().nextWorkspace)
+        assertEquals(4, capacity(setOf(2)).nextWorkspace)
+        assertEquals(5, capacity(setOf(2, 4)).nextWorkspace)
+        val exhausted = capacity(LauncherCapacity.workspaces.toSet() - 3)
+        assertEquals(3, exhausted.used)
+        assertNull(exhausted.nextWorkspace)
+        assertNotNull(exhausted.refusal(LauncherSource.TERMUX))
+        assertEquals(2, capacity().nextWorkspace)
+    }
+
+    @Test fun termuxRetryCannotExceedCapacityOrUseTheReservedUbuntuWorkspace() {
+        val skipped = setOf(3)
+        val full = LauncherCapacity.observe(1, false, false, false, true, skipped) { slot ->
+            if (slot == 2) LauncherCapacity.Workspace.FREE else LauncherCapacity.Workspace.APP
+        }
+        assertEquals(20, full.used)
+        assertNull(full.nextWorkspace)
+        val released = LauncherCapacity.observe(1, false, false, false, true, skipped) { slot ->
+            if (slot in 2..4) LauncherCapacity.Workspace.FREE else LauncherCapacity.Workspace.APP
+        }
+        assertEquals(18, released.used)
+        assertEquals(4, released.nextWorkspace)
+    }
+
     @Test fun freshCatalogAfterTimeoutCanLaunchWhileItsInspectionJournalExists() {
         val report = JSONObject().put("session", "7").put("start_attempted", false)
             .put("terminal_observed", false).put("cleanup_pending", false)

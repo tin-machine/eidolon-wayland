@@ -65,6 +65,8 @@ import com.meta.spatial.toolkit.UIPanelRenderOptions
 import com.meta.spatial.toolkit.UIPanelSettings
 import com.meta.spatial.toolkit.Visible
 
+private const val GPU_WAITING = "Eidolon GPU 取得待ち"
+
 internal class QuestStatusHud(context: Context, private val owner: Long) {
     private val app = context.applicationContext
     private val settings = context.getSharedPreferences("quest_status_hud", Context.MODE_PRIVATE)
@@ -77,6 +79,8 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
     val rotation = mutableStateOf(settings.getBoolean("rotation", true))
     private val visible = mutableStateOf(false)
     private var fpsSource: QuestXrFrameRate? = null
+    private var diagnosticsActive = false
+    val diagnosticGpu = mutableStateOf(GPU_WAITING)
     val preset = mutableStateOf(runCatching {
         HudPreset.valueOf(settings.getString("preset", HudPreset.RINGS.name).orEmpty())
     }.getOrDefault(HudPreset.RINGS))
@@ -100,8 +104,18 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
     private val refresh = object : Runnable {
         override fun run() {
             val current = scene ?: return
-            if (!visible.value) return
+            if (!visible.value && !diagnosticsActive) return
             val now = SystemClock.elapsedRealtime()
+            val xr = fpsSource?.sample(now)
+            if (diagnosticsActive) {
+                diagnosticGpu.value = xr?.gpuMs?.let {
+                    String.format(Locale.ROOT, "Eidolon GPU %.1f ms / フレーム", it)
+                } ?: GPU_WAITING
+            }
+            if (!visible.value) {
+                handler.postDelayed(this, 1_000)
+                return
+            }
             val window = NativeSessionHost.hudDraw.value?.takeIf { it.at >= activeSince && now - it.at in 0..2_500 }
             val hz = current.getConfirmedFrameRate().takeIf { it.isFinite() && it > 0 }
             val theme = selectedTheme()
@@ -111,7 +125,7 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
                 activeTheme = theme
             }
             val sample = Snapshot(now, NativeSessionHost.deviceMetrics.value, window,
-                fpsSource?.sample(now), hz, NativeSessionHost.launcherCapacity.value)
+                xr, hz, NativeSessionHost.launcherCapacity.value)
             val readings = readings(sample)
             val rows = theme.metrics.mapNotNull { metric ->
                 val reading = readings.getValue(metric)
@@ -165,6 +179,13 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
         val wasActive = activeSince != Long.MAX_VALUE
         if (active == wasActive) return
         activeSince = if (active) SystemClock.elapsedRealtime() else Long.MAX_VALUE
+        reconcile()
+    }
+
+    fun setDiagnosticsActive(active: Boolean) {
+        if (active == diagnosticsActive) return
+        diagnosticsActive = active
+        if (!active) diagnosticGpu.value = GPU_WAITING
         reconcile()
     }
 
@@ -236,12 +257,17 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
         val show = enabled.value && activeSince != Long.MAX_VALUE && scene != null
         visible.value = show
         NativeSessionHost.setHudTimingActive(owner, sceneEpoch, show)
-        if (show) {
+        val observe = (show || diagnosticsActive) && activeSince != Long.MAX_VALUE && scene != null
+        if (observe) {
             if (fpsSource == null) fpsSource = QuestXrFrameRate().also { it.start() }
-            entity?.setComponent(Visible(true))
             handler.post(refresh)
         } else {
             stopSampling()
+        }
+        if (show) {
+            entity?.setComponent(Visible(true))
+        } else {
+            clearPresentation()
             if (enabled.value) entity?.setComponent(Visible(false)) else {
                 entity?.destroy()
                 entity = null
@@ -250,9 +276,12 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
     }
 
     private fun stopSampling() {
-        visible.value = false
         fpsSource?.close()
         fpsSource = null
+        diagnosticGpu.value = GPU_WAITING
+    }
+
+    private fun clearPresentation() {
         Choreographer.getInstance().removeFrameCallback(headFrame)
         activeTheme = null
         trackers.clear()
@@ -261,7 +290,10 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
 
     fun close() {
         handler.removeCallbacks(refresh)
+        diagnosticsActive = false
+        visible.value = false
         stopSampling()
+        clearPresentation()
         NativeSessionHost.setHudTimingActive(owner, sceneEpoch, false)
         activeSince = Long.MAX_VALUE
         entity?.destroy()

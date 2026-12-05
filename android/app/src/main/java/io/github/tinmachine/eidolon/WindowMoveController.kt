@@ -53,7 +53,7 @@ class WindowMoveController(private val parent:Entity,private val target:String,p
         }
         if(!titleBar && !starts.accept(entity.id,downTime)) {rejected++;lastReason="old_or_excess_source";return false}
         val eye=runCatching { sdk.getViewerPose().t }.getOrNull() ?: return false
-        if(ViewerPanelPlacement.Drag.start(body.position(),eye)==null) return false
+        if (ViewerPanelPlacement.Drag.start(body.position(), eye, ViewerPanelPlacement.DepthScale.WINDOW) == null) return false
         val owner=NativeSessionHost.beginWindowMove(JSONObject(target),runtime,revision,entity.id)
         if(owner==null) {rejected++;lastReason="owner_unavailable";return false}
         ticket=owner;source=entity

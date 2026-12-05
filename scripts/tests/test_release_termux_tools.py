@@ -17,12 +17,14 @@ class ReleaseToolsTests(unittest.TestCase):
         body=script.split(marker,1)[1].split('\nPY\n',1)[0]
         with tempfile.TemporaryDirectory(prefix='eidolon-release-tools-') as temporary:
             out=Path(temporary)
+            (out/"exit-history.jar").write_bytes(b"packaging-fixture")
             run=subprocess.run([sys.executable,'-B','-c',body,str(ROOT),str(out)],capture_output=True,timeout=5)
             self.assertEqual(run.returncode,0,run.stderr.decode())
             target=out/'eidolon-termux-tools.zip'
             with zipfile.ZipFile(target) as archive:
                 files={name:archive.read('scripts/termux/'+name) for name in FILES};dependency_pins(files)
-                for name in ('scripts/termux/eidolon-pair','scripts/pairing.py','scripts/termux/eidolon-start','scripts/termux-bootstrap.sh','docs/features/termux/termux-wayland-tools.md','THIRD_PARTY_NOTICES.md'):
+                self.assertEqual(archive.read('scripts/termux/exit-history.jar'), b'packaging-fixture')
+                for name in ('scripts/termux/eidolon-pair','scripts/pairing.py','scripts/termux/eidolon-start','scripts/termux/eidolon-exit-history','scripts/termux-bootstrap.sh','docs/features/termux/termux-wayland-tools.md','THIRD_PARTY_NOTICES.md'):
                     self.assertIn(name,archive.namelist())
                 self.assertIn('scripts/termux/eidolon-audio', archive.namelist())
                 self.assertIn('scripts/termux/eidolon-audio-setup.py', archive.namelist())

@@ -278,14 +278,30 @@ impl Registry {
         }
     }
     pub fn ui_snapshot(&self, id: i64, panel: bool) -> Value {
-        match self.guarded(id, Runtime::snapshot) {
-            Ok(snapshot) => {
+        match self.guarded(id, |runtime| {
+            let snapshot = runtime.snapshot();
+            let candidate = panel.then(|| runtime.candidate_overflow()).flatten();
+            (snapshot, candidate)
+        }) {
+            Ok((snapshot, candidate)) => {
                 let mut envelope = json!({"schema":1,"code":0,"handle":id.to_string()});
                 envelope["runtime"] = crate::ui_snapshot::project(&snapshot, panel);
+                if let Some((revision, target, image)) = candidate {
+                    envelope["runtime"]["candidate_overflow"] = json!({
+                        "revision": revision.to_string(),
+                        "target": target,
+                        "content": image.content,
+                        "rect": image.rect,
+                    });
+                }
                 envelope
             }
             Err(status) => json!({"schema":1,"code":status as i32}),
         }
+    }
+    pub fn candidate_overflow_rgba(&self, id: i64, revision: u64) -> Option<Vec<u8>> {
+        let (current, _, image) = self.guarded(id, Runtime::candidate_overflow).ok()??;
+        (current == revision).then(|| image.rgba())
     }
     pub fn poll(&self, id: i64, max: i32) -> Value {
         match self.guarded(id, |runtime| runtime.poll(max as usize)) {

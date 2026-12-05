@@ -15,6 +15,9 @@ use smithay::{
     utils::SERIAL_COUNTER,
 };
 
+pub(super) const KEY_REPEAT_DELAY_MS: i32 = 3_000;
+pub(super) const KEY_REPEAT_RATE: i32 = 25;
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct InputReport {
     pub ime: super::ImeReport,
@@ -64,7 +67,7 @@ impl ProtocolState {
         let text = keymap(layout);
         let keyboard = self
             ._seat
-            .add_keyboard_from_string(text.to_owned(), 600, 25)
+            .add_keyboard_from_string(text.to_owned(), KEY_REPEAT_DELAY_MS, KEY_REPEAT_RATE)
             .map_err(|_| "KEYMAP_INVALID")?;
         self.keymap_lease = keyboard
             .with_sealed_keymap_fd(|fd| fd.and_then(|fd| self.memfd_owner.track(fd, false)));
@@ -474,7 +477,11 @@ mod tests {
             assert!(
                 state
                     ._seat
-                    .add_keyboard_from_string("invalid keymap".into(), 600, 25)
+                    .add_keyboard_from_string(
+                        "invalid keymap".into(),
+                        KEY_REPEAT_DELAY_MS,
+                        KEY_REPEAT_RATE,
+                    )
                     .is_err()
             );
             assert_eq!(state._seat.get_keyboard(), Some(keyboard.clone()));

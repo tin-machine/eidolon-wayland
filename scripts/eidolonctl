@@ -4,6 +4,7 @@ import argparse
 import base64
 import binascii
 import json
+import math
 import re
 import secrets
 import shlex
@@ -89,6 +90,26 @@ def show_window(args):
     raise ValueError("対象ウィンドウが表示されませんでした")
 
 
+def resize_window(args):
+    operation = args.left or args.right
+    if (args.ray is not None) != (operation in ("press", "move")):
+        raise ValueError("press と move には --ray が必要です")
+    options = target_options(args)
+    options.update(operation=operation, side="left" if args.left else "right")
+    if args.ray is not None:
+        if any(not math.isfinite(x) or not -100 <= x <= 100 for x in args.ray):
+            raise ValueError("レイの成分は有限で -100〜100 の範囲で指定してください")
+        options["ray"] = ",".join(str(x) for x in args.ray)
+    response = decode_response(*broadcast(args.adb, args.serial, "RESIZE", options))
+    outcome = response.get("resize")
+    if outcome in ("invalid", "busy", "stale", "not_held", "not_ready", "rejected", "runtime_unavailable"):
+        raise ValueError(outcome)
+    if outcome not in ("idle", "waiting", "armed", "preview", "committing", "completed", "cancelled",
+                       "scene_changed", "scene_closed", "target_retired"):
+        raise ValueError("Eidolon のリサイズ応答を確認できません")
+    return {"resize": outcome}
+
+
 def send_input(args):
     action = "PRESS_A" if args.action == "press" else "CHORD_A_B"
     options = target_options(args) if args.action == "press" else {}
@@ -120,6 +141,15 @@ def main(argv=None):
     show = window.add_parser("show")
     show.add_argument("window_id")
     show.add_argument("--generation", required=True)
+    resize = window.add_parser("resize")
+    resize.add_argument("window_id")
+    resize.add_argument("--generation", required=True)
+    sides = resize.add_mutually_exclusive_group(required=True)
+    operations = ("press", "move", "release", "lost", "status")
+    sides.add_argument("--left", choices=operations)
+    sides.add_argument("--right", choices=operations)
+    resize.add_argument("--ray", type=float, nargs=6, metavar=("X", "Y", "Z", "DX", "DY", "DZ"),
+                        help="origin (meters) and direction in the window's coordinate system")
     inputs = command.add_parser("input").add_subparsers(dest="action", required=True)
     press = inputs.add_parser("press", help="emulate a press and release of right A")
     press.add_argument("button", choices=("A",))
@@ -131,6 +161,9 @@ def main(argv=None):
     try:
         if args.command == "input":
             print(json.dumps(send_input(args), ensure_ascii=False))
+            return 0
+        if args.action == "resize":
+            print(json.dumps(resize_window(args), ensure_ascii=False))
             return 0
         if args.action == "show":
             print(json.dumps(show_window(args), ensure_ascii=False))

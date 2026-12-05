@@ -1,5 +1,5 @@
 //! Physical key grab and the return path for keys Fcitx did not consume.
-use super::super::input::hash;
+use super::super::input::{KEY_REPEAT_DELAY_MS, KEY_REPEAT_RATE, hash};
 use super::{
     ClientState, ProtocolState, SERIAL_COUNTER, ZwpInputMethodKeyboardGrabV2, wl_keyboard,
 };
@@ -50,7 +50,7 @@ impl ProtocolState {
         if sent.is_none() {
             return;
         }
-        object.repeat_info(25, 600);
+        object.repeat_info(KEY_REPEAT_RATE, KEY_REPEAT_DELAY_MS);
         let m = keyboard.modifier_state().serialized;
         object.modifiers(
             SERIAL_COUNTER.next_serial().into(),

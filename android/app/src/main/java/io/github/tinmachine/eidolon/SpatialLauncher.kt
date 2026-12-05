@@ -68,6 +68,10 @@ internal class SpatialLauncher(
     private val live: () -> Boolean,
     private val setupKeyboard: (ComposeView, android.view.Window) -> PanelKeyboardBridge,
     private val handsExtensions: () -> Set<String>,
+    private val wantsResizeHands: () -> Boolean,
+    private val resizeHands: (Scene, WristHandTracking.Pair) -> Unit,
+    private val cancelResizeHands: () -> Unit,
+    private val youtube: (YouTubeLink, Boolean) -> Unit,
 ) : AutoCloseable {
     private val preferences = context.getSharedPreferences("spatial_launcher", Context.MODE_PRIVATE)
     private val shelfAnchor = ShelfAnchor(preferences)
@@ -165,6 +169,7 @@ internal class SpatialLauncher(
                 val now = SystemClock.elapsedRealtime()
                 if (lastInputFrameMs != 0L && now - lastInputFrameMs > 150L) {
                     cancelAppPlacement()
+                    cancelResizeHands()
                     resetWrist()
                     handTapGuide.close()
                     handTapGrip.cancel()
@@ -183,13 +188,14 @@ internal class SpatialLauncher(
                 if (!reportedInputError) android.util.Log.w("EidolonWrist", e.javaClass.simpleName)
                 reportedInputError = true
                 wristStatus.value = "手首の入力を確認できません"
+                cancelResizeHands()
                 handTapGrip.cancel()
                 handTap.reset()
                 runCatching { handTapGuide.close() }
                 runCatching { resetWrist() }
             }
             val searching = actualInput == null && placement.value == null && !movingShelf.value &&
-                !shelfAnchor.busy && !handTap.needsTracking && handTapPanel == null
+                !shelfAnchor.busy && !handTap.needsTracking && handTapPanel == null && !wantsResizeHands()
             handler.postDelayed(this, if (searching) 75L else 25L)
         }
     }
@@ -235,6 +241,7 @@ internal class SpatialLauncher(
                                 }
                             },
                             placeApp = ::beginAppPlacement,
+                            youtube = youtube,
                             launcherControls = { this@SpatialLauncher.Presets() },
                             openConnectionSettings = { NativeSessionHost.openSettings(SettingsRoute.CONNECTIONS) },
                         )
@@ -515,6 +522,7 @@ internal class SpatialLauncher(
             shortcuts.values.forEach { it.entity.setComponent(Visible(true)) }
             handler.post(frame)
         } else {
+            cancelResizeHands()
             shelfAnchor.cancel(scene)
             NativeSessionHost.cancelLauncherPlacement()
             cancelAppPlacement()
@@ -765,6 +773,9 @@ internal class SpatialLauncher(
         val unobstructed = "XR_EXT_hand_tracking_data_source" in extensions
         var handPair = if (canSampleHands && handTap.needsTracking) hands.sample(sdk, unobstructed, contacts = true) else null
         var supportController: Pose? = null
+        fun sampleHands(): WristHandTracking.Pair = handPair ?: traceWrist("Eidolon.wrist.hands") {
+            hands.sample(sdk, "XR_EXT_hand_tracking_data_source" in extensions)
+        }.also { handPair = it }
         val next = selectTrackedWristInput(mode, actualInput) { source ->
             if (source == WristInput.CONTROLLERS) {
                 traceWrist("Eidolon.wrist.controllers") {
@@ -772,13 +783,12 @@ internal class SpatialLauncher(
                     supportController != null && controller(menuSide.opposite.left) != null
                 }
             } else {
-                canSampleHands && traceWrist("Eidolon.wrist.hands") {
-                    val pair = handPair ?: hands.sample(sdk, unobstructed)
-                    handPair = pair
+                canSampleHands && sampleHands().let { pair ->
                     pair.get(menuSide) != null && pair.get(menuSide.opposite)?.aim != null
                 }
             }
         }
+        if (wantsResizeHands() && canSampleHands) resizeHands(sdk, sampleHands())
         if (next != actualInput) {
             if (handleOrigin != null || handDragOrigin != null) cancelAppPlacement()
             resetWrist()
@@ -895,7 +905,9 @@ internal class SpatialLauncher(
                 val from = runCatching { getAbsoluteTransform(sourceOfInput) }.getOrNull() ?: return@post
                 if (!valid(from)) return@post
                 val start = getAbsoluteTransform(item)
-                placementDrag = ViewerPanelPlacement.Drag.start(start.t, viewer()?.t ?: return@post) ?: return@post
+                placementDrag = ViewerPanelPlacement.Drag.start(
+                    start.t, viewer()?.t ?: return@post, ViewerPanelPlacement.DepthScale.CONTROLS
+                ) ?: return@post
                 controllerDrag = sourceOfInput
                 handleOrigin = start
                 controllerOffset = from.inverse() * start
@@ -934,7 +946,9 @@ internal class SpatialLauncher(
             if (item != null && hit?.entity?.id == item.id) {
                 val start = getAbsoluteTransform(item)
                 handDragOrigin = start
-                placementDrag = ViewerPanelPlacement.Drag.start(start.t, view.t) ?: return
+                placementDrag = ViewerPanelPlacement.Drag.start(
+                    start.t, view.t, ViewerPanelPlacement.DepthScale.CONTROLS
+                ) ?: return
                 handDragOffset = aim.inverse() * start
                 WristInputOwnership.handTailUntil = SystemClock.elapsedRealtime() + 100L
             } else {

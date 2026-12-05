@@ -29,7 +29,7 @@ internal object WindowGroupPresentation {
                 val key=WindowGroupWire.key(runtime,window.getJSONObject("target"));check(key.session==session && key.scene==scene)
                 val pose=window.getJSONObject("pose");check(PanelPoseCodec.valid(pose))
                 val size=window.getJSONObject("physical_size");check(size.keys().asSequence().toSet()==setOf("width_m","height_m"))
-                check(listOf("width_m","height_m").all {(size.get(it) as? Number)?.toDouble()?.let {n->n.isFinite() && n in .25..3.0}==true})
+                check(listOf("width_m","height_m").all {(size.get(it) as? Number)?.toDouble()?.let {n->n.isFinite() && n in .25..WindowPhysicalSize.MAX_METERS.toDouble()}==true})
                 val frame=if(window.isNull("required_frame")) null else id(window,"required_frame").toLong()
                 Owned(runtime,key,groupId,revision,phase,flag(group,"source_ready"),JSONObject(pose.toString()),JSONObject(size.toString()),frame,
                     flag(window,"geometry_applied"),flag(window,"front"),flag(window,"input_allowed"))

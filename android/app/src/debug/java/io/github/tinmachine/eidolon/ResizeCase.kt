@@ -46,13 +46,18 @@ object ResizeCase {
                     val resize=window?.optJSONObject("resize"); val sizing=window?.optJSONObject("sizing")
                     val targets=state.getJSONObject("render").getJSONArray("targets");val rendered=if(targets.length()==1) targets.getJSONObject(0) else null
                     fun renderedLatest():Boolean = rendered?.optString("content_frame")?.toLongOrNull()?.let { it>=checkNotNull(window).getString("frame").toLong() }==true
-                    fun applied(w:Int,h:Int):Boolean = resize?.optString("phase")=="applied" && resize.getJSONObject("committed_size").getInt("width")==w && resize.getJSONObject("committed_size").getInt("height")==h &&
+                    fun rasterReady(w:Int,h:Int):Boolean {
+                        val producer = sizing?.optJSONObject("producer_size_px") ?: return false
+                        return rendered != null && rendered.optInt("width")==w && rendered.optInt("height")==h &&
+                            rendered.optLong("frames")>=3 && producer.optInt("width")==w && producer.optInt("height")==h
+                    }
+                    fun applied(w:Int,h:Int):Boolean = rasterReady(w,h) && resize?.optString("phase")=="applied" && resize.getJSONObject("committed_size").getInt("width")==w && resize.getJSONObject("committed_size").getInt("height")==h &&
                         rendered?.optString("content_frame")?.toLongOrNull()?.let { it>=checkNotNull(window).getString("frame").toLong() }==true
                     when(stage) {
                         "ready" -> if(state.getString("state")=="Ready" && focused) {
                             check(state.getJSONObject("transport").getString("state")=="Idle");handle=current;NativeSessionHost.openTerminal();stage="display"
                         }
-                        "display" -> if(focused && rendered?.optString("role")=="windows" && rendered.getLong("frames")>=3 && sizing?.optJSONObject("applied_physical_size_m")!=null && renderedLatest()) {
+                        "display" -> if(focused && rendered?.optString("role")=="windows" && rendered.getLong("frames")>=3 && sizing?.optJSONObject("applied_physical_size_m")!=null && rasterReady(2046,1498) && renderedLatest()) {
                             target=checkNotNull(adapter.currentKey());check(NativeSessionHost.inputTarget(target.toString())!=null)
                             record("before",state);NativeSessionHost.resizeTerminal(800,500);stage="small"
                         }
@@ -65,7 +70,7 @@ object ResizeCase {
                         }
                         "physical" -> if(focused && sizing?.optJSONObject("applied_physical_size_m")?.let { abs(it.getDouble("width_m")-1.44)<1e-4 && abs(it.getDouble("height_m")-1.08)<1e-4 }==true) {
                             check(checkNotNull(app).getLong("configures")==configures && checkNotNull(resize).getLong("configured_serial")==serial)
-                            check(sizing.getJSONObject("producer_size_px").getInt("width")==1024 && sizing.getJSONObject("producer_size_px").getInt("height")==768)
+                            check(rasterReady(1280,720))
                             record("physical",state)
                             val from=Vector3(.3f,1.7f,.2f);val x=(.03*1.44).toFloat();val y=(1.4+.03*1.08).toFloat();val factor=2.3f/1.3f
                             val hit=scene().lineSegmentIntersect(from,Vector3(.3f+(x-.3f)*factor,1.7f+(y-1.7f)*factor,2.5f))

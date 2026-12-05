@@ -23,10 +23,11 @@ class PointerSdkTests(unittest.TestCase):
                           pressed=int(i==8),delivered=0 if i<8 else 1 if i==8 else 2)
             state = dict(state='Ready',activity_visible=True,xr_state='FOCUSED',scene='1',input_resets=1 if i<9 else 2,
                          app=dict(session='1',mode='foot',callback_clock='target-driven',error=None,input=inputs,
-                                  local=dict(uid=4242,executable_sha256='2'*64)),
+                                  local=dict(uid=4242,executable_sha256='2'*64),
+                                  windows=[dict(window='1',life='Mapped',frame='2')]),
                          transport=dict(state='Ready',session='1',credential_requests=1,
                                         app_forward=dict(uid=4343,mode='foot',state='running',error=None)),
-                         render=dict(targets=[dict(key=target.copy(),role='windows',frames=3)]))
+                         render=dict(targets=[dict(key=target.copy(),role='windows',frames=2,content_frame='2')]))
             rows.append(dict(stage=stage,runtime=state))
         points = [dict(expected=uv,uv=uv.copy(),entity='99',world=[(uv[0]-.5)*1.2,1.4+(.5-uv[1])*.9,1.5],
                        hit_point=[(uv[0]-.5)*1.2,1.4+(.5-uv[1])*.9,1.5]) for uv in [[.23,.31],[.73,.61]]]
@@ -66,5 +67,12 @@ class PointerSdkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pointer_result(bad,'a'*32,{},4242,4343,package)
         snapshot['check']['restored']['transport']['pending_cleanup'] = [{}]
+        with self.assertRaises(ValueError):
+            pointer_result(snapshot,'a'*32,{},4242,4343,package)
+
+    def test_drawn_frame_belongs_to_the_current_window(self):
+        snapshot,package = self.fixture()
+        panel = snapshot['check']['cycles'][0]['runtime']['render']['targets'][0]
+        panel['content_frame'] = '1'
         with self.assertRaises(ValueError):
             pointer_result(snapshot,'a'*32,{},4242,4343,package)

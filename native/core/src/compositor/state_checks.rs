@@ -358,7 +358,7 @@ impl Observer {
                     SessionId::new(1).unwrap(),
                     window,
                     LogicalSize {
-                        width: 2049,
+                        width: 6145,
                         height: 32,
                     },
                 ) != Err("INVALID_ARGUMENT")

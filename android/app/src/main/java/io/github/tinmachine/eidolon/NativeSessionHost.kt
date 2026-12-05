@@ -42,7 +42,7 @@ object NativeSessionHost {
     val workloadObservation = mutableStateOf(true)
     val workspaceSummary = mutableStateOf("配置設定を確認中")
     internal data class ThemeUi(val selection: String = "off", val reduced: Boolean = false, val imported: Boolean = false,
-        val loading: Boolean = false, val message: String = "装飾なし", internal val importedHud: HudTheme? = null)
+        val loading: Boolean = false, val message: String = "装飾なし", internal val importedHud: HudTheme? = null, val sakura: SakuraParameters = SakuraParameters(), val motion: List<MotionPreset> = emptyList())
     internal val themeUi = mutableStateOf(ThemeUi())
     internal val summonPreferences = mutableStateOf(SummonPreferences())
     private var summonStorage: android.content.SharedPreferences? = null
@@ -303,7 +303,7 @@ object NativeSessionHost {
     private var refreshShelfAfterAppExit = false
     private var reopenCompanionShelf = false
     private fun hasLinuxCompanion() = linuxSessions.any { it.handle > 0 }
-    private fun capacityFor(primary: JSONObject): LauncherCapacity {
+    private fun capacityFor(primary: JSONObject, skippedWorkspaces: Set<Int> = emptySet()): LauncherCapacity {
         val ubuntuPrimary = selectedProfileId == LinuxConnectionProfile.ID
         val state = primary.optJSONObject("app")?.optString("state")
         val main = if (ubuntuPrimary) {
@@ -317,7 +317,7 @@ object NativeSessionHost {
             (linuxV3Active() || linuxSystemdActive()) && state == "running"
         } else companionLinux.occupiesApp
         return LauncherCapacity.observe(main, !termuxShelf.borrowed && termuxShelf.occupiesApp,
-            ubuntuPrimary, ubuntuNeedsWorkspace, termuxShelf.occupiesApp) { number ->
+            ubuntuPrimary, ubuntuNeedsWorkspace, termuxShelf.occupiesApp, skippedWorkspaces) { number ->
             val linux = linuxSessions[number - 2]
             when {
                 linux.occupiesApp || additionalTermux[number - 2].handle != 0L -> LauncherCapacity.Workspace.APP
@@ -328,10 +328,14 @@ object NativeSessionHost {
         }
     }
 
-    private fun admitLaunch(primary: JSONObject, source: LauncherSource? = null): LauncherCapacity? {
-        val capacity = capacityFor(primary)
+    private fun admitLaunch(
+        primary: JSONObject, source: LauncherSource? = null, skippedWorkspaces: Set<Int> = emptySet(),
+    ): LauncherCapacity? {
+        val capacity = capacityFor(primary, skippedWorkspaces)
         val reason = capacity.refusal(source) ?: return capacity
-        ui.post { launcherPlacementMessage.value = reason }
+        val message = if (skippedWorkspaces.isNotEmpty() && capacity.used < LauncherCapacity.MAX_APPS)
+            "前回の Termux アプリの終了を確認中です。利用できる起動枠がありません。" else reason
+        ui.post { launcherPlacementMessage.value = message }
         return null
     }
     internal fun termuxRuntime(): Long = termuxShelf.handle.takeUnless { it == handle } ?: 0L
@@ -470,12 +474,7 @@ object NativeSessionHost {
             return
         }
         if (source == LauncherSource.TERMUX) productWorker.execute { safely {
-            if (handle == 0L || !runtimeAdmission.open() || !termuxShelf.accepts(state, entry.id)) return@safely
-            val capacity = admitLaunch(snapshot().getJSONObject("runtime"), source) ?: return@safely
-            if (termuxShelf.occupiesApp) {
-                val number = capacity.nextWorkspace ?: return@safely
-                additionalTermux[number - 2].openApp(handle, state, entry.id, currentSceneEpoch(), xrState.get(), activityVisible.get())
-            } else termuxShelf.launch(state, entry.id)
+            launchTermuxShelfApp(handle, state, entry.id)
         } }
         else if (state.systemd) launchSystemdApp(state, entry)
         else if (state.runtime != 0L && state.runtime == companionLinux.handle)
@@ -496,11 +495,29 @@ object NativeSessionHost {
         else if (state.v3) launchRegistered(state.runtime, state.capture, state.session, state.revision, entry.id)
         else launchRegistered(state.session, state.revision, entry.id)
     }
+
+    private fun launchTermuxShelfApp(
+        primary: Long, state: LauncherUi, id: String, skippedWorkspaces: Set<Int> = emptySet(),
+    ) {
+        if (primary == 0L || primary != handle || !runtimeAdmission.open() || !termuxShelf.accepts(state, id)) return
+        val capacity = admitLaunch(snapshot().getJSONObject("runtime"), LauncherSource.TERMUX, skippedWorkspaces) ?: return
+        if (!termuxShelf.occupiesApp) {
+            termuxShelf.launch(state, id)
+            return
+        }
+        val number = capacity.nextWorkspace ?: return
+        additionalTermux[number - 2].openApp(
+            primary, state, id, currentSceneEpoch(), xrState.get(), activityVisible.get(),
+        ) {
+            launchTermuxShelfApp(primary, state, id, skippedWorkspaces + number)
+        }
+    }
     internal fun ownsWorkspaceRuntime(runtime: Long): Boolean =
         runtime > 0 && (runtime == handle || runtime == termuxRuntime() || linuxSessions.any { it.handle == runtime } || additionalTermux.any { it.handle == runtime })
     fun recoverCompanion() { productWorker.execute { linuxSessions.forEach { it.retryRecovery() } } }
     @Volatile private var companionInputTargets = emptyMap<String, InputTarget>()
     private var keyboardOwnerRuntime = 0L // guarded by inputIntents
+    private val droppedPointerMoves = AtomicLong()
     private fun provideLinuxCredential(runtime: Long, capture: LinuxCredentialCapture, event: JSONObject): Int {
         val fields = nativeCredentialEnvelope(runtime)
         val supply = capture.claim(runtime, event.opt("session"), event.opt("request_id"), event.opt("profile_id"), fields)
@@ -2244,6 +2261,10 @@ object NativeSessionHost {
         resetInput()
         WindowControlTicket(runtime,target.toString(),inputIntents.get(),revision,permit)
     }
+    internal fun resizeControlCurrent(ticket: WindowControlTicket): Boolean = inputIntents.serial {
+        runtimeAdmission.open() && ownsWorkspaceRuntime(ticket.runtime) && ticket.intent == inputIntents.get() &&
+            activityVisible.get() && xrState.get() == "FOCUSED" && !editing.get() && !debugSdkLease.blocksProduct()
+    }
     internal fun mousepadAnchorControlCurrent(ticket: WindowControlTicket): Boolean = inputIntents.serial {
         if (!runtimeAdmission.open() || ticket.runtime != handle || ticket.intent != inputIntents.get() ||
             editing.get() || !activityVisible.get() || xrState.get() != "FOCUSED" || debugSdkLease.blocksProduct()
@@ -2279,6 +2300,7 @@ object NativeSessionHost {
     } } } }
     class WindowOperationTicket internal constructor(val control:WindowControlTicket,val source:Long,val kind:String) {
         @Volatile var phase:String=kind;internal set
+        internal var resizeInput: InputIntentSerial.Trial? = null
     }
     data class WindowMoveTicket(val operation:WindowOperationTicket) {
         val control get()=operation.control
@@ -2294,15 +2316,20 @@ object NativeSessionHost {
         if(windowOperation.compareAndSet(null,owner)) WindowMoveTicket(owner).also { RuntimeUiChanges.invalidate() } else null
     }
     fun windowOperationCurrent(ticket:WindowOperationTicket):Boolean = inputIntents.serial {
-        windowOperation.get()===ticket && ownsWorkspaceRuntime(ticket.control.runtime) && ticket.control.intent==inputIntents.get() &&
+        windowOperation.get()===ticket && ownsWorkspaceRuntime(ticket.control.runtime) &&
+            (ticket.resizeInput?.let(inputIntents::current) ?: (ticket.control.intent==inputIntents.get())) &&
             activityVisible.get() && xrState.get()=="FOCUSED" && !editing.get() && panelTextInputs.isEmpty() && !debugSdkLease.blocksProduct()
     }
     fun windowMoveCurrent(ticket:WindowMoveTicket):Boolean=windowOperationCurrent(ticket.operation)
     fun windowMoveSourceOwned(source:Long):Boolean=windowOperation.get()?.let {it.kind=="move" && it.source==source}==true
     private fun movingTarget(target: String, runtime: Long = handle): Boolean {
         val operation = windowOperation.get() ?: return false
-        return operation.phase != "returning" && operation.control.runtime == runtime &&
-            targetIdentity(JSONObject(operation.control.target)) == targetIdentity(JSONObject(target))
+        if (operation.phase == "returning" || operation.control.runtime != runtime) return false
+        val owner = JSONObject(operation.control.target)
+        val candidate = JSONObject(target)
+        return if (operation.kind == "resize") listOf("session", "window", "scene").all {
+            owner.optString(it) == candidate.optString(it)
+        } else targetIdentity(owner) == targetIdentity(candidate)
     }
     fun finishWindowMove(ticket:WindowMoveTicket,restore:Boolean) {
         if(!windowOperation.compareAndSet(ticket.operation,null)) return
@@ -2328,7 +2355,57 @@ object NativeSessionHost {
         if(!windowOperationCurrent(ticket) || phase !in setOf("menu","resizing","recentering","returning","cleanup")) return@serial false
         ticket.phase=phase;true
     }
-    fun finishWindowOperation(ticket:WindowOperationTicket) {windowOperation.compareAndSet(ticket,null)}
+    fun finishWindowOperation(ticket:WindowOperationTicket) = inputIntents.serial {
+        windowOperation.compareAndSet(ticket,null)
+        ticket.resizeInput?.let(inputIntents::release)
+    }
+    internal fun beginTwoHandResize(target: JSONObject, runtime: Long, revision: Long): WindowOperationTicket? =
+        inputIntents.serial {
+            check(Looper.myLooper() == Looper.getMainLooper())
+            if (windowOperation.get() != null || !ownsWorkspaceRuntime(runtime) || revision < 0 ||
+                panelTextInputs.isNotEmpty() || imeRawBlocked.get() || inputTarget(target.toString(), runtime) == null) {
+                return@serial null
+            }
+            val state = runCatching { JSONObject(NativeBridge.nativeUiSnapshot(runtime, false)).getJSONObject("runtime") }
+                .getOrNull() ?: return@serial null
+            val pointer = state.optJSONObject("app")?.optJSONObject("input")?.optJSONObject("pointer")
+            if (pointer?.optInt("pressed", -1) != 0 || state.getJSONObject("render").optLong("theme_revision", -1) != revision) {
+                return@serial null
+            }
+            val trial = inputIntents.capture()
+            val control = WindowControlTicket(runtime, target.toString(), inputIntents.get(), revision)
+            WindowOperationTicket(control, 0L, "resize").also {
+                it.phase = "resizing"
+                it.resizeInput = trial
+                windowOperation.set(it)
+                RuntimeUiChanges.invalidate()
+            }
+        }
+
+    internal fun submitLogicalTwoHandResize(ticket: WindowOperationTicket, size: TwoHandWindowResize.Size): String? =
+        inputIntents.serial {
+            val trial = ticket.resizeInput ?: return@serial null
+            val original = JSONObject(ticket.control.target)
+            if (!inputIntents.seal(trial) ||
+                !inputIntents.expectRetirement(trial, InputRetirement(ticket.control.runtime, targetIdentity(original)))) return@serial null
+            submitTwoHandResize(ticket, "resize_logical", original,
+                JSONObject().put("width", size.width).put("height", size.height).put("restore_on_timeout", true))
+        }
+
+    internal fun submitPhysicalTwoHandResize(ticket: WindowOperationTicket, target: JSONObject, size: WindowPhysicalSize): String? =
+        submitTwoHandResize(ticket, "set_physical_size", target, JSONObject().put("size",
+            JSONObject().put("width_m", size.width.toDouble()).put("height_m", size.height.toDouble())))
+
+    private fun submitTwoHandResize(ticket: WindowOperationTicket, type: String, target: JSONObject, command: JSONObject): String? =
+        inputIntents.serial {
+            if (ticket.kind != "resize" || !windowOperationCurrent(ticket) || imeRawBlocked.get()) return@serial null
+            val original = JSONObject(ticket.control.target)
+            if (listOf("session", "window", "scene").any { original.optString(it) != target.optString(it) }) return@serial null
+            val request = requests.incrementAndGet().toString()
+            command.put("schema", 1).put("type", type).put("request_id", request)
+                .put("target", target)
+            request.takeIf { NativeBridge.nativeCommand(ticket.control.runtime, command.toString()) == NativeBridge.ACCEPTED }
+        }
     fun windowOperationCompletion(request:String):String? {
         val code=windowOperationCompletions[request] ?: return null
         if(code!="pending") windowOperationCompletions.remove(request)
@@ -2503,7 +2580,9 @@ object NativeSessionHost {
             val state = secondarySnapshot(runtime)
             if (state != null && runtime > 0 && state.optString("state") == "Ready" &&
             state.optBoolean("activity_visible") && state.optString("xr_state") == "FOCUSED" &&
-            (runtime == termuxRuntime() || additionalTermux.any { it.handle == runtime } || state.optJSONObject("transport")?.optJSONObject("desktop_v3_transport")?.optBoolean("terminal_observed") == false)) {
+            (runtime == termuxRuntime() || additionalTermux.any { it.handle == runtime } ||
+                UbuntuSystemdLauncher.report(state)?.optString("phase") == "running" ||
+                state.optJSONObject("transport")?.optJSONObject("desktop_v3_transport")?.optBoolean("terminal_observed") == false)) {
             val plans = state.getJSONArray("panels")
             val frames = state.getJSONObject("render").getJSONArray("targets")
             val rendered = List(frames.length()) { frames.getJSONObject(it) }.filter { it.optLong("frames") > 0 }
@@ -2803,7 +2882,8 @@ object NativeSessionHost {
     }
     private fun sendPointerLocked(target: InputTarget, source: Long, uv: List<Double>?, event: JSONObject, request: Long): Boolean {
         if (source<=0 || windowMoveSourceOwned(source) || inputTarget(target.target, target.runtime)!=target) return false
-        if(event.optString("type")=="buttons" && event.optInt("changed") and event.optInt("state") and 1 != 0) {
+        val eventType = event.optString("type")
+        if(eventType=="buttons" && event.optInt("changed") and event.optInt("state") and 1 != 0) {
             inputIntents.incrementAndGet();releasePanelTextFocus()
             if (keyboardOwnerRuntime != target.runtime) {
                 if (keyboardFocus?.runtime?.let(::ownsWorkspaceRuntime) == true) sendWorkspaceReset(checkNotNull(keyboardFocus).runtime)
@@ -2816,6 +2896,10 @@ object NativeSessionHost {
         val code=NativeBridge.nativeCommand(target.runtime,JSONObject().put("schema",1).put("type","pointer")
             .put("request_id",request.toString()).put("target",JSONObject(target.target))
             .put("input_epoch",target.epoch).put("pointer",pointer).toString())
+        if (code == NativeBridge.BUSY && eventType == "move") {
+            droppedPointerMoves.incrementAndGet()
+            return true
+        }
         if (code !in setOf(NativeBridge.ACCEPTED,NativeBridge.INVALID_ARGUMENT)) resetInput()
         return code!=NativeBridge.INVALID_ARGUMENT
     }
@@ -3007,7 +3091,8 @@ object NativeSessionHost {
     /** 一つの要求だけを登録してからenqueueする。BUSYを同条件で再送しない。 */
     fun debugBeginInputResize(trial:DebugInputTrial,target:InputTarget,request:String,width:Int,height:Int):Boolean=inputIntents.serial {
         if(!debugInputCurrent(trial) || trial.resize!=null || target.epoch!=trial.epoch ||
-            debugInputTarget(trial,JSONObject(target.target))!=target || width !in 320..2048 || height !in 200..2048) return@serial false
+            debugInputTarget(trial,JSONObject(target.target))!=target || width !in 320..TwoHandWindowResize.MAX_PIXELS ||
+                height !in 200..TwoHandWindowResize.MAX_PIXELS) return@serial false
         try {
             val key=debugResizeKey(trial.runtime,JSONObject(target.target));val runtime=snapshot().getJSONObject("runtime")
             check(runtime.getString("scene")==key.scene && runtime.getJSONObject("app").getString("session")==key.session &&
@@ -4205,6 +4290,7 @@ object NativeSessionHost {
             .put("editing",editing.get()).put("keyboard_count",keyboardCount.get() ?: JSONObject.NULL)
             .put("focus_window",focusedWindow ?: JSONObject.NULL).put("device",latestMetrics.get().json())
             .put("keyboard_ingress",KeyboardIngress.json())
+            .put("dropped_pointer_moves",droppedPointerMoves.get())
             .put("companion_linux",companionLinux.diagnostics())
             .put("termux_shelf",termuxShelf.diagnostics())
             .put("termux_workspaces", JSONArray(additionalTermux.filter { it.handle > 0 }.map { it.diagnostics() }))
@@ -4229,7 +4315,12 @@ object NativeSessionHost {
                 importedHud = hud?.let(HudTheme::fromNative)
             }
             ThemeUi(if (loading) theme.getString("requested") else theme.getString("selection"),
-                theme.getBoolean("reduced_motion"), theme.getBoolean("imported_available"), loading, message, importedHud)
+                theme.getBoolean("reduced_motion"), theme.getBoolean("imported_available"), loading, message, importedHud,
+                theme.optJSONObject("sakura")?.let {
+                    SakuraParameters(it.getInt("count"), it.getDouble("size_scale").toFloat(), it.getInt("duration_ms"),
+                        it.optDouble("field_width_scale", 1.0).toFloat(), it.optDouble("field_height_scale", 1.0).toFloat(),
+                        MotionDirection.parse(it.optString("direction")) ?: MotionDirection.RIGHT)
+                } ?: SakuraParameters(), MotionTheme.imported(theme.optJSONObject("imported_motion")))
         }
         val background=if(workspace.getString("background")=="passthrough") "現実" else "単色"
         val saveStatus=when { !storage.isNull("error") -> "保存できません（${storage.getString("error")}）";workspace.getBoolean("pending_save")->"保存中";else->"保存済み" }

@@ -229,7 +229,7 @@ pub fn run(layout: KeyboardLayout, stop: Arc<AtomicBool>) -> Report {
         ];
         if client.keymap_format != 1
             || Some(&client.keymap_sha256) != report.keyboard.wire_keymap_sha256.as_ref()
-            || client.repeat != Some((25, 600))
+            || client.repeat != Some((25, 3000))
             || client.enters != [Vec::<u32>::new(), Vec::new()]
             || client.leaves != 2
             || client

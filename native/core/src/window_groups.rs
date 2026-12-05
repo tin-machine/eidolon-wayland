@@ -353,6 +353,7 @@ pub(crate) mod tests {
                 life: WindowLife::Mapped,
                 frame: Some(FrameSeq::new(1).unwrap()),
                 logical_size: Some(LogicalSize::new(640, 360).unwrap()),
+                resize_limit: None,
                 layers: 1,
                 resize: Default::default(),
                 sizing: Sizing::default(),
@@ -364,7 +365,7 @@ pub(crate) mod tests {
                 applied: true,
                 slot: i,
                 error: None,
-                decoration: None,
+                layout: Default::default(),
                 v3_evidence_required: false,
             });
             render.targets.push(eidolon_render::TargetReport {

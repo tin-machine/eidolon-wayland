@@ -527,6 +527,9 @@ impl ProtocolState {
                     Err(shm::CopyError::BadMap) => {
                         self.counters.bad_maps += 1;
                     }
+                    // Keep the preceding frame if another window owns the remaining copy budget.
+                    // Without new content the resize can time out and restore the old configure.
+                    Err(shm::CopyError::ResourceLimit) => {}
                     Err(_) => {
                         surface.post_error(wl_surface::Error::InvalidSize, "SHM buffer rejected")
                     }

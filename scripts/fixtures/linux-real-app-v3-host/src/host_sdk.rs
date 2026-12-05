@@ -268,12 +268,7 @@ impl HostSdkAdapter {
                                 && plan.error.is_none()
                         })
                         .ok_or(Status::Stale)?;
-                    let size = plan
-                        .decoration
-                        .as_ref()
-                        .map(|layout| layout.canvas)
-                        .or_else(|| snapshot.app.as_ref().and_then(|app| app.last_size))
-                        .ok_or(Status::NotReady)?;
+                    let size = plan.layout.surface_size;
                     let status = registry.guarded(self.runtime, |runtime| {
                         runtime.attach_window_surface(
                             target,

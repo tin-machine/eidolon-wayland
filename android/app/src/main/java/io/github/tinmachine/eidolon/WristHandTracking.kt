@@ -7,7 +7,7 @@ import com.meta.spatial.runtime.Scene
 
 /** Reads tracked joints and the system's index pinch in the SDK's LOCAL_FLOOR scene. */
 internal class WristHandTracking : AutoCloseable {
-    data class Hand(val palm: Pose, val aim: Pose?, val pinching: Boolean)
+    data class Hand(val palm: Pose, val aim: Pose?, val pinching: Boolean, val gripping: Boolean)
     data class Pair(
         val left: Hand?,
         val right: Hand?,
@@ -57,7 +57,7 @@ internal class WristHandTracking : AutoCloseable {
         val state = HandAimState(output[offset + 8].toInt())
         if (state.reserved) return null
         val aim = if (state.valid) pose(offset + 9)?.let { toScene * it } else null
-        return Hand(toScene * palm, aim, state.valid && state.indexPinch)
+        return Hand(toScene * palm, aim, state.valid && state.indexPinch, state.valid && state.middlePinch)
     }
 
     private fun tapPose(offset: Int, toScene: Pose): HandTapPose {

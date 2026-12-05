@@ -57,7 +57,7 @@ class WindowGroupPresentationTest {
             {it.put("error","GROUP_OBSERVATION_FAILED")},
             {it.getJSONArray("groups").getJSONObject(0).getJSONArray("windows").getJSONObject(0).put("required_frame",12)},
             {it.getJSONArray("groups").getJSONObject(0).getJSONArray("windows").getJSONObject(0).getJSONObject("pose").getJSONArray("position_m").put(1,20)},
-            {it.getJSONArray("groups").getJSONObject(0).getJSONArray("windows").getJSONObject(0).getJSONObject("physical_size").put("width_m",4)})) {
+            {it.getJSONArray("groups").getJSONObject(0).getJSONArray("windows").getJSONObject(0).getJSONObject("physical_size").put("width_m",10)})) {
             val report=report();change(report);assertEquals(WindowGroupPresentation.Pending,WindowGroupPresentation.select(7,target(),report))
         }
     }

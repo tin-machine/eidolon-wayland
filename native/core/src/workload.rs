@@ -222,6 +222,7 @@ mod tests {
             life: WindowLife::Mapped,
             frame: None,
             logical_size: None,
+            resize_limit: None,
             layers: 1,
             resize: Default::default(),
             sizing: Default::default(),

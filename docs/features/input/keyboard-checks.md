@@ -71,7 +71,7 @@ JISの変換/無変換/半角全角/かな/円/ろも位置として扱い、暗
 
 Smithay 0.7の`KeyboardHandle.input`へ渡す直前だけevdevへ8を足す。
 SmithayのWayland frontendがwire送信時に8を引く。
-seatからkeymap FD、repeat rate25/delay600ms、enter、modifiersを通知し、
+seatからkeymap FD、repeat rate25/delay3000ms、enter、modifiersを通知し、
 Androidのrepeat down/重複down/未知upは二重配送しない。
 同じkeyを二つのdeviceで押した場合は、両方のupを受けるまでglobalなupを出さない。
 

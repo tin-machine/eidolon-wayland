@@ -26,8 +26,8 @@ class FootTests(unittest.TestCase):
             for w in visible:
                 generation='2' if w=='2' else ('6' if w=='3' else ('1' if i==0 else ('4' if i<5 else '8')))
                 key=dict(session='1',window=w,scene='1',generation=generation)
-                state['render']['targets'].append(dict(role='windows',key=key,frames=3,content_frame=str(10+i),width=1024,height=768))
-                state['panels'].append(dict(target=key,action='create',applied=True,error=None,slot=1 if w=='2' else 0))
+                state['render']['targets'].append(dict(role='windows',key=key,frames=3,content_frame=str(10+i),width=1280,height=720))
+                state['panels'].append(dict(target=key,action='create',applied=True,error=None,slot=1 if w=='2' else 0,surface_size=dict(width=1280,height=720)))
                 count=3+i*6
                 pixels[w]=dict(non_uniform_images=1,distinct_images=count,sample_step=4,hashes=[f'{n:064x}' for n in range(count)])
             rows.append(dict(stage=stage,runtime=state,pixels=pixels))
@@ -148,7 +148,9 @@ class FootTests(unittest.TestCase):
             state['app'].update(mode='foot', copies=10)
             state['transport']['app_forward']['mode'] = 'foot'
             target = state['render']['targets'][0]
-            target.update(frames=3, width=1024, height=768)
+            state['app']['windows'][0]['logical_size'] = dict(width=2046, height=1498)
+            state['panels'][0]['surface_size'] = dict(width=2046, height=1498)
+            target.update(frames=3, width=2046, height=1498)
             row['adapter'] = dict(bindings=1, listeners=1, created=2+index, destroyed=1+index)
         result['restored'] = dict(state='Ready', activity_visible=True, xr_state='FOCUSED',
             transport=dict(state='Idle', pending_cleanup=[]),
@@ -163,6 +165,7 @@ class FootTests(unittest.TestCase):
             (['cycles',0,'runtime','xr_state'],'IDLE'),
             (['cycles',0,'runtime','panels',0,'applied'],False),
             (['cycles',1,'adapter','destroyed'],1),
+            (['cycles',0,'runtime','render','targets',0,'width'],1024),
             (['new_handle'],'1'),(['restored','transport','pending_cleanup'],['fixture']),
         ]:
             bad = copy.deepcopy(fixture); current = bad['check']

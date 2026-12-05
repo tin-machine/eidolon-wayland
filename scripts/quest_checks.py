@@ -108,7 +108,7 @@ def keyboard_wire_result(snapshot, nonce, expected, uid, package, *, instrumenta
                 or not isinstance(wire_hash, str) or not re.fullmatch('[0-9a-f]{64}',wire_hash)
                 or client.get('keymap_format') != 1 or client.get('keymap_sha256') != wire_hash
                 or type(client.get('keymap_bytes')) is not int or not 1000 < client['keymap_bytes'] < 1024*1024
-                or client.get('repeat') != [25,600] or client.get('enters') != [[],[]] or client.get('leaves') != 2
+                or client.get('repeat') != [25,3000] or client.get('enters') != [[],[]] or client.get('leaves') != 2
                 or not trace_ok or client.get('error') is not None
                 or not modifiers or modifiers[-1] != [0,0,0,0] or not any(m[0] != 0 for m in modifiers)
                 or 'leave' not in order or order[:order.index('leave')].count('key') != 12
@@ -242,6 +242,7 @@ def resize_result(snapshot, nonce, expected, uid, termux_uid, package):
             or [r.get('stage') for r in rows]!=['before','small','wide','physical','clicked','typed']):
         raise ValueError('resizeの入力先/stage/UIDが不正です')
     def near(a,b): return type(a) in {int,float} and math.isfinite(a) and abs(a-b)<1e-4
+    previous_generation = None
     for i,row in enumerate(rows):
         state=row.get('runtime',{});app=state.get('app',{});transport=state.get('transport',{})
         panels=state.get('render',{}).get('targets',[]);windows=app.get('windows',[])
@@ -249,6 +250,14 @@ def resize_result(snapshot, nonce, expected, uid, termux_uid, package):
         if len(windows)!=1 or len(panels)!=1: raise ValueError('resize対象window/panelが一枚ではありません')
         window=windows[0];sizing=window.get('sizing',{});resize=window.get('resize',{})
         size=dict(width=2046,height=1498) if i==0 else dict(width=800,height=500) if i==1 else dict(width=1280,height=720)
+        key = panels[0].get('key', {})
+        generation = key.get('generation')
+        if (not positive(generation) or any(key.get(k) != target[k] for k in ('session', 'window', 'scene'))
+                or (i == 0 and key != target)
+                or (i in (1, 2) and int(generation) <= previous_generation)
+                or (i > 2 and int(generation) != previous_generation)):
+            raise ValueError('リサイズ時の描画面世代または入力先の窓が不正です')
+        previous_generation = int(generation)
         physical=[1.2,.9] if i<3 else [1.44,1.08]
         if (state.get('state')!='Ready' or state.get('activity_visible') is not True or state.get('xr_state')!='FOCUSED'
                 or state.get('scene')!=target['scene'] or app.get('session')!=target['session'] or app.get('mode')!='foot' or app.get('callback_clock')!='target-driven'
@@ -256,12 +265,12 @@ def resize_result(snapshot, nonce, expected, uid, termux_uid, package):
                 or app.get('local',{}).get('executable_sha256')!=package.get('dependencies',{}).get('waypipe',{}).get('sha256')
                 or transport.get('state')!='Ready' or transport.get('session')!=target['session'] or transport.get('credential_requests')!=1
                 or forward.get('uid')!=termux_uid or forward.get('state')!='running' or forward.get('mode')!='foot' or forward.get('error') is not None
-                or panels[0].get('role')!='windows' or panels[0].get('key')!=target or panels[0].get('frames',0)<3
-                or panels[0].get('width')!=1024 or panels[0].get('height')!=768
+                or panels[0].get('role')!='windows' or panels[0].get('frames',0)<3
+                or any(panels[0].get(k) != v for k,v in size.items())
                 or window.get('window')!=target['window'] or window.get('life')!='Mapped' or window.get('logical_size')!=size or resize.get('committed_size')!=size
                 or resize.get('error') is not None or (i>0 and (resize.get('phase')!='applied' or resize.get('requested_logical_size')!=size
                     or not positive(panels[0].get('content_frame')) or not positive(window.get('frame')) or int(panels[0]['content_frame'])<int(window['frame'])))
-                or sizing.get('producer_size_px')!=dict(width=1024,height=768)
+                or sizing.get('producer_size_px')!=size
                 or any(not isinstance(sizing.get(k),dict) or not near(sizing[k].get(field),v) for k in ['physical_size_m','applied_physical_size_m'] for field,v in zip(['width_m','height_m'],physical))):
             raise ValueError('通常footのconfigure/画像/SDKメートル/実EGL寸法が不正です')
     apps=[r['runtime']['app'] for r in rows]
@@ -345,6 +354,8 @@ def pointer_result(snapshot, nonce, expected, uid, termux_uid, package):
         inputs = app.get('input', {}); pointer = inputs.get('pointer', {})
         panels = state.get('render', {}).get('targets', [])
         forward = transport.get('app_forward', {})
+        mapped = [window for window in app.get('windows', []) if window.get('window') == target['window']
+                  and window.get('life') == 'Mapped']
         grabbed = index in [2,3,4,8]
         unfocused = index in [0,1,9,10]
         if (state.get('state') != 'Ready' or state.get('activity_visible') is not True or state.get('xr_state') != 'FOCUSED'
@@ -353,7 +364,9 @@ def pointer_result(snapshot, nonce, expected, uid, termux_uid, package):
                 or app.get('local', {}).get('uid') != uid or app.get('local', {}).get('executable_sha256') != package.get('dependencies', {}).get('waypipe', {}).get('sha256')
                 or transport.get('state') != 'Ready' or transport.get('session') != target['session'] or transport.get('credential_requests') != credential_base+1
                 or forward.get('uid') != termux_uid or forward.get('mode') != 'foot' or forward.get('state') != 'running' or forward.get('error') is not None
-                or len(panels) != 1 or panels[0].get('key') != target or panels[0].get('role') != 'windows' or panels[0].get('frames',0) < 3
+                or len(panels) != 1 or panels[0].get('key') != target or panels[0].get('role') != 'windows'
+                or panels[0].get('frames',0) < 1 or len(mapped) != 1 or not positive(panels[0].get('content_frame'))
+                or panels[0]['content_frame'] != mapped[0].get('frame')
                 or pointer.get('ready') is not True or pointer.get('pressed') != int(grabbed)
                 or pointer.get('capture_window') != (target['window'] if grabbed else None)
                 or pointer.get('capture_surface') != (capture if grabbed else None)
@@ -509,6 +522,14 @@ def ray_result(snapshot, nonce, expected):
     return True
 
 
+def sdk_raster_size(canvas):
+    if not isinstance(canvas, dict) or any(type(canvas.get(axis)) is not int or not 1 <= canvas[axis] <= 6144
+                                           for axis in ('width', 'height')):
+        raise ValueError('描画元の論理寸法が不正です')
+    divisor = max(2048, canvas['width'], canvas['height'])
+    return {axis: max(32, (canvas[axis] * 2048 + divisor // 2) // divisor) for axis in ('width', 'height')}
+
+
 def foot_sdk_result(snapshot, nonce, expected, apk_uid, termux_uid, package):
     if snapshot.get('schema') != 1 or snapshot.get('build_info') != expected:
         return False
@@ -551,13 +572,16 @@ def foot_sdk_result(snapshot, nonce, expected, apk_uid, termux_uid, package):
                 or forward.get('mode') != 'foot' or forward.get('state') != 'running' or forward.get('uid') != termux_uid or forward.get('error') is not None
                 or forward.get('tools',{}).get('foot') != dict(version='1.28.0')
                 or render.get('mode') != 'windows' or render.get('error') is not None or render.get('contexts') != 1 or render.get('paused') is not False
-                or targets[0].get('role') != 'windows' or targets[0].get('frames',0) < 3 or targets[0].get('width') != 1024 or targets[0].get('height') != 768
+                or targets[0].get('role') != 'windows' or targets[0].get('frames',0) < 3
                 or len(windows) != 1 or windows[0].get('window') != key['window'] or windows[0].get('life') != 'Mapped'
                 or not isinstance(targets[0].get('content_frame'),str) or not re.fullmatch(r'[1-9][0-9]*', targets[0]['content_frame'])
                 or len(plans) != 1 or plans[0].get('action') != 'create' or plans[0].get('target') != key
                 or plans[0].get('applied') is not True or plans[0].get('error') is not None
                 or adapter.get('bindings') != 1 or adapter.get('listeners') != 1):
             raise ValueError('通常SDKでの実foot/実可視性/適用済みの証明が不正です')
+        raster = sdk_raster_size((plans[0].get('decoration') or {}).get('canvas', windows[0].get('logical_size')))
+        if plans[0].get('surface_size') != raster or any(targets[0].get(k) != v for k,v in raster.items()):
+            raise ValueError('foot の描画面が論理寸法に追従していません')
         if previous_adapter and (adapter.get('created',0) <= previous_adapter.get('created',0) or adapter.get('destroyed',0) <= previous_adapter.get('destroyed',0)):
             raise ValueError('旧SDK Entityの回収がありません')
         previous, first_key, previous_adapter = int(key['generation']), key, adapter
@@ -1552,16 +1576,17 @@ def two_windows_result(snapshot, nonce, expected, apk_uid, termux_uid, package, 
             key=target.get('key',{}); window=key.get('window'); pixels=row.get('pixels',{}).get(window,{})
             plan=next((p for p in runtime.get('panels',[]) if p.get('target')==key),{})
             layout=plan.get('decoration') or {}
-            canvas=layout.get('canvas', {}) if themed else dict(width=1024,height=768)
+            canvas=layout.get('canvas', {}) if themed else windows[window].get('logical_size')
+            raster=sdk_raster_size(canvas)
             if (key.get('session')!=session or key.get('scene')!='1' or target.get('role')!='windows' or target.get('frames',0)<3
-                    or target.get('content_frame')!=windows[window].get('frame') or target.get('width')!=canvas.get('width') or target.get('height')!=canvas.get('height')
+                    or target.get('content_frame')!=windows[window].get('frame') or plan.get('surface_size')!=raster or any(target.get(k)!=v for k,v in raster.items())
                     or plan.get('action')!='create' or plan.get('applied') is not True or plan.get('error') is not None or plan.get('slot') not in (0,1)
                     or pixels.get('non_uniform_images',0)<1 or pixels.get('distinct_images',0)<3 or pixels.get('sample_step')!=4
                     or len(set(pixels.get('hashes',[])))!=pixels.get('distinct_images')):
                 raise ValueError('二枚の世代・SDK適用ack・実pixel/present証明が不正です')
             if themed:
                 logical_size=windows[window].get('logical_size')
-                size=max(1280, min(2048,max(logical_size['width'],logical_size['height']+32)))
+                size=max(1280, min(6144,max(logical_size['width'],logical_size['height']+32)))
                 expected_origin=[(size-logical_size['width'])//2,(size-logical_size['height'])//2]
                 timing=target.get('frame_timing',{})
                 if (layout.get('content')!=logical_size or canvas!=dict(width=size,height=size)

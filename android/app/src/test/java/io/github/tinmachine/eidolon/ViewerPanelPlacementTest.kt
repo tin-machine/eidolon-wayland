@@ -16,18 +16,25 @@ class ViewerPanelPlacementTest {
         assertEquals(delta.z / distance, 1 - 2 * (q.x * q.x + q.y * q.y), .00001f)
     }
 
-    @Test fun angledWindowUsesItsOwnDepthAxisAndTheCurrentEyeForFacing() {
+    @Test fun angledWindowScalesEitherDepthDirectionAndUsesTheCurrentEyeForFacing() {
         val eye = Vector3(1f, 2f, 3f)
         val start = Vector3(4f, 2f, 7f) // radial unit vector (0.6, 0, 0.8)
-        val drag = requireNotNull(ViewerPanelPlacement.Drag.start(start, eye))
+        val drag = requireNotNull(ViewerPanelPlacement.Drag.start(start, eye, ViewerPanelPlacement.DepthScale.WINDOW))
         val movedEye = Vector3(1f, 1.7f, 2.8f)
         val raw = Vector3(4.14f, 2.25f, 7.02f) // 10 cm outward and 10 cm to the side
         val panel = requireNotNull(drag.pose(raw, movedEye))
-        assertEquals(4.38f, panel.t.x, .00001f)
+        assertEquals(4.68f, panel.t.x, .00001f)
         assertEquals(2.25f, panel.t.y, .00001f)
-        assertEquals(7.34f, panel.t.z, .00001f)
+        assertEquals(7.74f, panel.t.z, .00001f)
         faces(movedEye, panel)
-        for (position in listOf(start, Vector3(3.94f, 2f, 6.92f), Vector3(4.08f, 2.3f, 6.94f))) {
+
+        val pulled = requireNotNull(drag.pose(Vector3(3.94f, 2f, 6.92f), eye))
+        assertEquals(3.4f, pulled.t.x, .00001f)
+        assertEquals(2f, pulled.t.y, .00001f)
+        assertEquals(6.2f, pulled.t.z, .00001f)
+        faces(eye, pulled)
+
+        for (position in listOf(start, Vector3(4.08f, 2.3f, 6.94f))) {
             val next = requireNotNull(drag.pose(position, eye))
             assertEquals(position.x, next.t.x, .00001f)
             assertEquals(position.y, next.t.y, .00001f)
@@ -36,11 +43,19 @@ class ViewerPanelPlacementTest {
         }
     }
 
+    @Test fun controlsApplyTheirOriginalDepthMultipliers() {
+        val eye = Vector3(0f, 1f, 0f)
+        val start = Vector3(0f, 1f, 2f)
+        val drag = requireNotNull(ViewerPanelPlacement.Drag.start(start, eye, ViewerPanelPlacement.DepthScale.CONTROLS))
+        assertEquals(2.5f, requireNotNull(drag.pose(Vector3(0f, 1f, 2.1f), eye)).t.z, .00001f)
+        assertEquals(1.9f, requireNotNull(drag.pose(Vector3(0f, 1f, 1.9f), eye)).t.z, .00001f)
+    }
+
     @Test fun aboveAndBelowTheEyeAreValidButCoincidentOrNonfinitePositionsAreNot() {
         val eye = Vector3(0f, 1.5f, 0f)
         for (y in listOf(0f, 3f)) faces(eye, requireNotNull(ViewerPanelPlacement.facing(eye, Vector3(0f, y, 0f))))
         assertNull(ViewerPanelPlacement.facing(eye, eye))
-        assertNull(ViewerPanelPlacement.Drag.start(eye, eye))
+        assertNull(ViewerPanelPlacement.Drag.start(eye, eye, ViewerPanelPlacement.DepthScale.WINDOW))
         assertNull(ViewerPanelPlacement.facing(eye, Vector3(Float.NaN, 1f, 2f)))
     }
 }

@@ -17,13 +17,13 @@ class ResizeSdkTests(unittest.TestCase):
             physical=dict(width_m=1.2,height_m=.9) if i<3 else dict(width_m=1.44,height_m=1.08)
             window=dict(window='1',life='Mapped',logical_size=size,frame=str(i+1),
                         resize=dict(committed_size=size,requested_logical_size=None if i==0 else size,phase='idle' if i==0 else 'applied',error=None,configured_serial=None if i==0 else 10 if i==1 else 11),
-                        sizing=dict(physical_size_m=physical,applied_physical_size_m=physical.copy(),producer_size_px=dict(width=1024,height=768)))
+                        sizing=dict(physical_size_m=physical,applied_physical_size_m=physical.copy(),producer_size_px=size.copy()))
             inputs=dict(keyboard=True,layout='us',include_paths=0,keymap_sha256='1'*64,focus_window='1' if i>=4 else None,
                         delivered=4 if i==5 else 0,pressed=0,pointer=dict(buttons=2 if i>=4 else 0,pressed=0))
             app=dict(session='1',mode='foot',callback_clock='target-driven',error=None,input=inputs,windows=[window],copies=i+1,configures=[1,2,4,4,5,5][i],local=dict(uid=4242,executable_sha256='2'*64))
             state=dict(state='Ready',activity_visible=True,xr_state='FOCUSED',scene='1',app=app,
                        transport=dict(state='Ready',session='1',credential_requests=1,app_forward=dict(uid=4343,state='running',mode='foot',error=None)),
-                       render=dict(targets=[dict(role='windows',key=target.copy(),frames=3,width=1024,height=768,content_frame=str(i+1))]))
+                       render=dict(targets=[dict(role='windows',key=dict(target,generation=str(min(i+1,3))),frames=3,**size,content_frame=str(i+1))]))
             rows.append(dict(stage=stage,runtime=state))
         result=dict(case='resize',nonce='a'*32,result='pass',consumer='SDK',product_host_path=True,synthetic_input=True,
                     synthetic_visibility=False,physical_input_verified=False,text_verified=False,source_destroyed=True,
@@ -35,7 +35,7 @@ class ResizeSdkTests(unittest.TestCase):
     def test_old_image_ack_only_and_meter_pixel_confusion_are_rejected(self):
         snapshot,package=self.fixture();self.assertTrue(resize_result(snapshot,'a'*32,{},4242,4343,package))
         for section,field,value in [('resize','phase','awaiting_commit'),('resize','committed_size',dict(width=1024,height=768)),
-                ('sizing','producer_size_px',dict(width=1280,height=720)),('sizing','applied_physical_size_m',dict(width_m=1.2,height_m=.9))]:
+                ('sizing','producer_size_px',dict(width=1024,height=768)),('sizing','applied_physical_size_m',dict(width_m=1.2,height_m=.9))]:
             bad=copy.deepcopy(snapshot);bad['check']['cycles'][3]['runtime']['app']['windows'][0][section][field]=value
             with self.subTest(field=field),self.assertRaises(ValueError):resize_result(bad,'a'*32,{},4242,4343,package)
         for i,field,value in [(3,'configures',5),(5,'copies',5)]:
@@ -44,6 +44,9 @@ class ResizeSdkTests(unittest.TestCase):
         bad=copy.deepcopy(snapshot)
         bad['check']['cycles'][5]['runtime']['render']['targets'][0]['content_frame']='4'
         with self.assertRaises(ValueError):resize_result(bad,'a'*32,{},4242,4343,package)
+        for i,generation in [(1,'1'),(3,'4')]:
+            bad=copy.deepcopy(snapshot);bad['check']['cycles'][i]['runtime']['render']['targets'][0]['key']['generation']=generation
+            with self.assertRaises(ValueError):resize_result(bad,'a'*32,{},4242,4343,package)
         snapshot['check']['cycles'][1]['runtime']['render']['targets'][0]['content_frame']='1'
         with self.assertRaises(ValueError):resize_result(snapshot,'a'*32,{},4242,4343,package)
 

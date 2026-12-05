@@ -15,6 +15,7 @@ internal fun ControlPanel(
     openTermux: () -> Unit,
     mouseEnabled: Boolean,
     toggleMouse: () -> Unit,
+    youtube: (YouTubeLink, Boolean) -> Unit,
     launcherControls: @Composable () -> Unit = {},
     anchorControls: @Composable (restoring: Boolean) -> Unit,
 ) {
@@ -28,6 +29,7 @@ internal fun ControlPanel(
             LauncherSettings(
                 Modifier.fillMaxSize(),
                 launcherControls = launcherControls,
+                youtube = youtube,
                 openConnectionSettings = {
                     NativeSessionHost.openSettings(SettingsRoute.CONNECTIONS)
                 },

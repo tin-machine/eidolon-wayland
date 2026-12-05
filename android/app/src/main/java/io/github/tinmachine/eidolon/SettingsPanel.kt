@@ -76,6 +76,9 @@ internal fun SettingsSection(
     allowTermux: () -> Unit,
     termuxServiceControls: @Composable () -> Unit,
     hud: QuestStatusHud,
+    motion: WindowMotionSettings,
+    playMotionPreview: (WindowMotionPlayback) -> Unit,
+    cancelMotionPreview: () -> Unit,
     mouseControls: @Composable () -> Unit,
     closeSettings: () -> Unit,
     launcherControls: @Composable () -> Unit,
@@ -91,6 +94,8 @@ internal fun SettingsSection(
         }
         SettingsRoute.APPEARANCE -> {
             val theme = NativeSessionHost.themeUi.value
+            DisposableEffect(Unit) { onDispose(cancelMotionPreview) }
+            WindowMotionControls(motion, theme, playMotionPreview)
             Text(theme.message, color=Color.White)
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 Button(onClick={NativeSessionHost.setTheme("off")}) { Text("装飾なし") }
@@ -158,8 +163,8 @@ internal fun SettingsSection(
                     Button(onClick={NativeSessionHost.nudgePose(y=-.1)}) { Text("下") }
                 }
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    Button(onClick={NativeSessionHost.nudgePose(z=-.1)}) { Text("手前") }
-                    Button(onClick={NativeSessionHost.nudgePose(z=.1)}) { Text("奥") }
+                    Button(onClick={NativeSessionHost.nudgePose(z=-.3)}) { Text("手前") }
+                    Button(onClick={NativeSessionHost.nudgePose(z=.3)}) { Text("奥") }
                     Button(onClick={NativeSessionHost.nudgePose(yaw=-15.0)}) { Text("角度 −15°") }
                     Button(onClick={NativeSessionHost.nudgePose(yaw=15.0)}) { Text("角度 +15°") }
                 }
@@ -204,10 +209,15 @@ internal fun SettingsSection(
             }
         }
         SettingsRoute.DIAGNOSTICS -> {
+            DisposableEffect(hud) {
+                hud.setDiagnosticsActive(true)
+                onDispose { hud.setDiagnosticsActive(false) }
+            }
             val device = NativeSessionHost.deviceMetrics.value
             var clicks by remember { mutableIntStateOf(0) }
             Text(device.summary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
             Text(device.processCpuSummary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
+            Text(hud.diagnosticGpu.value, color=Color.White, style=MaterialTheme.typography.bodySmall)
             Text(device.processPssSummary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
             Text(device.thermalSummary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
             Text(device.dataFilesystemSummary(),color=Color.White,style=MaterialTheme.typography.bodySmall)

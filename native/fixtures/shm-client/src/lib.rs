@@ -241,7 +241,7 @@ pub fn run_with_app_id_mutation(
     ftruncate(&fd, (WIDTH * HEIGHT * 4) as i64).map_err(|_| "MEMFD_SIZE")?;
     let file = File::from(fd);
     if mode == Mode::OversizedPool {
-        let _ = shm.create_pool(file.as_fd(), 64 * 1024 * 1024 + 1, &qh, ());
+        let _ = shm.create_pool(file.as_fd(), 320 * 1024 * 1024 + 1, &qh, ());
     } else if mode == Mode::PoolLimit {
         let mut buffers = vec![];
         // 保持中bufferのleaseで16poolを使い切り、17件目のwire拒否を要求する。
@@ -270,7 +270,7 @@ pub fn run_with_app_id_mutation(
                 | Mode::InvalidFormat
         ) {
             let (width, height, stride, offset, format) = match mode {
-                Mode::InvalidDimensions => (2065, 1, 8260, 0, wl_shm::Format::Argb8888),
+                Mode::InvalidDimensions => (6145, 1, 24580, 0, wl_shm::Format::Argb8888),
                 Mode::InvalidStride => (WIDTH, HEIGHT, WIDTH * 4 - 1, 0, wl_shm::Format::Argb8888),
                 Mode::InvalidOffset => (WIDTH, HEIGHT, WIDTH * 4, 4, wl_shm::Format::Argb8888),
                 Mode::InvalidFormat => (WIDTH, HEIGHT, WIDTH * 4, 0, wl_shm::Format::Rgb565),

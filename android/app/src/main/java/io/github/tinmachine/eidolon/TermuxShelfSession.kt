@@ -41,7 +41,10 @@ internal class TermuxShelfSession(
     private fun update(value: LauncherUi) {
         if (view != value) { view = value; publish(value) }
     }
-    private var queuedApp: Pair<String, String>? = null
+    private data class QueuedApp(val id: String, val revision: String, val tryAnotherWorkspace: () -> Unit)
+
+    private var queuedApp: QueuedApp? = null
+    private var retryAfterRetirement: (() -> Unit)? = null
     private var presentedApp = false
     private var stoppingApp = false
     val occupiesApp get() = handle != 0L && (slot > 0 || stoppingApp || presentedApp || launchRequest != null ||
@@ -49,13 +52,17 @@ internal class TermuxShelfSession(
     val recovering get() = handle != 0L && !borrowed && (stoppingApp || LauncherCapacity.recoveryPending(snapshot))
     val canOpenForIme get() = !stopping && !retiring && !recovering && helper == null &&
         !wantMenu && request == null && launchRequest == null
-    fun accepts(expected: LauncherUi, id: String) = expected.runtime == handle && expected.session == view.session &&
+    fun accepts(expected: LauncherUi, id: String) = !stopping && !retiring &&
+        expected.runtime == handle && expected.session == view.session &&
         expected.revision == view.revision && view.connected && !view.busy && !view.menuRefreshFailed && view.entries.any { it.id == id && it.available }
-    fun openApp(primary: Long, expected: LauncherUi, id: String, scene: Long, xr: String, visible: Boolean) {
+    fun openApp(
+        primary: Long, expected: LauncherUi, id: String, scene: Long, xr: String, visible: Boolean,
+        tryAnotherWorkspace: () -> Unit,
+    ) {
         if (handle != 0L) return
         open(primary, false, expected.path, scene, xr, visible)
         if (handle != 0L) {
-            queuedApp = id to expected.revision
+            queuedApp = QueuedApp(id, expected.revision, tryAnotherWorkspace)
             val entry = expected.entries.first { it.id == id }
             attempt = failures.begin(launcherAppKey(LauncherSource.TERMUX, expected, entry))
         }
@@ -134,6 +141,8 @@ internal class TermuxShelfSession(
     }
     fun stop() {
         if (handle == 0L) return
+        queuedApp = null
+        retryAfterRetirement = null
         helper?.let(TermuxStarter::cancel)
         helper = null
         endObservation()
@@ -173,8 +182,10 @@ internal class TermuxShelfSession(
         snapshot = state
         if (retiring) {
             if (NativeBridge.nativeDestroy(owner) == NativeBridge.ACCEPTED) {
+                val retry = retryAfterRetirement
                 clear()
                 NativeSessionHost.clearImeForRetiredRuntime(owner)
+                retry?.invoke()
             }
             return
         }
@@ -292,10 +303,13 @@ internal class TermuxShelfSession(
                 }
             }
         }
-        queuedApp?.takeIf { view.connected && !view.busy && !wantMenu && request == null }?.let { (id, revision) ->
+        queuedApp?.takeIf { view.connected && !view.busy && !wantMenu && request == null }?.let { (id, revision, retry) ->
             queuedApp = null
-            if (pending) fail("この起動枠は前回の Termux アプリの終了記録を確認中です")
-            else if (revision != view.revision || !accepts(view, id)) fail("Termux の一覧が変わりました。更新してください")
+            if (pending) {
+                // Keep the old journal. Retry only after this runtime releases its capacity.
+                stop()
+                retryAfterRetirement = retry
+            } else if (revision != view.revision || !accepts(view, id)) fail("Termux の一覧が変わりました。更新してください")
             else launch(view, id)
         }
         if (launchRequest != null) {
@@ -323,6 +337,7 @@ internal class TermuxShelfSession(
 
     private fun clear() {
         endObservation()
+        retryAfterRetirement = null
         queuedApp = null; presentedApp = false; launchRequest = null; wantMenu = false; request = null
         handle = 0; stoppingApp = false; borrowed = false; snapshot = null; retiring = false; stopping = false
         connectSent = null; update(LauncherUi(message = "Termux は未接続です"))
