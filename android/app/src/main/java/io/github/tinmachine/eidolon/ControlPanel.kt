@@ -1,8 +1,6 @@
 package io.github.tinmachine.eidolon
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -10,36 +8,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import android.os.Build
-import android.util.Log
 
 @Composable
 internal fun ControlPanel(
-    chooseTheme: () -> Unit,
     allowTermux: () -> Unit,
     openTermux: () -> Unit,
-    termuxServiceControls: @Composable () -> Unit,
     mouseEnabled: Boolean,
     toggleMouse: () -> Unit,
-    hudEnabled: () -> Boolean,
-    toggleHud: () -> Unit,
-    recenterHud: () -> Unit,
-    hudRotation: () -> Boolean,
-    toggleHudRotation: () -> Unit,
-    hudPreset: HudPreset,
-    selectHudPreset: (HudPreset) -> Unit,
     launcherControls: @Composable () -> Unit = {},
-    openDetailsRequest: Int = 0,
     anchorControls: @Composable (restoring: Boolean) -> Unit,
 ) {
-    var clicks by remember { mutableIntStateOf(0) }
-    var details by remember { mutableStateOf(false) }
-    LaunchedEffect(openDetailsRequest) {
-        if (openDetailsRequest != 0) {
-            NativeSessionHost.launcherExpanded.value = false
-            details = true
-        }
-    }
     val input=NativeSessionHost.inputStatus.value
     val device=NativeSessionHost.deviceMetrics.value
     val linux=NativeSessionHost.selectedConnection.value==LinuxConnectionProfile.ID
@@ -51,8 +29,7 @@ internal fun ControlPanel(
                 Modifier.fillMaxSize(),
                 launcherControls = launcherControls,
                 openConnectionSettings = {
-                    NativeSessionHost.launcherExpanded.value = false
-                    details = true
+                    NativeSessionHost.openSettings(SettingsRoute.CONNECTIONS)
                 },
             )
             return@Column
@@ -79,9 +56,7 @@ internal fun ControlPanel(
                 onClick={TerminalImeController.toggle()}) {
                 Text(if(TerminalImeController.activeState.value) "IME入力を終了 · ${ImeShortcut.LABEL}" else "IME入力 · ${ImeShortcut.LABEL}")
             }
-            Button(onClick=toggleMouse) {
-                Text(if (mouseEnabled) "マウス ON · Ctrl+Alt+M" else "マウス OFF · Ctrl+Alt+M")
-            }
+            MouseToggle(mouseEnabled, toggleMouse)
         }
         if(!linux && NativeSessionHost.termuxHelp.value) Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
             Button(onClick=allowTermux) {Text("Termux連携を許可")}
@@ -93,142 +68,19 @@ internal fun ControlPanel(
             }
         }
         anchorControls(true)
-        if(!details) {
-            Text(device.summary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
-            Text(device.networkSummary(),color=Color.White,style=MaterialTheme.typography.bodySmall,maxLines=2,
-                overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-            Text("接続先: ${NativeSessionHost.connectionTarget.value} · ${NativeSessionHost.connectionSummary.value}",color=Color.White,style=MaterialTheme.typography.bodySmall,maxLines=2)
-            if(linux) Text(if(launcher.v3) "Linuxアプリ · 切断や通信が途絶えると未保存の作業も終了します"
-                else "固定GTKデモ · 切断・lease失効で未保存の作業も終了します",color=Color(0xFFFFD59E),style=MaterialTheme.typography.bodySmall)
-        }
-        Button(onClick={details=!details}) {Text(if(details) "設定と詳細を閉じる" else "設定と詳細")}
-        if(details) Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
-            verticalArrangement=Arrangement.spacedBy(12.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-            Text(device.summary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
-            Text(device.processCpuSummary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
-            Text(device.processPssSummary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
-            Text(device.thermalSummary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
-            Text(device.dataFilesystemSummary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
-            Text(device.networkSummary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
-            Text("接続先: ${NativeSessionHost.connectionTarget.value} · ${NativeSessionHost.connectionSummary.value}",color=Color.White,style=MaterialTheme.typography.bodySmall)
-            Text("Runtime: ${NativeSessionHost.summary.value}",color=Color.White)
-            Text(NativeSessionHost.credentialSummary.value,color=Color.White)
-            ConnectionSettings()
-            WorkingSetControls()
-            if(!linux) Button(onClick=allowTermux) {Text("Termux連携を許可")}
-            termuxServiceControls()
-            for (window in NativeSessionHost.windowChoices.value) {
-                Text("ウィンドウ ${window.window} · 初期枠: ${WindowBudget.position(window.slot)}",color=Color.White)
-                if(window.ambiguous) Text("同じアプリを複数開いているため、配置は今回の接続中に保持します",color=Color.White)
-                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    Button(onClick={NativeSessionHost.selectWindow(window)}) { Text("配置の対象にする") }
-                    Button(onClick={NativeSessionHost.focusTerminal(window)}) { Text("ここへ入力") }
-                    Button(onClick={NativeSessionHost.closeWindow(window)}) { Text("閉じる") }
-                }
-            }
-            Text(NativeSessionHost.workspaceSummary.value,color=Color.White)
-            val observing = NativeSessionHost.workloadObservation.value
-            Button(onClick={NativeSessionHost.setWorkloadObservation(!observing)}) {
-                Text(if(observing) "負荷の計測を停止" else "負荷の計測を再開")
-            }
-            val theme = NativeSessionHost.themeUi.value
-            Text(theme.message, color=Color.White)
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                Button(onClick={NativeSessionHost.setTheme("off")}) { Text("装飾なし") }
-                Button(onClick={NativeSessionHost.setTheme("builtin")}) { Text("Cyan Orbit") }
-                Button(enabled=theme.imported,onClick={NativeSessionHost.setTheme("imported")}) { Text("読み込んだテーマ") }
-            }
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                Button(onClick={chooseTheme()}) { Text("テーマZIPを読み込む") }
-                Button(enabled=!theme.loading,onClick={NativeSessionHost.setTheme(theme.selection,!theme.reduced)}) {
-                    Text(if(theme.reduced) "アニメーションを有効に" else "動きを抑える")
-                }
-            }
-            val summon = NativeSessionHost.summonPreferences.value
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp), verticalAlignment=Alignment.CenterVertically) {
-                Text("呼び寄せ距離 ${summon.distanceCm} cm", color=Color.White)
-                val closer = summon.copy(distanceCm = summon.distanceCm - 5)
-                val farther = summon.copy(distanceCm = summon.distanceCm + 5)
-                TextButton(enabled = closer.valid, onClick = { NativeSessionHost.setSummonPreferences(closer) }) { Text("近く") }
-                TextButton(enabled = farther.valid, onClick = { NativeSessionHost.setSummonPreferences(farther) }) { Text("遠く") }
-            }
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp), verticalAlignment=Alignment.CenterVertically) {
-                Text("目線より ${summon.belowEyeCm} cm 下", color=Color.White)
-                val higher = summon.copy(belowEyeCm = summon.belowEyeCm - 2)
-                val lower = summon.copy(belowEyeCm = summon.belowEyeCm + 2)
-                TextButton(enabled = higher.valid, onClick = { NativeSessionHost.setSummonPreferences(higher) }) { Text("上へ") }
-                TextButton(enabled = lower.valid, onClick = { NativeSessionHost.setSummonPreferences(lower) }) { Text("下へ") }
-            }
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                Button(onClick={NativeSessionHost.setBackground("passthrough")}) { Text("現実を背景に") }
-                Button(onClick={NativeSessionHost.setBackground("virtual")}) { Text("単色の背景に") }
-            }
-            InputShortcutSettings()
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                Button(onClick={NativeSessionHost.setKeyboardLayout("us")}) { Text("US配列") }
-                Button(onClick={NativeSessionHost.setKeyboardLayout("jis")}) { Text("JIS配列") }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = toggleHud) { Text(if (hudEnabled()) "HUD を非表示" else "HUD を表示") }
-                if (hudEnabled()) Button(onClick = recenterHud) { Text("HUD を置き直す") }
-            }
-            if (hudEnabled()) {
-                var chooseHud by remember { mutableStateOf(false) }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { chooseHud = !chooseHud }) { Text(hudPreset.label) }
-                    Button(onClick = toggleHudRotation) {
-                        Text(if (hudRotation()) "警告の動きを停止" else "警告の動きを有効に")
-                    }
-                }
-                if (chooseHud) Column {
-                    HudPreset.entries.filter { it != HudPreset.IMPORTED || theme.importedHud != null }.forEach { preset ->
-                        TextButton(enabled = preset != hudPreset, onClick = {
-                            selectHudPreset(preset)
-                            chooseHud = false
-                        }) { Text(preset.label) }
-                    }
-                }
-            }
-            Button(enabled=NativeSessionHost.layoutAvailable.value,onClick={if(NativeSessionHost.layoutEditing.value) NativeSessionHost.finishLayoutEditing() else NativeSessionHost.setLayoutEditing(true)}) {
-                Text(if(NativeSessionHost.layoutEditing.value) "配置を確定して入力へ戻る" else "配置を編集")
-            }
-            if(NativeSessionHost.layoutEditing.value) {
-                Text("グリップで移動できます。ボタンは選択したパネルに適用します。",color=Color.White)
-                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    Button(onClick={NativeSessionHost.nudgePose(x=-.1)}) { Text("左") }
-                    Button(onClick={NativeSessionHost.nudgePose(x=.1)}) { Text("右") }
-                    Button(onClick={NativeSessionHost.nudgePose(y=.1)}) { Text("上") }
-                    Button(onClick={NativeSessionHost.nudgePose(y=-.1)}) { Text("下") }
-                }
-                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    Button(onClick={NativeSessionHost.nudgePose(z=-.1)}) { Text("手前") }
-                    Button(onClick={NativeSessionHost.nudgePose(z=.1)}) { Text("奥") }
-                    Button(onClick={NativeSessionHost.nudgePose(yaw=-15.0)}) { Text("角度 −15°") }
-                    Button(onClick={NativeSessionHost.nudgePose(yaw=15.0)}) { Text("角度 +15°") }
-                }
-            }
-            anchorControls(false)
-            Text(NativeSessionHost.layoutSummary.value,color=Color.White)
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                Button(enabled=NativeSessionHost.layoutAvailable.value,onClick={NativeSessionHost.resizeTerminal(800,600)}) { Text("800×600") }
-                Button(enabled=NativeSessionHost.layoutAvailable.value,onClick={NativeSessionHost.resizeTerminal(1024,768)}) { Text("1024×768") }
-                Button(enabled=NativeSessionHost.layoutAvailable.value,onClick={NativeSessionHost.resizeTerminal(1280,720)}) { Text("1280×720") }
-            }
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                Button(enabled=NativeSessionHost.layoutAvailable.value,onClick={NativeSessionHost.setPhysicalSize(.96,.72)}) { Text("小さく表示") }
-                Button(enabled=NativeSessionHost.layoutAvailable.value,onClick={NativeSessionHost.setPhysicalSize(1.2,.9)}) { Text("標準表示") }
-                Button(enabled=NativeSessionHost.layoutAvailable.value,onClick={NativeSessionHost.setPhysicalSize(1.44,1.08)}) { Text("大きく表示") }
-            }
-            Button(onClick = { NativeSessionHost.resetInput() }) { Text("操作パネルへ戻る") }
-            Button(onClick = { NativeSessionHost.disconnect() }) { Text("接続を閉じる") }
-            Text("Spatial SDK 0.15.0 · Android API ${Build.VERSION.SDK_INT}", color = Color.White)
-            Button(onClick = {
-                clicks++
-                Log.i("EidolonPhase0", "panel_click count=$clicks version=${BuildConfig.VERSION_CODE}")
-            }) { Text("確認 / Verify ($clicks)") }
-            Button(onClick = { NativeSessionHost.requestSnapshot() }) { Text("診断を保存 / Snapshot") }
-        }
+        Text(device.summary(),color=Color.White,style=MaterialTheme.typography.bodySmall)
+        Text(device.networkSummary(),color=Color.White,style=MaterialTheme.typography.bodySmall,maxLines=2,
+            overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        Text("接続先: ${NativeSessionHost.connectionTarget.value} · ${NativeSessionHost.connectionSummary.value}",color=Color.White,style=MaterialTheme.typography.bodySmall,maxLines=2)
+        if(linux) Text(if(launcher.v3) "Linuxアプリ · 切断や通信が途絶えると未保存の作業も終了します"
+            else "固定GTKデモ · 切断・lease失効で未保存の作業も終了します",color=Color(0xFFFFD59E),style=MaterialTheme.typography.bodySmall)
+        Button(onClick = { NativeSessionHost.openSettings(SettingsRoute.TOP) }) { Text("設定と詳細") }
     }
+}
+
+@Composable
+internal fun MouseToggle(enabled: Boolean, onToggle: () -> Unit) {
+    Button(onClick = onToggle) { Text(if (enabled) "マウス ON · Ctrl+Alt+M" else "マウス OFF · Ctrl+Alt+M") }
 }
 
 @Composable

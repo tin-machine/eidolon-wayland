@@ -45,15 +45,19 @@ private val launcherColors = darkColorScheme(
     outline = Color(0xFFB996B9),
 )
 
-internal enum class LauncherSource(val profile: String, val title: String, val linux: Boolean) {
-    TERMUX("termux-local", "このQuestのTermux", false),
-    UBUNTU(LinuxConnectionProfile.ID, "Ubuntu", true),
+internal data class LauncherSource(val profile: String, val title: String, val linux: Boolean) {
+    companion object {
+        val TERMUX = LauncherSource("termux-local", "このQuestのTermux", false)
+        val UBUNTU = LauncherSource(LinuxConnectionProfile.ID, "Ubuntu", true)
+        val EIDOLON = LauncherSource("eidolon", "Eidolon", false)
+    }
 }
 
 internal fun launcherIcon(name: String): String = when(name) {
     "builtin:terminal" -> ">_"
     "builtin:editor" -> "✎"
     "builtin:game" -> "★"
+    "builtin:settings" -> "⚙"
     else -> "▶"
 }
 
@@ -64,6 +68,7 @@ private fun launchUnavailableReason(code: String?): String? = when (code) {
     "executable_unavailable" -> "実行ファイルが見つかりません"
     "exec_format_unsupported" -> "起動コマンドの形式が未対応"
     "workdir_unavailable" -> "作業ディレクトリを開けません"
+    "REMOTEAPP_CLIENT_UNAVAILABLE" -> "Windows RemoteApp の転送には RDP クライアントが必要です"
     else -> null
 }
 
@@ -139,13 +144,14 @@ fun LauncherSettings(
         ShelfReasonFocus.hovered?.let { detail = it }
     }
     LaunchedEffect(NativeSessionHost.launcherFocusReset.value) { focus.clearFocus(force = true) }
-    val hosts = LauncherSource.entries.associateWith { NativeSessionHost.shelfState(it) }
+    val hosts = NativeSessionHost.launcherSources().associateWith { NativeSessionHost.shelfState(it) }
     val entriesByHost = hosts.mapValues { (source, state) ->
         if (state.entries.isNotEmpty() || state.catalogComplete) state.entries
             else NativeSessionHost.shelfCatalogs[launcherSourceKey(source)]?.entries.orEmpty()
     }
-    val ubuntuLabelCounts = entriesByHost.getValue(LauncherSource.UBUNTU)
-        .groupingBy { it.label.lowercase() }.eachCount()
+    val labelCounts = entriesByHost.mapValues { (_, entries) ->
+        entries.groupingBy { it.label.lowercase() }.eachCount()
+    }
     val search = query.trim()
     val rows = entriesByHost.flatMap { (source, entries) ->
         entries.filter { entry ->
@@ -206,7 +212,7 @@ fun LauncherSettings(
                                     val interactions = remember(source) { MutableInteractionSource() }
                                     val hovered by interactions.collectIsHoveredAsState()
                                     val failed = state.firstFailure != null || state.menuRefreshFailed ||
-                                        source.linux && !state.connected && NativeSessionHost.ubuntuReconnectNotice.value != null
+                                        source == LauncherSource.UBUNTU && !state.connected && NativeSessionHost.ubuntuReconnectNotice.value != null
                                     LaunchedEffect(hovered) {
                                         if (hovered) { ShelfReasonFocus.hovered = source; if (failed) detail = source }
                                         else if (ShelfReasonFocus.hovered == source) ShelfReasonFocus.hovered = null
@@ -237,7 +243,7 @@ fun LauncherSettings(
                             NativeSessionHost.ubuntuReconnectNotice.value?.let { notice ->
                                 Text(notice, color = candy)
                             }
-                            detail?.let { source ->
+                            detail?.let { selected -> hosts.keys.firstOrNull { it.profile == selected.profile } }?.let { source ->
                                 val state = hosts.getValue(source)
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(state.message, Modifier.weight(1f), color = Color.White)
@@ -254,7 +260,7 @@ fun LauncherSettings(
                                 verticalArrangement = Arrangement.spacedBy(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(rows, key = { (host, entry) -> launcherSourceKey(host) + ":" + entry.id }) { (host, entry) ->
                                     val state = hosts.getValue(host)
-                                    val showDesktopId = host.linux && ubuntuLabelCounts.getValue(entry.label.lowercase()) > 1
+                                    val showDesktopId = host.linux && labelCounts.getValue(host).getValue(entry.label.lowercase()) > 1
                                     ShelfAppCard(host, entry, state, showDesktopId, placeApp)
                                 }
                             }
@@ -339,7 +345,7 @@ internal object ShelfReasonFocus {
     fun clear() { hovered = null }
 }
 
-internal fun hostName(source: LauncherSource) = if (source.linux)
+internal fun hostName(source: LauncherSource) = if (source == LauncherSource.UBUNTU)
     NativeSessionHost.linuxConnectionUi.value.displayName.ifBlank { source.title } else source.title
 
 @Composable
@@ -366,8 +372,9 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                 Text(entry.label, color = Color.White, style = MaterialTheme.typography.titleMedium)
                 Text(hostName(source), color = Color(0xFFBBF2DC))
-                if (runState != null) Text(runState.label, color = Color(0xFFBBF2DC),
-                    style = MaterialTheme.typography.bodySmall)
+                val status = if (source == LauncherSource.EIDOLON && NativeSessionHost.settingIsVisible(entry.id))
+                    "表示中" else runState?.label
+                if (status != null) Text(status, color = Color(0xFFBBF2DC), style = MaterialTheme.typography.bodySmall)
                 if (showDesktopId) entry.desktopId?.let {
                     Text(it, color = Color.White, style = MaterialTheme.typography.bodySmall)
                 }
@@ -385,7 +392,7 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
             TextButton(onClick = { NativeSessionHost.toggleLauncherFavorite(favorite); menu = false }) {
                 Text(if (favorite in NativeSessionHost.launcherFavorites) "お気に入りを解除" else "お気に入りに追加")
             }
-            if (place != null) {
+            if (place != null && (source == LauncherSource.UBUNTU || source == LauncherSource.TERMUX)) {
                 if (state.v3 && state.runtime == NativeSessionHost.launcherUi.value.runtime)
                     TextButton(enabled = live, onClick = { place(state, entry, false); menu = false }) { Text("引き出して起動") }
                 TextButton(onClick = { place(state, entry, true); menu = false }) { Text("起動ボタンを置く") }
@@ -394,11 +401,11 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
     }
 }
 
-internal fun launcherSourceKey(source: LauncherSource): String = if (source.linux)
+internal fun launcherSourceKey(source: LauncherSource): String = if (source == LauncherSource.UBUNTU)
     "ubuntu:${NativeSessionHost.linuxConnectionUi.value.savedBinding}" else source.profile
 
 private fun launcherFavoriteKey(source: LauncherSource, entry: LauncherEntry): String =
-    "${launcherSourceKey(source)}:${entry.desktopId ?: entry.id}"
+    AppRef.forEntry(source, entry).key()
 
 @Composable
 private fun TermuxLauncherFiles(state: LauncherUi) {

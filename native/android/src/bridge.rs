@@ -486,6 +486,29 @@ pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeCrea
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeCreateLinuxHost<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    primary: jlong,
+    slot: jint,
+    profile: JString<'a>,
+    systemd: JString<'a>,
+) -> jlong {
+    env.with_env(|env| -> jni::errors::Result<jlong> {
+        let (Some(profile), Some(systemd)) =
+            (bounded_json(env, &profile)?, bounded_json(env, &systemd)?)
+        else {
+            return Ok(-i64::from(Status::InvalidArgument as i32));
+        };
+        let result = u8::try_from(slot)
+            .map_err(|_| Status::InvalidArgument)
+            .and_then(|number| global().create_linux_host(primary, number, profile, systemd));
+        Ok(result.unwrap_or_else(|status| -i64::from(status as i32)))
+    })
+    .resolve_with::<BridgePolicy, _>(|| -i64::from(Status::Failed as i32))
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeCreateTermux<'a>(
     _: EnvUnowned<'a>,
     _: JClass<'a>,

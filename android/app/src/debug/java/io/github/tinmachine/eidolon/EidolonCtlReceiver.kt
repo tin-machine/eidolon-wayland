@@ -46,6 +46,73 @@ class EidolonCtlReceiver : BroadcastReceiver() {
                     response.put("input", inputResults[request] ?: "stale")
                     "ok"
                 }
+                "${context.packageName}.CTL_LINUX_PUBLIC_KEY" -> {
+                    if (intent.extras?.keySet() != setOf("nonce")) return
+                    val key = NativeSessionHost.linuxLauncherPublicKey.ifBlank { return@runCatching "not_ready" }
+                    response.put("public_key", key)
+                    "ok"
+                }
+                "${context.packageName}.CTL_LINUX_ENROLL" -> {
+                    if (intent.extras?.keySet() != setOf("nonce")) return
+                    val input = java.io.File(context.noBackupFilesDir, "linux-enroll-debug.json")
+                    val bytes = input.inputStream().use { it.readNBytes(8193) }
+                    if (bytes.size > 8192) return@runCatching "invalid"
+                    val data = JSONObject(bytes.decodeToString())
+                    if (data.keys().asSequence().toSet() != setOf("name", "host", "port", "username", "host_key",
+                            "waypipe_path", "waypipe_sha256", "host_key_confirmed") ||
+                        !data.getBoolean("host_key_confirmed")) return@runCatching "invalid"
+                    NativeSessionHost.saveLinuxLauncherConnection(
+                        LinuxConnectionDraft(data.getString("name"), data.getString("host"), data.getString("port"),
+                            data.getString("username"), data.getString("host_key")),
+                        data.getString("waypipe_path"), data.getString("waypipe_sha256"), confirmed = true,
+                    )
+                    "ok"
+                }
+                "${context.packageName}.CTL_LINUX_HOSTS" -> {
+                    if (intent.extras?.keySet() != setOf("nonce")) return
+                    val sources = NativeSessionHost.launcherSources().filter { it.linux }
+                    response.put("hosts", JSONArray(sources.map { source ->
+                        val shelf = NativeSessionHost.shelfState(source)
+                        JSONObject().put("id", source.profile).put("name", hostName(source)).put("runtime", shelf.runtime)
+                            .put("connected", shelf.connected).put("busy", shelf.busy).put("message", shelf.message)
+                            .put("apps", JSONArray(shelf.entries.map { app ->
+                                JSONObject().put("desktop", app.desktopId).put("label", app.label)
+                                    .put("available", app.available)
+                            }))
+                    }))
+                    "ok"
+                }
+                "${context.packageName}.CTL_LINUX_CONNECT", "${context.packageName}.CTL_LINUX_DISCONNECT",
+                "${context.packageName}.CTL_LINUX_LAUNCH" -> {
+                    val launch = intent.action?.endsWith("_LAUNCH") == true
+                    val fields = if (launch) setOf("nonce", "host", "desktop") else setOf("nonce", "host")
+                    if (intent.extras?.keySet() != fields) return
+                    val source = NativeSessionHost.launcherSources()
+                        .singleOrNull { it.linux && it.profile == intent.getStringExtra("host") } ?: return@runCatching "not_found"
+                    if (launch) {
+                        val shelf = NativeSessionHost.shelfState(source)
+                        val app = shelf.entries.singleOrNull { it.desktopId == intent.getStringExtra("desktop") && it.available }
+                            ?: return@runCatching "not_found"
+                        NativeSessionHost.launchShelfApp(source, shelf, app)
+                    } else if (intent.action?.endsWith("_DISCONNECT") == true) {
+                        NativeSessionHost.stopShelfHost(source)
+                    } else NativeSessionHost.refreshShelfHost(source)
+                    "ok"
+                }
+                "${context.packageName}.CTL_SETTINGS_OPEN" -> {
+                    if (intent.extras?.keySet() != setOf("nonce", "route")) return
+                    val shelf = NativeSessionHost.shelfState(LauncherSource.EIDOLON)
+                    val entry = shelf.entries.singleOrNull { it.id == intent.getStringExtra("route") }
+                        ?: return@runCatching "not_found"
+                    NativeSessionHost.launchShelfApp(LauncherSource.EIDOLON, shelf, entry)
+                    "ok"
+                }
+                "${context.packageName}.CTL_SETTINGS_STATE" -> {
+                    if (intent.extras?.keySet() != setOf("nonce")) return
+                    response.put("route", NativeSessionHost.shownSettings.value?.id)
+                        .put("hand_tap_shown", NativeSessionHost.handTapSettingsShown.value)
+                    "ok"
+                }
                 else -> return
             }
         }.getOrDefault("invalid")

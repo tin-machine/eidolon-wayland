@@ -50,6 +50,25 @@ impl Registry {
     }
 
     pub fn create_companion(&self, primary: i64, number: u8) -> Result<i64, Status> {
+        self.create_linux_workspace(primary, number, None)
+    }
+
+    pub fn create_linux_host(
+        &self,
+        primary: i64,
+        number: u8,
+        profile: String,
+        systemd: String,
+    ) -> Result<i64, Status> {
+        self.create_linux_workspace(primary, number, Some((profile, systemd)))
+    }
+
+    fn create_linux_workspace(
+        &self,
+        primary: i64,
+        number: u8,
+        host: Option<(String, String)>,
+    ) -> Result<i64, Status> {
         let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !(2..=eidolon_model::limits::LAST_WORKSPACE).contains(&number) {
             return Err(Status::InvalidArgument);
@@ -63,6 +82,14 @@ impl Registry {
         }
         let mut config = config.clone();
         let workspace = format!("eidolon-workspace-{number}");
+        if let Some((profile, systemd)) = host {
+            // The renderer derives its slot from the workspace name. Systemd recovery
+            // records use the validated host binding and storage ID independently.
+            config.linux_profile_v2 = Some(profile);
+            config.ubuntu_systemd = Some(systemd);
+            config.linux_desktop_pins = None;
+            config.linux_desktop_v3 = None;
+        }
         if config.ubuntu_systemd.is_none() {
             let binding = RuntimeBinding::parse(
                 config
@@ -91,6 +118,7 @@ impl Registry {
         config.debug_probe_profile_v2 = None;
         config.debug_linux_shm_pins = None;
         config.debug_linux_gtk_pins = None;
+        config.validate()?;
         Self::isolate_paths(&mut config, &workspace)?;
         let handle = Self::insert(&mut entries, config, Runtime::start_companion_registered)?;
         entries.companions.insert(number, handle);
@@ -439,8 +467,35 @@ mod tests {
         stop_and_destroy(first);
         assert_eq!(registry.snapshot(peer)["code"], 0);
         assert_eq!(registry.create_termux(primary, 3), Err(Status::Busy));
-        let next = registry.create_termux(primary, 2).unwrap();
+        let profile = json!({
+            "schema": 2, "installation": "a".repeat(32), "profile_id": "remote-linux",
+            "revision": "1", "display_name": "Other Linux", "backend": "linux_ssh",
+            "host": "192.0.2.2", "port": 22, "username": "fixture",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH"
+        }).to_string();
+        let parsed =
+            eidolon_model::connection_profile::Profile::parse(&profile, &"a".repeat(32)).unwrap();
+        let mut storage = eidolon_model::linux_desktop_v3::StorageCapture::from_profile(&parsed)
+            .unwrap()
+            .record();
+        storage["schema"] = json!(1);
+        storage["installation_id"] = json!("b".repeat(32));
+        storage["profile_storage_id"] = json!("c".repeat(32));
+        let binding = json!({
+            "schema": 1, "waypipe_path": "/usr/bin/waypipe", "waypipe_sha256": "d".repeat(64),
+            "storage": storage
+        });
+        let mut mismatch = binding.clone();
+        mismatch["storage"]["host_user_binding"] = json!("e".repeat(64));
+        assert_eq!(
+            registry.create_linux_host(primary, 2, profile.clone(), mismatch.to_string()),
+            Err(Status::InvalidArgument)
+        );
+        let next = registry
+            .create_linux_host(primary, 2, profile, binding.to_string())
+            .unwrap();
         assert_ne!(first, next);
+        assert_eq!(registry.snapshot(peer)["code"], 0);
         assert_eq!(registry.destroy(first), Status::Stale);
         stop_and_destroy(next);
         stop_and_destroy(peer);
