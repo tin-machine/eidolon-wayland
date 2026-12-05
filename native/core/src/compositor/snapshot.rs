@@ -56,6 +56,7 @@ pub(super) struct WindowRecord {
     initial: ToplevelState,
     frame: Option<FrameSeq>,
     snapshot: Option<Arc<WindowSnapshot>>,
+    resize_limit: Option<LogicalSize>,
     clock: FrameClock,
     pub(super) resize: eidolon_model::resize::ResizeState,
     pub(super) sizing: eidolon_model::resize::Sizing,
@@ -70,11 +71,13 @@ pub struct WindowReport {
     pub life: WindowLife,
     pub frame: Option<FrameSeq>,
     pub logical_size: Option<LogicalSize>,
+    pub resize_limit: Option<LogicalSize>,
     pub layers: usize,
     pub resize: eidolon_model::resize::Report,
     pub sizing: eidolon_model::resize::Sizing,
 }
 
+#[derive(Clone)]
 struct Layer {
     object: ObjectId,
     surface: SurfaceId,
@@ -213,6 +216,40 @@ fn surface_geometry(surface: &WlSurface, layers: &[Layer]) -> Result<LogicalRect
     )
 }
 
+fn resize_limit(
+    geometry: LogicalSize,
+    buffers: impl IntoIterator<Item = (LogicalSize, u32)>,
+) -> LogicalSize {
+    let side = limits::BUFFER_DIMENSION;
+    buffers.into_iter().fold(
+        LogicalSize {
+            width: side,
+            height: side,
+        },
+        |limit, (buffer, scale)| {
+            // Decorations may extend beyond xdg geometry, even if clipped out of the snapshot.
+            let max = side / scale;
+            LogicalSize {
+                width: limit
+                    .width
+                    .min(max.saturating_sub(buffer.width.saturating_sub(geometry.width))),
+                height: limit
+                    .height
+                    .min(max.saturating_sub(buffer.height.saturating_sub(geometry.height))),
+            }
+        },
+    )
+}
+
+impl WindowRecord {
+    fn constrain_resize(&self, size: LogicalSize) -> Result<LogicalSize, &'static str> {
+        use eidolon_model::resize::logical_size;
+        logical_size(size.width, size.height)?;
+        let limit = self.resize_limit.ok_or("NOT_READY")?;
+        logical_size(size.width.min(limit.width), size.height.min(limit.height))
+    }
+}
+
 impl ProtocolState {
     pub(super) fn register_toplevel(&mut self, surface: ToplevelSurface) {
         let Some(id) = self.next_window else {
@@ -239,6 +276,7 @@ impl ProtocolState {
                 initial,
                 frame: None,
                 snapshot: None,
+                resize_limit: None,
                 clock: FrameClock::default(),
                 resize: Default::default(),
                 sizing: Default::default(),
@@ -426,6 +464,7 @@ impl ProtocolState {
         }
         window.life = WindowLife::Unmapped;
         window.snapshot = None;
+        window.resize_limit = None;
         window.resize.unmap();
         let old_parent = window.surface.parent();
         window.pre_unmap_parent = old_parent.as_ref().map(|parent| parent.id());
@@ -598,20 +637,26 @@ impl ProtocolState {
             .values_mut()
             .find(|r| r.id == window && r.life == WindowLife::Mapped)
             .ok_or("STALE")?;
-        record.resize.request(size)
+        record.resize.request(record.constrain_resize(size)?)
     }
     pub fn request_resize_owned(
         &mut self,
         target: eidolon_model::surface::TargetKey,
         request: eidolon_model::ids::CommandSeq,
         size: LogicalSize,
+        restore_on_timeout: bool,
     ) -> Result<(), &'static str> {
-        self.toplevels
+        let record = self
+            .toplevels
             .values_mut()
             .find(|r| r.id == target.window && r.life == WindowLife::Mapped)
-            .ok_or("STALE")?
-            .resize
-            .request_owned(request, target, size)
+            .ok_or("STALE")?;
+        record.resize.request_owned(
+            request,
+            target,
+            record.constrain_resize(size)?,
+            restore_on_timeout,
+        )
     }
     pub fn restore_sizes(
         &mut self,
@@ -624,6 +669,9 @@ impl ProtocolState {
             .values_mut()
             .find(|r| r.id == window && r.life == WindowLife::Mapped)
             .ok_or("STALE")?;
+        let logical = logical
+            .map(|size| record.constrain_resize(size))
+            .transpose()?;
         record.sizing.applied_physical_size_m = None;
         if let Some(size) = physical {
             if !size.valid() {
@@ -736,7 +784,7 @@ impl ProtocolState {
         };
         let id = window.id;
         match self.build_snapshot(&surface, id, frame) {
-            Ok(snapshot) => {
+            Ok((snapshot, limit)) => {
                 let window = self.toplevels.get_mut(root).unwrap();
                 let serial = with_states(&surface, |states| {
                     states
@@ -758,6 +806,7 @@ impl ProtocolState {
                 window.life = WindowLife::Mapped;
                 window.frame = Some(frame);
                 window.snapshot = Some(Arc::new(snapshot));
+                window.resize_limit = Some(limit);
             }
             Err(_) => surface.post_error(
                 wl_surface::Error::InvalidSize,
@@ -771,9 +820,13 @@ impl ProtocolState {
         root: &WlSurface,
         window: WindowId,
         frame_seq: FrameSeq,
-    ) -> Result<WindowSnapshot, GeometryError> {
+    ) -> Result<(WindowSnapshot, LogicalSize), GeometryError> {
         let base = collect(self, root, LogicalPoint::default())?;
         let geometry = surface_geometry(root, &base)?;
+        let limit = resize_limit(
+            geometry.size,
+            base.iter().map(|layer| (layer.size, layer.scale as u32)),
+        );
         let canvas = LogicalRect::new(0, 0, geometry.size.width, geometry.size.height)?;
         let mut origins = HashMap::from([(root.id(), LogicalPoint::default())]);
         let mut geometries = HashMap::from([(root.id(), geometry)]);
@@ -900,15 +953,12 @@ impl ProtocolState {
                 let bounds = surface_geometry(&surface, &tree)?;
                 let x = i64::from(parent.x) - i64::from(geometry.origin.x) + i64::from(caret.x);
                 let y = i64::from(parent.y) - i64::from(geometry.origin.y) + i64::from(caret.y);
-                let width = i64::from(bounds.size.width);
-                let height = i64::from(bounds.size.height);
-                let max_x = (i64::from(canvas.size.width) - width).max(0);
-                let max_y = (i64::from(canvas.size.height) - height).max(0);
-                let below = y + i64::from(caret.height);
-                let point = LogicalPoint {
-                    x: x.clamp(0, max_x) as i32,
-                    y: (if below > max_y { y - height } else { below }).clamp(0, max_y) as i32,
-                };
+                let (point, overflow) = crate::candidate_overflow::below_caret(
+                    canvas.size,
+                    bounds.size,
+                    x,
+                    y + i64::from(caret.height),
+                );
                 let coordinate = |cursor: i64, popup: i32, bounds: i32| {
                     (cursor - i64::from(popup) + i64::from(bounds))
                         .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
@@ -921,24 +971,38 @@ impl ProtocolState {
                 let origin = point
                     .checked_add(geometry.origin)?
                     .checked_sub(bounds.origin)?;
-                Ok::<_, GeometryError>((tree, origin, relative))
+                Ok::<_, GeometryError>((tree, origin, relative, overflow))
             })();
-            if let Ok((tree, origin, relative)) = placement {
+            if let Ok((tree, origin, relative, overflow)) = placement {
+                let overflow = overflow.and_then(|rect| {
+                    let mut extra = Vec::new();
+                    append(tree.clone(), origin, rect, self, &mut extra).ok()?;
+                    crate::candidate_overflow::CandidateOverflow::updated(
+                        self.candidate_popup()?.overflow.as_ref(),
+                        window,
+                        canvas.size,
+                        rect,
+                        extra,
+                    )
+                });
                 let mut overlay = Vec::new();
                 if append(tree, origin, canvas, self, &mut overlay).is_ok() {
                     layers.extend(overlay);
-                    self.update_candidate_rectangle(relative);
+                    self.update_candidate_rectangle(relative, overflow);
                 }
             }
         }
-        Ok(WindowSnapshot {
-            session: self.session,
-            window,
-            frame_seq,
-            geometry,
-            logical_size: geometry.size,
-            layers,
-        })
+        Ok((
+            WindowSnapshot {
+                session: self.session,
+                window,
+                frame_seq,
+                geometry,
+                logical_size: geometry.size,
+                layers,
+            },
+            limit,
+        ))
     }
 
     pub fn windows(&self) -> Vec<WindowReport> {
@@ -963,6 +1027,7 @@ impl ProtocolState {
                     life: window.life,
                     frame: window.frame,
                     logical_size: window.snapshot.as_ref().map(|s| s.logical_size),
+                    resize_limit: window.resize_limit,
                     layers: window.snapshot.as_ref().map_or(0, |s| s.layers.len()),
                     resize: window.resize.report(),
                     sizing: window.sizing.clone(),
@@ -1127,5 +1192,32 @@ impl ProtocolState {
         {
             window.life = WindowLife::Configured;
         }
+    }
+}
+
+#[cfg(test)]
+mod resize_limit_tests {
+    use super::*;
+
+    #[test]
+    fn includes_decorations_outside_the_visible_geometry() {
+        let window = LogicalSize::new(1024, 768).unwrap();
+        let border = LogicalSize::new(1034, 5).unwrap();
+        let actual = resize_limit(window, [(window, 1), (border, 1)]);
+        assert_eq!(actual, LogicalSize::new(6134, 6144).unwrap());
+    }
+
+    #[test]
+    fn logical_dimensions_account_for_the_buffer_scale() {
+        let window = LogicalSize::new(1024, 768).unwrap();
+        let decorated = LogicalSize::new(1034, 788).unwrap();
+        assert_eq!(
+            resize_limit(window, [(decorated, 2)]),
+            LogicalSize::new(3062, 3052).unwrap(),
+        );
+        assert_eq!(
+            resize_limit(window, [(window, 1)]),
+            LogicalSize::new(6144, 6144).unwrap(),
+        );
     }
 }

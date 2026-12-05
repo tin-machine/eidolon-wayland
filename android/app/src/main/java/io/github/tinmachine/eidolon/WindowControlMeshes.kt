@@ -22,10 +22,12 @@ object WindowControlMeshes {
     const val MOVE_ICON="mesh://eidolon-control-move-icon"
     const val FOCUS_ICON="mesh://eidolon-control-focus-icon"
     const val PIN_ICON="mesh://eidolon-control-pin-icon"
+    const val RESIZE_ICON="mesh://eidolon-control-resize-icon"
     const val CLOSE_ICON="mesh://eidolon-control-close-icon"
     const val HAND_TAP_STARTING = "mesh://eidolon-hand-tap-starting"
     const val HAND_TAP_RUNNING = "mesh://eidolon-hand-tap-running"
     const val MOUSE_CURSOR = "mesh://eidolon-mouse-cursor"
+    const val RESIZE_FRAME = "mesh://eidolon-resize-frame"
     private fun material(color: Int)=SceneMaterial(SceneTexture(Color.valueOf(Color.WHITE)),AlphaMode.OPAQUE,SceneMaterial.UNLIT_SHADER).apply {
         setAlbedoColor(Color.valueOf(color));setUnlit(true);setSidedness(MaterialSidedness.DOUBLE_SIDED)
     }
@@ -45,7 +47,8 @@ object WindowControlMeshes {
         activity.registerMeshCreator(FOCUS_ICON) { _:Entity -> icon(false) }
         activity.registerMeshCreator(CLOSE_ICON) { _:Entity -> icon(true) }
         activity.registerMeshCreator(MOUSE_CURSOR) { _: Entity -> mouseCursor() }
-        for((uri,kind) in listOf(MENU_ICON to "menu",SIZE_UP_ICON to "larger",SIZE_DOWN_ICON to "smaller",MENU_BACK_ICON to "back",PIN_ICON to "pin"))
+        activity.registerMeshCreator(RESIZE_FRAME) { _: Entity -> smallIcon("resize-frame") }
+        for((uri,kind) in listOf(MENU_ICON to "menu",SIZE_UP_ICON to "larger",SIZE_DOWN_ICON to "smaller",MENU_BACK_ICON to "back",PIN_ICON to "pin",RESIZE_ICON to "resize"))
             activity.registerMeshCreator(uri) { _:Entity -> smallIcon(kind) }
     }
     /** Radius one is the touch boundary. A stitched rim leaves the real skin visible. */
@@ -114,6 +117,14 @@ object WindowControlMeshes {
         val vertices=mutableListOf<Float>();val indices=mutableListOf<Int>()
         fun rect(x:Float,y:Float,w:Float,h:Float) {val n=vertices.size/3;vertices.addAll(listOf(x-w/2,y-h/2,0f,x+w/2,y-h/2,0f,x+w/2,y+h/2,0f,x-w/2,y+h/2,0f));indices.addAll(listOf(n,n+1,n+2,n,n+2,n+3))}
         when(kind) {
+            "resize-frame" -> for (side in listOf(-.5f, .5f)) {
+                rect(side, 0f, .012f, 1f)
+                rect(0f, side, 1f, .012f)
+            }
+            "resize" -> for (side in listOf(-1f, 1f)) {
+                rect(side * .21f, side * .13f, .065f, .22f)
+                rect(side * .115f, side * .21f, .25f, .065f)
+            }
             "menu" -> for(x in listOf(-.21f,0f,.21f)) rect(x,0f,.09f,.09f)
             "pin" -> {
                 rect(0f,.22f,.34f,.07f)
@@ -126,7 +137,8 @@ object WindowControlMeshes {
         }
         val count=vertices.size/3
         return SceneMesh.meshWithMaterials(vertices.toFloatArray(),FloatArray(count*3){if(it%3==2) -1f else 0f},FloatArray(count*2),IntArray(count){-1},
-            indices.toIntArray(),intArrayOf(0,indices.size),arrayOf(material(0xff27354b.toInt())),true)
+            indices.toIntArray(),intArrayOf(0,indices.size),
+            arrayOf(material(if (kind=="resize-frame") 0xff76dfa0.toInt() else 0xff27354b.toInt())),true)
     }
     private fun icon(close: Boolean,move:Boolean=false): SceneMesh {
         val vertices=mutableListOf<Float>();val indices=mutableListOf<Int>()

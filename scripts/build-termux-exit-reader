@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+output=${1:?出力する .jar のパスを指定してください}
+sdk=${ANDROID_HOME:-/opt/android-sdk}
+jar="$sdk/platforms/android-36/android.jar"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+javac --release 8 -Xlint:-options -classpath "$jar" -d "$work" "$source_dir/termux/android/TermuxExitHistory.java"
+"$sdk/build-tools/35.0.0/d8" --min-api 30 --lib "$jar" --output "$work/reader.jar" \
+    "$work/io/github/tinmachine/eidolon/termux/TermuxExitHistory.class"
+install -m 600 "$work/reader.jar" "$output"

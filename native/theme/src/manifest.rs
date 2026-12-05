@@ -20,6 +20,122 @@ pub struct Manifest {
     #[serde(default)]
     pub controls: Option<eidolon_model::window_controls::WindowControls>,
     pub hud: Option<crate::hud::Profile>,
+    pub sakura: Option<Sakura>,
+    #[serde(default)]
+    pub motion: BTreeMap<String, MotionPreset>,
+}
+
+/// Declarative geometry and wall-clock bounds for the Sakura transition.
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sakura {
+    pub direction: MotionDirection,
+    pub count: u16,
+    pub size_scale: f32,
+    pub duration_ms: u16,
+    pub field_width_scale: f32,
+    pub field_height_scale: f32,
+}
+
+impl Default for Sakura {
+    fn default() -> Self {
+        Self {
+            direction: MotionDirection::Right,
+            count: 48,
+            size_scale: 1.0,
+            duration_ms: 1200,
+            field_width_scale: 1.0,
+            field_height_scale: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionDirection {
+    Right,
+    DownRight,
+    Down,
+    DownLeft,
+    Left,
+    UpLeft,
+    Up,
+    UpRight,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionMotif {
+    AutumnLeaves,
+    Snow,
+    Feathers,
+    Clouds,
+    Bubbles,
+    Waves,
+    LightRibbon,
+    LightCurtain,
+    WagaraRibbons,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum RevealStrategy {
+    Sweep,
+    StaggeredRibbons,
+    BrushTrail,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MotifPreset {
+    pub name: String,
+    pub motif: MotionMotif,
+    pub strategy: RevealStrategy,
+    pub direction: MotionDirection,
+    pub duration_ms: u16,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpticalEffect {
+    Fade,
+    Line,
+    Wireframe,
+    Particles,
+    Scanline,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OpticalPreset {
+    pub name: String,
+    pub effect: OpticalEffect,
+    pub duration_ms: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<MotionDirection>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum MotionPreset {
+    Motif(MotifPreset),
+    Optical(OpticalPreset),
+}
+
+impl MotionPreset {
+    fn valid(&self) -> bool {
+        let name = match self {
+            Self::Motif(p) if (150..=3000).contains(&p.duration_ms) => &p.name,
+            Self::Optical(p)
+                if (50..=1000).contains(&p.duration_ms)
+                    && (p.direction.is_none() || p.effect == OpticalEffect::Scanline) =>
+            {
+                &p.name
+            }
+            _ => return false,
+        };
+        !name.trim().is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -108,6 +224,24 @@ impl Manifest {
             || self.format_version == 1 && !self.rotations.is_empty()
         {
             return fail("unsupported format_version");
+        }
+        if self.sakura.is_some_and(|s| {
+            self.format_version != 2
+                || !(1..=96).contains(&s.count)
+                || !(0.5..=2.0).contains(&s.size_scale)
+                || !(150..=3000).contains(&s.duration_ms)
+                || !(0.5..=3.0).contains(&s.field_width_scale)
+                || !(0.5..=3.0).contains(&s.field_height_scale)
+        }) {
+            return fail("invalid sakura parameters or format_version");
+        }
+        if self.motion.len() > 16
+            || self
+                .motion
+                .iter()
+                .any(|(id, preset)| self.format_version != 2 || !identifier(id) || !preset.valid())
+        {
+            return fail("invalid motion preset or format_version");
         }
         if self
             .controls
@@ -246,6 +380,121 @@ output = [0.0, 1.0]
 clamp = true
 missing = "hold-last"
 "#;
+    #[test]
+    fn sakura_settings_are_bounded_and_optional() {
+        let base = include_str!("../assets/cyan-orbit/theme.toml");
+        assert!(Manifest::parse(base).unwrap().sakura.is_none());
+        let valid = format!("{base}\n[sakura]\ncount=12\nsize_scale=0.7\nduration_ms=650");
+        assert_eq!(Manifest::parse(&valid).unwrap().sakura.unwrap().count, 12);
+        let wide = format!("{valid}\nfield_width_scale=1.8\nfield_height_scale=1.3");
+        let field = Manifest::parse(&wide).unwrap().sakura.unwrap();
+        assert_eq!(
+            (field.field_width_scale, field.field_height_scale),
+            (1.8, 1.3)
+        );
+        for invalid in [
+            "count=0",
+            "count=97",
+            "field_height_scale=0.1",
+            "field_width_scale=3.1",
+            "size_scale=nan",
+            "size_scale=2.01",
+            "duration_ms=3001",
+            "duration_ms=-1",
+            "script='x'",
+        ] {
+            assert!(
+                Manifest::parse(&format!("{base}\n[sakura]\n{invalid}")).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn motion_presets_are_named_bounded_and_available_in_format_two() {
+        let base = include_str!("../assets/cyan-orbit/theme.toml");
+        let snow = r#"
+[motion.blizzard]
+name = "雪"
+motif = "snow"
+strategy = "staggered_ribbons"
+direction = "down_right"
+duration_ms = 950
+[motion.thaw]
+name = "解ける雪"
+motif = "snow"
+strategy = "brush_trail"
+direction = "up"
+duration_ms = 1200
+"#;
+        let manifest = Manifest::parse(&format!("{base}{snow}")).unwrap();
+        assert_eq!(manifest.motion.len(), 2);
+        assert!(matches!(
+            &manifest.motion["blizzard"],
+            MotionPreset::Motif(MotifPreset {
+                direction: MotionDirection::DownRight,
+                ..
+            })
+        ));
+        assert!(matches!(
+            &manifest.motion["thaw"],
+            MotionPreset::Motif(MotifPreset {
+                strategy: RevealStrategy::BrushTrail,
+                ..
+            })
+        ));
+        for (from, to) in [
+            ("950", "3001"),
+            ("down_right", "towards_head"),
+            ("brush_trail", "script"),
+            ("name = \"雪\"", "name = \"\""),
+            ("[motion.blizzard]", "[motion.'bad:id']"),
+        ] {
+            assert!(Manifest::parse(&format!("{base}{}", snow.replace(from, to))).is_err());
+        }
+        let v1 = base
+            .split("[[rotations]]")
+            .next()
+            .unwrap()
+            .replace("format_version = 2", "format_version = 1");
+        assert!(Manifest::parse(&v1).is_ok());
+        assert!(Manifest::parse(&format!("{v1}{snow}")).is_err());
+    }
+
+    #[test]
+    fn optical_presets_use_the_short_duration_and_only_scanline_has_direction() {
+        let base = include_str!("../assets/cyan-orbit/theme.toml");
+        let effect = r#"
+[motion.preview]
+name = "Scan"
+effect = "scanline"
+duration_ms = 120
+direction = "up"
+"#;
+        let manifest = Manifest::parse(&format!("{base}{effect}")).unwrap();
+        assert!(matches!(
+            &manifest.motion["preview"],
+            MotionPreset::Optical(OpticalPreset {
+                effect: OpticalEffect::Scanline,
+                duration_ms: 120,
+                ..
+            })
+        ));
+        for (from, to) in [
+            ("120", "49"),
+            ("120", "1001"),
+            ("scanline", "fade"),
+            ("scanline", "code"),
+            ("direction", "motif"),
+        ] {
+            assert!(Manifest::parse(&format!("{base}{}", effect.replace(from, to))).is_err());
+        }
+        let fade = effect
+            .replace("scanline", "fade")
+            .replace("direction = \"up\"", "");
+        assert!(Manifest::parse(&format!("{base}{fade}")).is_ok());
+    }
+
     #[test]
     fn hud_is_optional_and_validated_as_version_two_configuration() {
         assert!(Manifest::parse(SOURCE).unwrap().hud.is_none());

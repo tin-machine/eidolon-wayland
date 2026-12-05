@@ -11,6 +11,11 @@ import kotlin.math.sqrt
 
 /** Panel front is local -Z. Keep the horizon level while looking from the center to the eye. */
 internal object ViewerPanelPlacement {
+    enum class DepthScale(val pull: Float, val push: Float) {
+        WINDOW(10f, 10f),
+        CONTROLS(1f, 5f),
+    }
+
     fun facing(eye: Vector3, center: Vector3): Pose? {
         val x = (center.x - eye.x).toDouble()
         val y = (center.y - eye.y).toDouble()
@@ -24,22 +29,27 @@ internal object ViewerPanelPlacement {
     }
 
     /** A fixed depth axis makes the preview reversible and independent of head motion or frame rate. */
-    class Drag private constructor(private val start: Vector3, private val outward: Vector3) {
+    class Drag private constructor(
+        private val start: Vector3,
+        private val outward: Vector3,
+        private val depthScale: DepthScale,
+    ) {
         fun pose(raw: Vector3, eye: Vector3): Pose? {
             val dx = raw.x - start.x
             val dy = raw.y - start.y
             val dz = raw.z - start.z
-            val depth = (dx * outward.x + dy * outward.y + dz * outward.z).coerceAtLeast(0f)
-            val extra = 4f * depth // the unmodified position already contains one copy of the depth
+            val depth = dx * outward.x + dy * outward.y + dz * outward.z
+            val scale = if (depth < 0f) depthScale.pull else depthScale.push
+            val extra = (scale - 1f) * depth
             return facing(eye, Vector3(raw.x + extra * outward.x, raw.y + extra * outward.y, raw.z + extra * outward.z))
         }
 
         companion object {
-            fun start(center: Vector3, eye: Vector3): Drag? {
+            fun start(center: Vector3, eye: Vector3, depthScale: DepthScale): Drag? {
                 val delta = center - eye
                 val length = sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z)
                 if (!length.isFinite() || length < .001f) return null
-                return Drag(center, Vector3(delta.x / length, delta.y / length, delta.z / length))
+                return Drag(center, Vector3(delta.x / length, delta.y / length, delta.z / length), depthScale)
             }
         }
     }

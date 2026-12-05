@@ -4,7 +4,10 @@ import kotlin.math.abs
 
 /** The same f32 calculation as native PhysicalStep; neither axis is clamped independently. */
 data class WindowPhysicalSize(val width:Float,val height:Float) {
-    fun valid()=width.isFinite() && height.isFinite() && width in .25f..3f && height in .25f..3f
+    companion object {
+        const val MAX_METERS = 9f
+    }
+    fun valid()=width.isFinite() && height.isFinite() && width in .25f..MAX_METERS && height in .25f..MAX_METERS
     fun step(larger:Boolean):WindowPhysicalSize? {
         if(!valid()) return null
         val factor=if(larger) 1.1f else 1f/1.1f

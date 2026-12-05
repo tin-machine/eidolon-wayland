@@ -121,7 +121,7 @@ private fun LauncherField(label: String, value: String, change: (String)->Unit, 
 }
 
 @Composable
-fun LauncherSettings(
+internal fun LauncherSettings(
     modifier: Modifier = Modifier,
     close: () -> Unit = { NativeSessionHost.launcherExpanded.value = false },
     placeShelf: (() -> Unit)? = null,
@@ -132,11 +132,14 @@ fun LauncherSettings(
     placeApp: ((LauncherUi, LauncherEntry, Boolean) -> Unit)? = null,
     launcherControls: (@Composable () -> Unit)? = null,
     openConnectionSettings: (() -> Unit)? = null,
+    youtube: (YouTubeLink, Boolean) -> Unit,
 ) {
     val focus = LocalFocusManager.current
     var query by remember { mutableStateOf("") }
     var favoritesOnly by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
+    var showYouTube by remember { mutableStateOf(false) }
+    var videoUrl by remember { mutableStateOf("") }
     var clipboard by remember { mutableStateOf(false) }
     var detail by remember { mutableStateOf<LauncherSource?>(null) }
     DisposableEffect(Unit) { onDispose { ShelfReasonFocus.clear() } }
@@ -174,18 +177,35 @@ fun LauncherSettings(
                     }
                     TextButton(onClick = {
                         focus.clearFocus(force = true)
+                        showYouTube = false
                         clipboard = !clipboard
                         settings = false
                     }) { Text(if (clipboard) "アプリ一覧" else "クリップボード") }
-                    TextButton(onClick = { clipboard = false; settings = !settings }) { Text("設定") }
+                    TextButton(onClick = { focus.clearFocus(); showYouTube = !showYouTube; clipboard = false; settings = false }) { Text(if (showYouTube) "アプリ一覧" else "YouTube") }
+                    TextButton(onClick = { showYouTube = false; clipboard = false; settings = !settings }) { Text("設定") }
                     TextButton(onClick = close) { Text("閉じる") }
                 }
                 if (anchorStatus.isNotEmpty()) Text(anchorStatus, color = candy)
                 NativeSessionHost.launcherPlacementMessage.value.takeIf { it.isNotEmpty() }?.let { Text(it, color = candy) }
-                if (clipboard) {
+                if (showYouTube) {
+                    val link = YouTubeLink.parse(videoUrl)
+                    LauncherField("YouTube の動画 URL（省略するとホーム）", videoUrl, { videoUrl = it })
+                    if (link == null) Text("YouTube の動画 URL または共有リンクを入力してください。")
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(enabled = link != null, onClick = {
+                            focus.clearFocus(force = true)
+                            link?.let { youtube(it, false) }
+                        }) { Text("Quest Browser で開く") }
+                        OutlinedButton(enabled = link?.videoId != null, onClick = {
+                            focus.clearFocus(force = true)
+                            link?.let { youtube(it, true) }
+                        }) { Text("Eidolon の動画パネルで開く") }
+                    }
+                } else if (clipboard) {
                     ClipboardShelfPanel(Modifier.weight(1f))
                 } else if (settings) {
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                        TermuxLastStartFailure()
                         launcherControls?.invoke()
                         openConnectionSettings?.let { TextButton(onClick = it) { Text("接続設定") } }
                         for ((source, state) in hosts) {
@@ -273,6 +293,44 @@ fun LauncherSettings(
     }
 }
 
+@Composable
+private fun TermuxLastStartFailure() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val prefs = remember(context) { TermuxStarter.history(context) }
+    var failure by remember(prefs) { mutableStateOf(prefs.getString(TermuxStarter.LastFailure, null)) }
+    DisposableEffect(prefs) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == TermuxStarter.LastFailure) failure = prefs.getString(key, null)
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        failure = prefs.getString(TermuxStarter.LastFailure, null)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    failure?.let { Text("Termux の直近の起動失敗\n$it", color = MaterialTheme.colorScheme.onSurface) }
+    var active by remember { mutableStateOf<String?>(null) }
+    var report by remember { mutableStateOf<String?>(null) }
+    DisposableEffect(Unit) { onDispose { active?.let(TermuxStarter::cancel) } }
+    LaunchedEffect(active) {
+        val token = active ?: return@LaunchedEffect
+        kotlinx.coroutines.delay(10_000)
+        if (active == token) {
+            TermuxStarter.cancel(token)
+            report = "Termux から応答がありませんでした。"
+            active = null
+        }
+    }
+    OutlinedButton(enabled = active == null, onClick = {
+        val token = UUID.randomUUID().toString()
+        active = token
+        report = null
+        val error = TermuxStarter.readPreviousExit(context, token) { result ->
+            if (active == token) { report = result; active = null }
+        }
+        if (error != null) { report = error; active = null }
+    }) { Text(if (active == null) "Termux の前回終了を確認" else "終了履歴を確認中…") }
+    report?.let { Text(it, color = MaterialTheme.colorScheme.onSurface) }
+}
+
 internal class ShelfAppDialog(val source: LauncherSource, val entry: LauncherEntry, val key: String,
     val host: String, val failure: AppFailure, val retry: (() -> Unit)?)
 
@@ -321,7 +379,14 @@ private fun AppFailureDialog(dialog: ShelfAppDialog) {
                 if (dialog.retry != null && waitReason != null) Text("再試行を待つ理由 · $waitReason", color = candy)
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(modifier = Modifier.focusRequester(closeFocus), onClick = dismiss) { Text("閉じる") }
-                    if (dialog.retry != null) OutlinedButton(enabled = waitReason == null, onClick = {
+                    if (dialog.source == LauncherSource.TERMUX && (!latest.connected || latest.menuRefreshFailed)) {
+                        OutlinedButton(enabled = !latest.busy && !latest.menuRefreshing, onClick = {
+                            if (NativeSessionHost.appDialog.value === dialog) {
+                                dismiss()
+                                NativeSessionHost.refreshShelfHost(LauncherSource.TERMUX)
+                            }
+                        }) { Text("Termux に再接続") }
+                    } else if (dialog.retry != null) OutlinedButton(enabled = waitReason == null, onClick = {
                         if (NativeSessionHost.appDialog.value === dialog) {
                             dismiss()
                             dialog.retry.invoke()

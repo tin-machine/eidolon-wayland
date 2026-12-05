@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Button
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
@@ -73,6 +74,7 @@ class MainActivity : AppSystemActivity() {
         override fun run() {
             if (!resumed) return
             if (ownsScene()) NativeSessionHost.guiLiveness(sceneEpoch, activityOwner)
+            openPendingSharedVideo()
             activityHandler.postDelayed(this, 10_000)
         }
     }
@@ -81,7 +83,9 @@ class MainActivity : AppSystemActivity() {
     private fun ownsScene(): Boolean = !isDestroyed && NativeSessionHost.ownsActivityScene(activityOwner,sceneEpoch)
     private val hud by lazy { QuestStatusHud(applicationContext, activityOwner) }
     private val mousepadAnchor by lazy { MousepadAnchor(applicationContext, activityOwner) }
-    private val nativePanels by lazy { SpatialPanelAdapter(mousepadAnchor, ::summonFeedback) }
+    private val nativePanels by lazy {
+        SpatialPanelAdapter(mousepadAnchor, ::summonFeedback, ::playWindowMotion)
+    }
     private var lastSummonPulse = -500L
     private var summonFeedbackGeneration = 0L
     @OptIn(SpatialSDKExperimentalAPI::class)
@@ -125,6 +129,7 @@ class MainActivity : AppSystemActivity() {
     private var settingsKeyboard: PanelKeyboardBridge? = null
     private val settingsRoute = mutableStateOf(SettingsRoute.TOP)
     private val settingsResumeCount = mutableIntStateOf(0)
+    private val windowMotion by lazy { WindowMotionSettings(applicationContext) }
     private var handExtensions = emptySet<String>()
     private val spatialLauncher: SpatialLauncher by lazy {
         SpatialLauncher(applicationContext, ::ownsScene, { view, window ->
@@ -132,8 +137,99 @@ class MainActivity : AppSystemActivity() {
             PanelKeyboardBridge(view, window, linuxKeys = true) { event ->
                 ownsScene() && (mouse.key(event) || keyboard.dispatch(event, "spatial-launcher"))
             }
-        }, { handExtensions })
+        }, { handExtensions }, nativePanels::wantsResizeHands, nativePanels::sampleResizeHands,
+            nativePanels::cancelPhysicalResize, ::openYouTube)
     }
+    private fun motionAllowed(): Boolean =
+        ownsScene() && resumed && observedXr == "FOCUSED" && !NativeSessionHost.themeUi.value.reduced
+
+    private val motionPreview = MotionPreview(::motionAllowed)
+    private val windowTransition = MotionPreview(::motionAllowed)
+
+    private fun playWindowMotion(opening: Boolean, footprint: WindowMotionFootprint, image: () -> SakuraWindowImage?) {
+        if (!motionAllowed()) return
+        val theme = NativeSessionHost.themeUi.value
+        val playback = windowMotion.playback(opening, theme.motion, theme.sakura) ?: return
+        val current = xrScene ?: return
+        val pose = footprint.pose * Pose(Vector3(0f, 0f, -.006f))
+        windowTransition.play(current, systemManager.findSystem<SceneObjectSystem>(), pose, playback, footprint,
+            if (playback.effect.usesWindowMask) image() else null)
+    }
+
+    private fun playMotionPreview(playback: WindowMotionPlayback) {
+        if (!ownsScene() || !resumed || observedXr != "FOCUSED") return
+        val current = xrScene ?: return
+        val eye = current.getViewerPose()
+        val center = (eye * Pose(Vector3(.21f, -.10f, 1.5f))).t
+        val pose = ViewerPanelPlacement.facing(eye.t, center) ?: return
+        motionPreview.play(current, systemManager.findSystem<SceneObjectSystem>(), pose, playback)
+    }
+
+    private val videoPanel = YouTubePanel(
+        viewer = {
+            if (ownsScene() && resumed && (observedXr == "VISIBLE" || observedXr == "FOCUSED"))
+                runCatching { scene.getViewerPose() }.getOrNull() else null
+        },
+        hasInputFocus = { ownsScene() && resumed && observedXr == "FOCUSED" },
+        openBrowser = ::openYouTubeBrowser,
+    )
+
+    private var pendingSharedVideo: YouTubeLink? = null
+
+    private fun receiveSharedVideo(intent: Intent) {
+        if (intent.action != Intent.ACTION_SEND || intent.type != "text/plain") return
+        val text = runCatching {
+            intent.getCharSequenceExtra(Intent.EXTRA_TEXT) ?: intent.clipData
+                ?.takeIf { it.itemCount == 1 }
+                ?.getItemAt(0)?.text
+        }.getOrNull()
+        pendingSharedVideo = YouTubeLink.parseShared(text)
+        if (pendingSharedVideo == null) {
+            Toast.makeText(this, "YouTube の動画リンクを共有してください。", Toast.LENGTH_SHORT).show()
+        }
+        openPendingSharedVideo()
+    }
+
+    private fun openPendingSharedVideo() {
+        val link = pendingSharedVideo ?: return
+        if (!resumed || !ownsScene() || observedXr != "FOCUSED" || xrScene !== scene) return
+        if (videoPanel.show(link)) {
+            pendingSharedVideo = null
+            NativeSessionHost.resetInput()
+        }
+    }
+
+    private fun openYouTube(link: YouTubeLink, inPanel: Boolean) {
+        if (!ownsScene() || !resumed) return
+        NativeSessionHost.resetInput()
+        if (inPanel) {
+            if (!videoPanel.show(link)) Toast.makeText(this, "視点を取得できません。もう一度お試しください。", Toast.LENGTH_SHORT).show()
+        } else openYouTubeBrowser(link)
+    }
+
+    private fun openYouTubeBrowser(link: YouTubeLink) {
+        val intent = packageManager.getLaunchIntentForPackage("com.oculus.vrshell")
+        if (intent != null) {
+            intent.putExtra("intent_data", "systemux://browser")
+            intent.putExtra("uri", link.watchUrl)
+            try {
+                startActivity(intent)
+                return
+            } catch (_: android.content.ActivityNotFoundException) {
+                // The shell may have been updated since package resolution.
+            } catch (_: SecurityException) {
+                // Try the device's HTTPS handler when the shell is unavailable.
+            }
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(link.watchUrl)).setPackage("com.oculus.browser"))
+        } catch (_: android.content.ActivityNotFoundException) {
+            Toast.makeText(this, "Quest Browser が見つかりません。", Toast.LENGTH_SHORT).show()
+        } catch (_: SecurityException) {
+            Toast.makeText(this, "Quest Browser を開けませんでした。", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private var themePickerToken: String? = null
 
     override fun registerFeatures(): List<SpatialFeature> =
@@ -173,6 +269,8 @@ class MainActivity : AppSystemActivity() {
         TerminalImeController.activity(this)
         BuildHooks.imeProbeActivity(this)
         BuildHooks.accept(intent,nativePanels,applicationContext,{scene},{recreate()})
+        if (savedInstanceState == null) receiveSharedVideo(intent)
+        else pendingSharedVideo = YouTubeLink.parseShared(savedInstanceState.getString("pending_shared_video"))
     }
 
     override fun onSceneReady() {
@@ -206,6 +304,7 @@ class MainActivity : AppSystemActivity() {
         refreshMouseScene()
         TerminalImeController.sceneReady {scene}
         BuildHooks.sceneReady(nativePanels,{scene},{recreate()})
+        openPendingSharedVideo()
         Log.i(TAG, "scene_ready version=${BuildConfig.VERSION_CODE} panel=${panel?.id}")
     }
 
@@ -220,7 +319,7 @@ class MainActivity : AppSystemActivity() {
                             LaunchedEffect(NativeSessionHost.pendingSettings.value) { openPendingSettings() }
                             ControlPanel(
                                 ::allowTermux, ::openTermux, mouse.enabled.value,
-                                { if (ownsScene()) mouse.toggle() },
+                                { if (ownsScene()) mouse.toggle() }, ::openYouTube,
                                 launcherControls = { spatialLauncher.Presets() },
                             ) { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) }
                         }
@@ -258,7 +357,8 @@ class MainActivity : AppSystemActivity() {
                         ) { section ->
                             SettingsSection(section, ::chooseTheme, ::allowTermux,
                                 { TermuxServiceSettings(this@MainActivity, settingsResumeCount.intValue, ::openTermux) },
-                                hud, { MouseToggle(mouse.enabled.value) { if (ownsScene()) mouse.toggle() } }, close,
+                                hud, windowMotion, ::playMotionPreview, motionPreview::cancel,
+                                { MouseToggle(mouse.enabled.value) { if (ownsScene()) mouse.toggle() } }, close,
                                 { spatialLauncher.Presets() }, { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) })
                         }
                     }
@@ -269,16 +369,20 @@ class MainActivity : AppSystemActivity() {
                 display = DpPerMeterDisplayOptions(),
                 style = PanelStyleOptions(themeResourceId = R.style.EidolonTheme),
             ) },
-            panelSetupWithComposeView = { view, obj, _ -> view.post {
-                if (ownsScene() && obj.entity != null && settingsWindow?.id == obj.entity?.id) {
-                    bindGrip(R.id.settings_panel, obj)
-                    mouse.track(view)
-                    obj.display?.presentation?.window?.let { window ->
-                        settingsKeyboard?.close()
-                        settingsKeyboard = PanelKeyboardBridge(view, window) { event -> ownsScene() && mouse.key(event) }
+            panelSetupWithComposeView = { view, obj, _ ->
+                val owner = obj.entity
+                val ownerScene = xrScene
+                view.post {
+                    if (owner != null && ownsScene() && xrScene === ownerScene && settingsWindow?.id == owner.id) {
+                        bindGrip(R.id.settings_panel, obj)
+                        mouse.track(view)
+                        obj.display?.presentation?.window?.let { window ->
+                            settingsKeyboard?.close()
+                            settingsKeyboard = PanelKeyboardBridge(view, window) { event -> ownsScene() && mouse.key(event) }
+                        }
                     }
                 }
-            } },
+            },
         ),
         ComposeViewPanelRegistration(
             R.id.terminal_launcher_panel,
@@ -297,13 +401,15 @@ class MainActivity : AppSystemActivity() {
                 }
             } },
         ),
-    ) + hud.registration + spatialLauncher.registrations + nativePanels.registration + nativePanels.decorationRegistration + TerminalImeController.registrations() + BuildHooks.additionalPanels()
+    ) + videoPanel.registration + hud.registration + spatialLauncher.registrations + nativePanels.registration +
+        nativePanels.decorationRegistration + nativePanels.candidateRegistration + TerminalImeController.registrations() + BuildHooks.additionalPanels()
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         TerminalImeController.activity(this)
         BuildHooks.imeProbeActivity(this)
         BuildHooks.accept(intent,nativePanels,applicationContext,{scene},{recreate()})
+        receiveSharedVideo(intent)
     }
 
     @Suppress("DEPRECATION")
@@ -324,6 +430,7 @@ class MainActivity : AppSystemActivity() {
     }
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("theme_picker_token", themePickerToken)
+        outState.putString("pending_shared_video", pendingSharedVideo?.watchUrl)
         super.onSaveInstanceState(outState)
     }
     @Deprecated("Activity result bridge required by Spatial activity")
@@ -367,10 +474,14 @@ class MainActivity : AppSystemActivity() {
         activityHandler.removeCallbacks(guiHeartbeat)
         activityHandler.post(guiHeartbeat)
         refreshMouseScene()
+        openPendingSharedVideo()
         Log.i(TAG, "activity_resumed version=${BuildConfig.VERSION_CODE}")
     }
 
     override fun onPause() {
+        motionPreview.cancel()
+        windowTransition.cancel()
+        videoPanel.cancelMove()
         fixedPanelGrips.values.forEach { it.grip.cancel() }
         deviceMetrics.stop()
         resumed=false
@@ -421,6 +532,7 @@ class MainActivity : AppSystemActivity() {
         if(state != SessionState.FOCUSED) { keyboard.resetShortcutState();TerminalImeController.externalLoss() }
         NativeSessionHost.setXrState(observedXr,sceneEpoch,activityOwner)
         refreshMouseScene()
+        openPendingSharedVideo()
     }
 
     private fun openPendingSettings() {
@@ -470,7 +582,12 @@ class MainActivity : AppSystemActivity() {
                 }
             }
         }
-        if (!focused) fixedPanelGrips.values.forEach { it.grip.cancel() }
+        if (!focused) {
+            motionPreview.cancel()
+            windowTransition.cancel()
+            videoPanel.cancelMove()
+            fixedPanelGrips.values.forEach { it.grip.cancel() }
+        }
         mouse.setFocusedScene(xrScene.takeIf { focused })
         spatialLauncher.setActive(focused)
         if (focused) openPendingSettings()
@@ -478,11 +595,14 @@ class MainActivity : AppSystemActivity() {
 
     override fun onSpatialShutdown() {
         closeSettingsWindow()
+        motionPreview.sceneClosing()
+        windowTransition.sceneClosing()
         fixedPanelGrips.values.forEach { it.close() }
         fixedPanelGrips.clear()
         staticPanelsFaced = false
         mousepadAnchor.close()
         hud.close()
+        videoPanel.close()
         spatialLauncher.close()
         mouse.setFocusedScene(null)
         NativeSessionHost.sceneClosing(activityOwner,sceneEpoch)

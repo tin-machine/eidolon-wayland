@@ -30,7 +30,7 @@ object WindowSlotsCase {
         val expected = linkedMapOf<String, Int>()
         val leases = linkedMapOf<String, String>()
         val targets = linkedMapOf<String, JSONObject>()
-        val result = JSONObject().put("case", "window-slots").put("fixture_revision", "window-slots-v4-four-controls").put("nonce", nonce).put("result", "running")
+        val result = JSONObject().put("case", "window-slots").put("fixture_revision", "window-slots-v5-resize-control").put("nonce", nonce).put("result", "running")
             .put("normal_foot_server", true).put("independent_clients_verified", false).put("physical_input_verified", false).put("hmd_verified", false)
             .put("synthetic_input", true).put("synthetic_visibility", false).put("auto_retry", false).put("checkpoints", rows)
         var handle = 0L
@@ -171,8 +171,12 @@ object WindowSlotsCase {
                 checkGate("controls_enabled", controls?.optBoolean("enabled") == true)
                 checkGate("controls_revision", controls?.optLong("revision", -1) == render.getLong("theme_revision"))
                 checkGate("controls_no_failure", controls?.optLong("failures", -1) == 0L)
-                checkGate("control_entities", controls?.optInt("entities", -1) == 12)
-                checkGate("buttons_ready_target", controls != null && target != null && list(controls.optJSONArray("buttons")).let { buttons -> buttons.size == 3 && buttons.all { it.optBoolean("ready") && same(it.getJSONObject("target"), target) } })
+                val buttons = list(controls?.optJSONArray("buttons"))
+                val actions = buttons.map { it.getString("action") }
+                val expected = listOf("resize", "menu", "move", "close")
+                checkGate("control_entities", controls?.optInt("entities", -1) == buttons.size * 3)
+                checkGate("buttons_ready_target", target != null && (actions == expected || actions == listOf("pin") + expected) &&
+                    buttons.all { it.optBoolean("ready") && same(it.getJSONObject("target"), target) })
                 checkGate("mode_present", badge != null)
                 checkGate("mode_object_ready", badge?.optBoolean("object_ready") == true)
                 checkGate("mode_no_failure", badge?.optLong("failures", -1) == 0L)
@@ -189,8 +193,9 @@ object WindowSlotsCase {
             }
             val controls = adapter.metrics().getJSONObject("window_controls")
             val badges = adapter.metrics().getJSONObject("window_mode_badges")
-            gate("control_entity_owners", controls.getLong("entity_owners") == count * 12L)
-            gate("control_listener_owners", controls.getLong("listener_owners") == count * 4L)
+            val buttons = a.sumOf { list(it.optJSONObject("controls")?.optJSONArray("buttons")).size }.toLong()
+            gate("control_entity_owners", controls.getLong("entity_owners") == buttons * 3)
+            gate("control_listener_owners", controls.getLong("listener_owners") == buttons)
             for (name in listOf("entity_owners", "object_owners", "mesh_owners", "material_owners", "texture_owners", "pixel_slots_in_use")) gate("mode_$name", badges.getLong(name) == count.toLong())
             gate("mode_cleanup_clear", badges.getLong("cleanup_pending_owners") == 0L)
             val menus=adapter.metrics().getJSONObject("window_menus")

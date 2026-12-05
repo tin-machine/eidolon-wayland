@@ -45,7 +45,7 @@ object WindowControlsCase {
         val requests=ConcurrentHashMap<String,String>()
         val completions=ConcurrentHashMap<String,String>()
         val rows=JSONArray()
-        val result=JSONObject().put("case",name).put("fixture_revision",when(name) {"window-size"->"window-size-v3-group-navigation";"window-move"->"window-move-v2-four-controls";else->"window-controls-v3-four-controls"}).put("nonce",nonce).put("result","running")
+        val result=JSONObject().put("case",name).put("fixture_revision",when(name) {"window-size"->"window-size-v3-group-navigation";"window-move"->"window-move-v3-resize-control";else->"window-controls-v4-resize-control"}).put("nonce",nonce).put("result","running")
             .put("consumer","SDK").put("synthetic_input",true).put("synthetic_visibility",false)
             .put("physical_input_verified",false).put("hmd_verified",false).put("text_verified",false)
             .put("dispatch","Scene.onInput").put("raycast","Scene.lineSegmentIntersect")
@@ -74,6 +74,11 @@ object WindowControlsCase {
         fun row(window:String)=items(adapter.metrics().getJSONArray("targets")).first {it.getJSONObject("target").getString("window")==window}
         fun controls(window:String)=row(window).getJSONObject("controls")
         fun button(window:String,action:String)=items(controls(window).getJSONArray("buttons")).first {it.getString("action")==action}
+        fun checkControlOwners(windows: List<String>) {
+            val count = windows.sumOf { controls(it).getJSONArray("buttons").length() }.toLong()
+            val resources = adapter.metrics().getJSONObject("window_controls")
+            check(resources.getLong("entity_owners") == count * 3 && resources.getLong("listener_owners") == count)
+        }
         fun ready(s:JSONObject,count:Int):Boolean {
             if(s.optString("state")!="Ready" || !s.getBoolean("activity_visible") || s.getString("xr_state")!="FOCUSED" || windows(s).size!=count) return false
             val rendered=items(s.getJSONObject("render").getJSONArray("targets"))
@@ -82,9 +87,12 @@ object WindowControlsCase {
                 val target=row.getJSONObject("target")
                 val c=row.optJSONObject("controls")
                 val badge=row.optJSONObject("mode_badge")
+                val buttons = c?.optJSONArray("buttons")?.let(::items).orEmpty()
+                val actions = buttons.map { it.getString("action") }
                 badge?.optBoolean("object_ready")==true && badge.optLong("failures")==0L && c?.optBoolean("enabled")==true && c.optLong("revision")==s.getJSONObject("render").getLong("theme_revision") &&
-                    c.optLong("failures")==0L && c.optInt("entities")==12 &&
-                    items(c.getJSONArray("buttons")).size==3 && items(c.getJSONArray("buttons")).all {it.optBoolean("ready") && same(it.getJSONObject("target"),target)} &&
+                    c.optLong("failures")==0L && c.optInt("entities")==buttons.size * 3 &&
+                    (actions == listOf("resize", "menu", "move", "close") || actions == listOf("pin", "resize", "menu", "move", "close")) &&
+                    buttons.all {it.optBoolean("ready") && same(it.getJSONObject("target"),target)} &&
                     rendered.any {same(it.getJSONObject("key"),target) && it.getLong("frames")>0} &&
                     NativeSessionHost.inputTarget(target.toString())?.epoch==s.getLong("input_resets")
             }
@@ -163,8 +171,7 @@ object WindowControlsCase {
             val p=pose(first);val local=p.inverse()*getAbsoluteTransform(c).t
             oldCloseRay=ray(p,local.x.toDouble(),local.y.toDouble(),local.z.toDouble());oldCloseEntity=c.id.toString()
             result.put("geometry",proof).put("geometry_observed",true)
-            val r=adapter.metrics().getJSONObject("window_controls")
-            check(r.getLong("entity_owners")==18L && r.getLong("listener_owners")==6L)
+            checkControlOwners(listOf(first,second))
             val badges=adapter.metrics().getJSONObject("window_mode_badges")
             for(field in listOf("entity_owners","object_owners","mesh_owners","material_owners","texture_owners")) check(badges.getLong(field)==2L)
             modeTextures=badges.getLong("texture_create_calls");modeUpdates=badges.getLong("texture_updates")
@@ -269,6 +276,23 @@ object WindowControlsCase {
                         }
                         "geometry" -> if(SystemClock.elapsedRealtime()>=settled && ready(s,2)) {
                             geometry(s);pointerButtons=checkNotNull(input).getJSONObject("pointer").getLong("buttons")
+                            if (name == "window-controls") {
+                                click(second, "resize");stage="resize_waiting"
+                            } else {
+                                selectWindow(firstKey);stage="focus_first"
+                            }
+                        }
+                        "resize_waiting" -> if (ready(s,2) && button(second, "resize").optBoolean("active")) {
+                            check(!button(first, "resize").optBoolean("active"))
+                            check(row(second).getJSONObject("mode_badge").getString("mode") == "RESIZE_WAIT")
+                            check(input?.getJSONObject("pointer")?.getLong("buttons") == pointerButtons)
+                            click(second, "resize");stage="resize_cancelled"
+                        }
+                        "resize_cancelled" -> if (ready(s,2) && !button(second, "resize").optBoolean("active")) {
+                            val resize = adapter.metrics().getJSONObject("two_hand_resize")
+                            check(resize.getString("status") == "cancelled" && resize.getString("reason") == "resize_button")
+                            check(input?.getJSONObject("pointer")?.getLong("buttons") == pointerButtons)
+                            result.put("resize_button_target_and_cancel", true)
                             selectWindow(firstKey);stage="focus_first"
                         }
                         "focus_first" -> if(focused(s,firstKey) && requestAccepted("focus",firstKey)) {
@@ -394,8 +418,7 @@ object WindowControlsCase {
                             check(windows(s).single().getString("window")==second && adapter.windowEntity(first)==null)
                             check(same(row(second).getJSONObject("target"),secondKey))
                             val hit=intersect(checkNotNull(oldCloseRay));check(hit?.entity?.id?.toString()!=oldCloseEntity)
-                            val resources=adapter.metrics().getJSONObject("window_controls")
-                            check(resources.getLong("entity_owners")==9L && resources.getLong("listener_owners")==3L)
+                            checkControlOwners(listOf(second))
                             check(adapter.metrics().getJSONObject("window_mode_badges").getLong("entity_owners")==1L)
                             result.put("closed_only_captured_window",true).put("retired_control_no_hit",true)
                             record("close_ack_and_retired_mesh",s);probe("9101203",firstKey,revision);stage="retired_target"

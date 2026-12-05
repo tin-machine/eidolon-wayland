@@ -69,6 +69,24 @@ class EidolonCtlTest(unittest.TestCase):
         ), self.assertRaisesRegex(ValueError, "stale"):
             cli.show_window(args)
 
+    def test_resize_binds_hand_side_and_only_sends_rays_for_press_and_move(self):
+        args = SimpleNamespace(adb="adb", serial="known-target", window_id="1:2:3:4", generation="5",
+                               left="press", right=None, ray=[-.2, 0, -1, 0, 0, 1])
+        with patch.object(cli, "broadcast", return_value=(self.broadcast(resize="armed"), self.nonce)) as sender:
+            self.assertEqual(cli.resize_window(args), {"resize": "armed"})
+        sender.assert_called_once_with("adb", "known-target", "RESIZE", {
+            "window": "1:2:3:4", "generation": "5", "operation": "press", "side": "left", "ray": "-0.2,0,-1,0,0,1",
+        })
+        args.left, args.right, args.ray = None, "lost", None
+        with patch.object(cli, "broadcast", return_value=(self.broadcast(resize="cancelled"), self.nonce)) as sender:
+            self.assertEqual(cli.resize_window(args), {"resize": "cancelled"})
+        sender.assert_called_once_with("adb", "known-target", "RESIZE", {
+            "window": "1:2:3:4", "generation": "5", "operation": "lost", "side": "right",
+        })
+        args.right = "status"
+        with patch.object(cli, "broadcast", return_value=(self.broadcast(resize="waiting"), self.nonce)):
+            self.assertEqual(cli.resize_window(args), {"resize": "waiting"})
+
     def test_press_polls_the_original_request_until_the_pose_is_applied(self):
         args = SimpleNamespace(
             adb="adb", serial="known-target", action="press", window_id="1:2:3:4", generation="5",

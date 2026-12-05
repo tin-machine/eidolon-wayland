@@ -53,7 +53,13 @@ internal class PointerButtons {
 }
 
 /** SDKから小DTOだけを渡す。描画済み製品target以外は入力を消費しない。 */
-class InputAdapter(target: JSONObject, private val sdkScope:SdkResourceScope?=null, private val editSource: (Entity,Int,Int)->Unit = { _, _, _ -> }) : InputListener {
+class InputAdapter(
+    target: JSONObject,
+    private val sdkScope: SdkResourceScope? = null,
+    private val resizeGrip: (Entity, Int) -> Unit = { _, _ -> },
+    private val resizeTrackingLost: (Entity) -> Unit = {},
+    private val editSource: (Entity, Int, Int) -> Unit = { _, _, _ -> },
+) : InputListener {
     @Volatile internal var summonInput: ((Entity, Int, Int, NativeSessionHost.InputTarget, Boolean) -> Boolean)? = null
     @Volatile private var suppressed=false
     fun setSuppressed(value: Boolean) { if(suppressed!=value) {suppressed=value;capture=null;synchronized(inputLock) {clearLocal()} } }
@@ -63,6 +69,7 @@ class InputAdapter(target: JSONObject, private val sdkScope:SdkResourceScope?=nu
     @Volatile private var capture: Capture? = null
     @Volatile private var closed = false
     private val inputLock = Any()
+    internal fun hasPressedButtons(): Boolean = synchronized(inputLock) { sources.values.any { it.buttons.pressed != 0 } }
     private data class Source(var armedThumb: Int=0, var xAxis: Boolean=false, var yAxis: Boolean=false,
         var pointerAxes: List<Double>?=null, var lastScroll: Long=0) {
         val buttons = PointerButtons()
@@ -165,6 +172,10 @@ class InputAdapter(target: JSONObject, private val sdkScope:SdkResourceScope?=nu
                 .put("callback_thread", Process.myTid()).put("source", sourceOfInput.id.toString()))
             return false
         }
+        val grip = changed and state and PanelGrip.SQUEEZE
+        if (Integer.bitCount(grip) == 1 && receiver.entity?.id == hitInfo.entity?.id) {
+            post { if (!closed && !suppressed) resizeGrip(sourceOfInput, grip) }
+        }
         val ticket=inputTarget(target) ?: return false
         if (changed and (ButtonBits.ButtonMenu or ButtonBits.ButtonSystem)!=0) { NativeSessionHost.resetInput();return false }
         val position=uv(receiver,hitInfo)
@@ -195,7 +206,11 @@ class InputAdapter(target: JSONObject, private val sdkScope:SdkResourceScope?=nu
     }
     override fun onPointerEvent(receiver: SceneObject, hitInfo: HitInfo, type: Int, sourceOfInput: Entity, scrollInfo: Vector2, semanticType: Int) {
         if (closed || suppressed || NativeSessionHost.isLayoutEditing() || capture!=null || WristInputOwnership.owns(sourceOfInput)) return
-        if (type==PointerEventType.Cancel.id) { leave(sourceOfInput.id,true);return }
+        if (type==PointerEventType.Cancel.id) {
+            post { if (!closed) resizeTrackingLost(sourceOfInput) }
+            leave(sourceOfInput.id, true)
+            return
+        }
         if (type==PointerEventType.Unhover.id) { onHoverStop(receiver,sourceOfInput);return }
         // Spatial SDK reports both A and Trigger as semantic Select. Use the
         // raw button callback for the right Touch on product windows, where

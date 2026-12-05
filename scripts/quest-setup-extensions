@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 
 from quest_device import QuestDevice, PACKAGE, work_root
@@ -15,6 +16,7 @@ from quest_device import QuestDevice, PACKAGE, work_root
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--serial", required=True)
 parser.add_argument("--japanese-artifacts", type=Path)
+parser.add_argument("--exit-reader-jar", type=Path, help="ビルド済みの Termux 終了履歴 reader")
 parser.add_argument("--grant-run-command", action="store_true")
 parser.add_argument("--artifact-root", type=Path)
 args = parser.parse_args()
@@ -27,7 +29,17 @@ run.mkdir(mode=0o700, parents=True)
 device = QuestDevice(args.serial, run)
 device.validate()
 repo = Path(__file__).resolve().parents[1]
-files = {"usr/bin/eidolon-start": (repo / "scripts/termux/eidolon-start").read_bytes()}
+files = {"usr/bin/" + name: (repo / "scripts/termux" / name).read_bytes()
+         for name in ("eidolon-start", "eidolon-exit-history")}
+reader = args.exit_reader_jar
+sdk = Path(os.environ.get("ANDROID_HOME", "/opt/android-sdk"))
+if reader is None and (sdk / "build-tools/35.0.0/d8").is_file() and (sdk / "platforms/android-36/android.jar").is_file() and shutil.which("javac"):
+    reader = run / "exit-history.jar"
+    subprocess.run([str(repo / "scripts/build-termux-exit-reader"), str(reader)], check=True)
+if reader is not None:
+    files["usr/libexec/eidolon/exit-history.jar"] = reader.read_bytes()
+else:
+    print("終了履歴 reader の導入を省略します。導入には --exit-reader-jar を指定できます。")
 if args.japanese_artifacts:
     artifacts = args.japanese_artifacts
     manifest = json.loads((artifacts / "manifest.json").read_text())
@@ -52,7 +64,9 @@ backup=root/'home/.local/state/eidolon/setup-backups'
 backup.mkdir(parents=True,exist_ok=True,mode=0o700)
 def save(path,data,mode):
     if path.is_symlink(): raise RuntimeError('symlink destination')
-    if path.exists() and path.read_bytes()==data: return
+    if path.exists() and path.read_bytes()==data:
+        if path.name == "exit-history.jar": path.chmod(mode)
+        return
     if path.exists():
         previous=path.read_bytes(); digest=hashlib.sha256(previous).hexdigest()
         (backup/(path.name+'.'+digest)).write_bytes(previous)
@@ -65,7 +79,7 @@ for relative,encoded in files.items():
     data=base64.b64decode(encoded,validate=True)
     path=root/relative
     mode=0o700 if relative.startswith('usr/bin/') or relative.endswith('/ttyskk') else 0o600
-    save(path,data,mode)
+    save(path,data,0o400 if relative=="usr/libexec/eidolon/exit-history.jar" else mode)
 props=root/'home/.termux/termux.properties'
 old=props.read_text() if props.exists() else ''
 pattern=r'(?m)^\s*allow-external-apps\s*=.*$'

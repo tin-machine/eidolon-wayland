@@ -139,10 +139,10 @@ slotは旧targetのdestroy ack後だけ再利用する。SDK registration一つ�
 
 I04では`resize_logical(target,width,height)`、`set_physical_size(target,size)`、
 `physical_size_applied(target,size_command,size)`を追加した。
-logical要求は320×200〜2048×2048、`size`は`{width_m,height_m}`で両方0.25〜3mの有限値。
+logical要求は320×200〜6144×6144。窓の現在の描画バッファと論理サイズから装飾の余白と描画倍率を求め、各バッファが6144 px以内に収まる論理寸法を使う。`size`は`{width_m,height_m}`で両方0.25〜9mの有限値。
 SDKの適用ackは元のsize command IDと希望値が一致する場合だけ受け付ける。
 initial defaultのsize commandはnullで、全target tupleの世代照合は同じように行う。
-configureのackと新画像commitは別で、5秒未応答はwindowのresize診断へ記録し、旧画像を維持する。
+configureのackと新画像commitは別で、5秒未応答はwindowのresize診断へ記録し、旧画像を維持する。要求面積が2048×2048 pxを超える場合は画像転送に20秒、両手操作ではSDK表示確定まで合計25秒を待つ。
 SDKのphysical sizeだけを変えた場合はWayland configureを発行しない。
 
 B03では`scene_ready`・`set_xr_state`・`reset_input`と、Activity可視性を独立に伝える`set_activity_state(visible: bool)`を実装する。H01でdebug用`helper_probe(nonce)`を追加し、releaseではNOT_READYとする。R01–R03では`nativeAttachSurface`と`surface_lost(target)`を追加し、targetは全tupleを含むstrict objectとする。detach受付と実際の`surface_detached {target}`を区別する。未実装tagは拒否する。`onPause`でSDKのXR状態を上書きしない。runtime再作成後はhostが最新のscene/XR/Activity状態を再送する。
@@ -184,9 +184,9 @@ external fun nativeProvideCredential(
 | render snapshot | windowごとに描画中1＋最新待機1。古い待機画像を所有権ごと解放 |
 | 論理toplevel / 表示panel | 8 / 最初1、I05後2。診断UIとpassthroughは別に消費を観測 |
 | client / surface | 4 / 合計64。超過は対象clientへprotocolエラー/切断 |
-| buffer | 幅・高さは装飾を含め1〜2064 px、最大16 MiB。stride/offset込みの実mappingも検査 |
-| SHM mapping | client 64 MiB、全体128 MiB、pool 8/client |
-| 所有済みpixel | 全体128 MiB。cache・pending・描画中の重複参照は同じallocationとして計上 |
+| buffer | width/height 1〜6144、最大144 MiB。stride/offset込みの実mappingも検査 |
+| SHM mapping | client 320 MiB、compositorごとに384 MiB、pool 16/client |
+| 所有済みpixel | 全体384 MiB。cache・pending・描画中の重複参照は同じallocationとして計上 |
 | SSH forward channel | 8。同時copyを無制限にspawnしない |
 | exec診断出力 | stdout/stderr各64 KiB ring。上限後も読み捨てを続ける |
 

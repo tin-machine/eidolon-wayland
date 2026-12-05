@@ -22,6 +22,21 @@ fn raster_slots() -> std::collections::BTreeMap<eidolon_theme::manifest::Slot, [
     ])
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct MotionCatalog {
+    id: String,
+    presets: std::collections::BTreeMap<String, eidolon_theme::manifest::MotionPreset>,
+}
+
+impl MotionCatalog {
+    fn from_manifest(manifest: &eidolon_theme::manifest::Manifest) -> Option<Self> {
+        (!manifest.motion.is_empty()).then_some(Self {
+            id: manifest.id.clone(),
+            presets: manifest.motion.clone(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
     pub selection: ThemeSelection,
@@ -30,6 +45,9 @@ pub struct Report {
     pub imported_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imported_hud: Option<eidolon_theme::hud::Profile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sakura: Option<eidolon_theme::manifest::Sakura>,
+    pub imported_motion: Option<MotionCatalog>,
     pub loading: bool,
     pub import_token: Option<String>,
     pub applied_revision: u64,
@@ -45,6 +63,7 @@ struct Pending {
     revision: Option<u64>,
     theme: Option<Arc<CompiledTheme>>,
     source: Option<Arc<[u8]>>,
+    persist: bool,
 }
 pub struct Controller {
     loader: Loader,
@@ -76,8 +95,23 @@ impl Controller {
         controller.value.selection = ThemeSelection::Off;
         controller.report.imported_available = controller.value.imported.is_some();
         controller.report.imported_hud = controller.value.imported_hud.clone();
-        if selection != ThemeSelection::Off || reduced {
+        controller.report.imported_motion = controller
+            .value
+            .imported
+            .as_deref()
+            .and_then(|bytes| eidolon_theme::package::decode(bytes).ok())
+            .and_then(|bundle| bundle.manifest().ok())
+            .as_ref()
+            .and_then(MotionCatalog::from_manifest);
+        if selection != ThemeSelection::Off
+            || reduced
+            || controller.value.window_controls != Default::default()
+        {
             controller.select(selection, reduced, render);
+            // Restoring display state must not rewrite valid settings on startup.
+            if let Some(pending) = controller.pending.as_mut() {
+                pending.persist = false;
+            }
         }
         Ok(controller)
     }
@@ -104,9 +138,18 @@ impl Controller {
                 self.value.imported_hud = pending
                     .theme
                     .as_ref()
-                    .and_then(|theme| theme.manifest.hud.clone());
+                    .and_then(|theme| theme.manifest.hud.clone())
+                    .map(|hud| self.value.hud_preferences.with_appearance(hud));
                 self.report.imported_hud = self.value.imported_hud.clone();
+                self.report.imported_motion = pending
+                    .theme
+                    .as_ref()
+                    .and_then(|theme| MotionCatalog::from_manifest(&theme.manifest));
             }
+            self.report.sakura = pending
+                .theme
+                .as_ref()
+                .and_then(|theme| theme.manifest.sakura);
             self.report.selection = self.value.selection;
             self.report.reduced_motion = self.value.reduced_motion;
             self.report.applied_revision = revision;
@@ -114,7 +157,9 @@ impl Controller {
             self.report.import_token = None;
             self.report.loading = false;
             self.report.error = None;
-            self.store.save(self.value.clone());
+            if pending.persist {
+                self.store.save(self.value.clone());
+            }
         } else if snapshot.theme_attempted_revision == revision {
             self.fail(snapshot.theme_error.unwrap_or("THEME_GPU_FAILED"));
         }
@@ -155,9 +200,11 @@ impl Controller {
             revision: None,
             theme: None,
             source: None,
+            persist: true,
         };
         if selection == ThemeSelection::Off {
-            match render.request_theme(None, reduced) {
+            match render.request_appearance(None, reduced, Some(self.value.window_controls.clone()))
+            {
                 Ok(revision) => pending.revision = Some(revision),
                 Err(status) => {
                     self.report.loading = false;
@@ -230,6 +277,7 @@ impl Controller {
                     revision: None,
                     theme: None,
                     source: None,
+                    persist: true,
                 });
                 Status::Accepted
             }
@@ -254,7 +302,11 @@ impl Controller {
             match completion.result {
                 Ok(theme) => {
                     let pending = self.pending.as_mut().unwrap();
-                    match render.request_theme(Some(theme.clone()), pending.reduced_motion) {
+                    match render.request_appearance(
+                        Some(theme.clone()),
+                        pending.reduced_motion,
+                        Some(self.value.window_controls.clone()),
+                    ) {
                         Ok(revision) => {
                             pending.theme = Some(theme);
                             pending.source = completion.source;

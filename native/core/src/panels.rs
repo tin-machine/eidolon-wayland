@@ -5,6 +5,7 @@ use eidolon_model::{
     limits,
     state::Status,
     surface::TargetKey,
+    window::LogicalSize,
 };
 use serde::Serialize;
 
@@ -16,16 +17,45 @@ pub struct PanelCommand {
     pub applied: bool,
     pub slot: usize,
     pub error: Option<&'static str>,
-    pub decoration: Option<DecorationLayout>,
+    #[serde(flatten)]
+    pub layout: PanelLayout,
     /// Requires the exact v3 Create lease and observed SDK retirement receipts.
     pub v3_evidence_required: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DecorationLayout {
-    pub content: eidolon_model::window::LogicalSize,
-    pub canvas: eidolon_model::window::LogicalSize,
+    pub content: LogicalSize,
+    pub canvas: LogicalSize,
     pub content_origin: [u32; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PanelLayout {
+    pub surface_size: LogicalSize,
+    pub decoration: Option<DecorationLayout>,
+}
+impl PanelLayout {
+    pub fn for_content(content: LogicalSize, decoration: Option<DecorationLayout>) -> Self {
+        let canvas = decoration.as_ref().map_or(content, |layout| layout.canvas);
+        let maximum = limits::PRODUCER_DIMENSION;
+        let divisor = canvas.width.max(canvas.height).max(maximum);
+        let fit = |length: u32| {
+            ((length * maximum + divisor / 2) / divisor).max(limits::MIN_PRODUCER_DIMENSION)
+        };
+        Self {
+            surface_size: LogicalSize {
+                width: fit(canvas.width),
+                height: fit(canvas.height),
+            },
+            decoration,
+        }
+    }
+}
+impl Default for PanelLayout {
+    fn default() -> Self {
+        Self::for_content(LogicalSize::new(1024, 768).unwrap(), None)
+    }
 }
 
 #[derive(Default)]
@@ -83,7 +113,7 @@ impl Controller {
         scene: Option<SceneEpoch>,
         mapped: &[(SessionId, WindowId)],
         may_create: bool,
-        layouts: &[(SessionId, WindowId, DecorationLayout)],
+        layouts: &[(SessionId, WindowId, PanelLayout)],
     ) -> Result<(), &'static str> {
         for slot in &mut self.visible {
             if slot.is_some_and(|key| !mapped.contains(&key)) {
@@ -105,7 +135,7 @@ impl Controller {
         scene: Option<SceneEpoch>,
         mapped: &[(SessionId, WindowId)],
         may_create: bool,
-        layouts: &[(SessionId, WindowId, DecorationLayout)],
+        layouts: &[(SessionId, WindowId, PanelLayout)],
         assignments: &[(usize, SessionId, WindowId)],
     ) -> Result<(), &'static str> {
         let mut visible = [None; limits::VISIBLE_PANELS];
@@ -129,13 +159,14 @@ impl Controller {
         scene: Option<SceneEpoch>,
         mapped: &[(SessionId, WindowId)],
         may_create: bool,
-        layouts: &[(SessionId, WindowId, DecorationLayout)],
+        layouts: &[(SessionId, WindowId, PanelLayout)],
     ) -> Result<(), &'static str> {
         let layout = |session, window| {
             layouts
                 .iter()
                 .find(|(s, w, _)| *s == session && *w == window)
                 .map(|(_, _, l)| l.clone())
+                .unwrap_or_default()
         };
         self.failed.retain(|(session, window, failed_scene)| {
             scene == Some(*failed_scene)
@@ -145,7 +176,7 @@ impl Controller {
                         && command.target.window == *window
                         && command.target.scene == *failed_scene
                         && command.error.is_some()
-                        && command.decoration != layout(*session, *window)
+                        && command.layout != layout(*session, *window)
                 })
         });
         let obsolete: Vec<_> = self
@@ -154,8 +185,7 @@ impl Controller {
             .filter(|command| {
                 command.action == Action::Create
                     && (scene != Some(command.target.scene)
-                        || command.decoration
-                            != layout(command.target.session, command.target.window)
+                        || command.layout != layout(command.target.session, command.target.window)
                         || self.visible[command.slot]
                             != Some((command.target.session, command.target.window)))
             })
@@ -199,7 +229,7 @@ impl Controller {
                 applied: false,
                 slot,
                 error: None,
-                decoration: layout(session, window),
+                layout: layout(session, window),
                 v3_evidence_required: false,
             });
         }
@@ -328,11 +358,14 @@ mod tests {
         let layouts = [(
             mapped[0].0,
             mapped[0].1,
-            DecorationLayout {
-                content: LogicalSize::new(1024, 768).unwrap(),
-                canvas: LogicalSize::new(1280, 1280).unwrap(),
-                content_origin: [128, 256],
-            },
+            PanelLayout::for_content(
+                LogicalSize::new(1024, 768).unwrap(),
+                Some(DecorationLayout {
+                    content: LogicalSize::new(1024, 768).unwrap(),
+                    canvas: LogicalSize::new(1280, 1280).unwrap(),
+                    content_origin: [128, 256],
+                }),
+            ),
         )];
         panels
             .reconcile_layouts(scene, &mapped, true, &layouts)
@@ -350,7 +383,7 @@ mod tests {
         panels.reconcile(scene, &mapped, true).unwrap();
         let plain = panels.snapshot()[0].clone();
         assert_eq!(plain.action, Action::Create);
-        assert!(plain.decoration.is_none() && plain.error.is_none());
+        assert!(plain.layout.decoration.is_none() && plain.error.is_none());
         assert!(plain.target.generation > failed.target.generation);
     }
     #[test]
@@ -366,7 +399,11 @@ mod tests {
             canvas: LogicalSize::new(1280, 1280).unwrap(),
             content_origin: [128, 256],
         };
-        let layouts = [(mapped[0].0, mapped[0].1, layout.clone())];
+        let layouts = [(
+            mapped[0].0,
+            mapped[0].1,
+            PanelLayout::for_content(layout.content, Some(layout.clone())),
+        )];
         panels
             .reconcile_layouts(scene, &mapped, true, &layouts)
             .unwrap();
@@ -383,13 +420,69 @@ mod tests {
             .unwrap();
         let current = panels.snapshot()[0].clone();
         assert!(current.target.generation > old.target.generation);
-        assert_eq!(current.decoration, Some(layout));
+        assert_eq!(current.layout.decoration, Some(layout));
+        assert_eq!(
+            current.layout.surface_size,
+            LogicalSize::new(1280, 1280).unwrap()
+        );
         assert_eq!(
             panels.acknowledge(old.command_seq, old.target, Action::Create, true),
             Status::Stale
         );
         panels.reconcile(scene, &mapped, true).unwrap();
         assert_eq!(panels.snapshot()[0].action, Action::Destroy);
+    }
+    #[test]
+    fn plain_surface_uses_committed_size_and_waits_for_old_generation_to_retire() {
+        let mut panels = Controller::default();
+        let scene = Some(SceneEpoch::new(1).unwrap());
+        let [(session, window)] = mapped();
+        let assignments = [(0, session, window)];
+        panels
+            .reconcile_assigned(scene, &mapped(), true, &[], &assignments)
+            .unwrap();
+        let old = panels.snapshot()[0].clone();
+        let content = LogicalSize::new(1273, 955).unwrap();
+        let next = [(session, window, PanelLayout::for_content(content, None))];
+        panels
+            .reconcile_assigned(scene, &mapped(), true, &next, &assignments)
+            .unwrap();
+        let retiring = panels.snapshot()[0].clone();
+        assert_eq!(retiring.action, Action::Destroy);
+        assert_eq!(retiring.target, old.target);
+        assert!(!panels.accepts(old.target));
+        assert_eq!(panels.snapshot().len(), 1);
+
+        panels.acknowledge(retiring.command_seq, retiring.target, Action::Destroy, true);
+        panels
+            .reconcile_assigned(scene, &mapped(), true, &next, &assignments)
+            .unwrap();
+        let current = &panels.snapshot()[0];
+        assert!(current.target.generation > old.target.generation);
+        assert_eq!(current.layout.surface_size, content);
+        assert!(current.layout.decoration.is_none());
+        let wire = serde_json::to_value(current).unwrap();
+        assert_eq!(
+            wire["surface_size"],
+            serde_json::json!({"width":1273,"height":955})
+        );
+    }
+    #[test]
+    fn large_surface_fits_the_producer_limit() {
+        let content = LogicalSize::new(6144, 3072).unwrap();
+        assert_eq!(
+            PanelLayout::for_content(content, None).surface_size,
+            LogicalSize::new(2048, 1024).unwrap(),
+        );
+        let decoration = DecorationLayout {
+            content,
+            canvas: LogicalSize::new(6144, 6144).unwrap(),
+            content_origin: [0, 1536],
+        };
+        assert_eq!(
+            PanelLayout::for_content(content, Some(decoration)).surface_size,
+            LogicalSize::new(2048, 2048).unwrap(),
+        );
     }
     #[test]
     fn nine_slots_keep_tenth_logical_and_wait_for_destroy_before_reuse() {

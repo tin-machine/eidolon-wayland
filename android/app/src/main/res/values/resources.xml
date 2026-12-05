@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="open_shared_youtube">Eidolon の動画ビューアーで開く</string>
     <item name="quest_status_hud" type="id" />
     <item name="native_panel" type="id" />
     <item name="decoration_panel" type="id" />
-    <item name="settings_panel" type="id" />
+    <item name="ime_candidate_overflow_panel" type="id" />
     <item name="phase0_panel" type="id" />
+    <item name="settings_panel" type="id" />
     <style name="EidolonTheme" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowBackground">@android:color/transparent</item>

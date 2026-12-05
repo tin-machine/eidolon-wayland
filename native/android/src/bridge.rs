@@ -588,6 +588,20 @@ pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeUiSn
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeCandidateOverflow<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    handle: jlong,
+    revision: jlong,
+) -> JByteArray<'a> {
+    env.with_env(|env| match global().candidate_overflow_rgba(handle, revision as u64) {
+        Some(rgba) => env.byte_array_from_slice(&rgba),
+        None => Ok(JByteArray::null()),
+    })
+    .resolve_with::<BridgePolicy, _>(|| handle)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeCatalogUi<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,

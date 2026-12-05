@@ -91,6 +91,7 @@ internal data class LauncherCapacity(
 
         fun observe(primaryApps: Int, independentTermuxApp: Boolean, ubuntuPrimary: Boolean,
                     ubuntuNeedsWorkspace: Boolean, termuxNeedsWorkspace: Boolean,
+                    skippedWorkspaces: Set<Int> = emptySet(),
                     workspace: (Int) -> Workspace): LauncherCapacity {
             var used = primaryApps + if (independentTermuxApp) 1 else 0
             var next: Int? = null
@@ -98,7 +99,8 @@ internal data class LauncherCapacity(
                 when (workspace(slot)) {
                     Workspace.APP -> used++
                     Workspace.BROWSING -> Unit
-                    Workspace.FREE -> if (next == null && (slot != 2 || ubuntuPrimary)) next = slot
+                    Workspace.FREE -> if (next == null && (slot != 2 || ubuntuPrimary) && slot !in skippedWorkspaces)
+                        next = slot
                 }
             }
             return LauncherCapacity(used, next.takeIf { used < MAX_APPS }, ubuntuNeedsWorkspace, termuxNeedsWorkspace)

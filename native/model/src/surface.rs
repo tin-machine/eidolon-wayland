@@ -37,10 +37,10 @@ impl TargetKey {
 }
 
 pub fn validate_dimensions(width: i32, height: i32) -> Result<(), Status> {
-    if width < 32
-        || height < 32
-        || width as u32 > limits::WINDOW_DIMENSION
-        || height as u32 > limits::WINDOW_DIMENSION
+    if width < limits::MIN_PRODUCER_DIMENSION as i32
+        || height < limits::MIN_PRODUCER_DIMENSION as i32
+        || width as u32 > limits::PRODUCER_DIMENSION
+        || height as u32 > limits::PRODUCER_DIMENSION
     {
         return Err(Status::InvalidArgument);
     }

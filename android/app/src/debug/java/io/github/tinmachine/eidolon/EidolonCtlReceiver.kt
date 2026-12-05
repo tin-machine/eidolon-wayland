@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Base64
+import com.meta.spatial.core.Vector3
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -21,6 +22,11 @@ class EidolonCtlReceiver : BroadcastReceiver() {
                     val windows = listWindows() ?: return@runCatching "runtime_unavailable"
                     response.put("windows", windows)
                     WindowGroupsCase.cliVisibilityObserved(windows)
+                    "ok"
+                }
+                "${context.packageName}.CTL_WINDOW_RESIZE" -> {
+                    if (!BuildHooks.imeProductProbeAllowed()) return@runCatching "busy"
+                    response.put("resize", resize(intent))
                     "ok"
                 }
                 "${context.packageName}.CTL_WINDOW_SHOW" -> {
@@ -122,6 +128,28 @@ class EidolonCtlReceiver : BroadcastReceiver() {
             response.toString().toByteArray(Charsets.UTF_8),
             Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
         )
+    }
+
+    private fun resize(intent: Intent): String {
+        val view = adapter ?: return "runtime_unavailable"
+        val action = intent.getStringExtra("operation") ?: return "invalid"
+        val expectsRay = action in setOf("press", "move")
+        val keys = setOf("nonce", "operation", "window", "generation", "side")
+        if (intent.extras?.keySet() != if (expectsRay) keys + "ray" else keys) return "invalid"
+        val target = target(intent) ?: return "invalid"
+        val side = when (intent.getStringExtra("side")) {
+            "left" -> TwoHandWindowResize.Side.LEFT
+            "right" -> TwoHandWindowResize.Side.RIGHT
+            else -> return "invalid"
+        }
+        val ray = if (expectsRay) {
+            val raw = intent.getStringExtra("ray")?.takeIf { it.length <= 256 } ?: return "invalid"
+            val parts = raw.split(',', limit = 7).map { it.toFloatOrNull() ?: return "invalid" }
+            if (parts.size != 6 || parts.any { !it.isFinite() || it !in -100f..100f }) return "invalid"
+            TwoHandWindowResize.Ray(Vector3(parts[0], parts[1], parts[2]), Vector3(parts[3], parts[4], parts[5]))
+        } else null
+        return view.resizeGesture(target, TwoHandWindowResize.Source(side, TwoHandWindowResize.Input.DEBUG,
+            if (side == TwoHandWindowResize.Side.LEFT) 1L else 2L), action, ray, localRay = true)
     }
 
     private fun target(intent: Intent): InputWindowKey? {

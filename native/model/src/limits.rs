@@ -34,15 +34,18 @@ pub const SDK_BINDINGS: usize = crate::window_slots::CAPACITY;
 pub const CLIENTS: usize = 12;
 // 実foot 1.28: 六窓で61、九窓で少なくとも91surface。byte予算とは別の有限metadata枠。
 pub const SURFACES: usize = 128;
-pub const WINDOW_DIMENSION: u32 = 2048;
-// SHM decorations may extend beyond the dimensions of the window itself.
-pub const BUFFER_DIMENSION: u32 = 2064;
-pub const BUFFER_BYTES: usize = 16 * 1024 * 1024;
-pub const CLIENT_SHM_BYTES: usize = 64 * 1024 * 1024;
-pub const TOTAL_SHM_BYTES: usize = 128 * 1024 * 1024;
+pub const WINDOW_DIMENSION: u32 = 6144;
+pub const BUFFER_DIMENSION: u32 = WINDOW_DIMENSION;
+pub const BUFFER_BYTES: usize = (BUFFER_DIMENSION as usize).pow(2) * 4;
+// Allow two full-size RGBA buffers (144 MiB each) and auxiliary surfaces.
+pub const CLIENT_SHM_BYTES: usize = 320 * 1024 * 1024;
+pub const TOTAL_SHM_BYTES: usize = 384 * 1024 * 1024;
+// These budgets also cover the overlap between the displayed and incoming images.
+pub const PIXEL_BYTES: usize = 384 * 1024 * 1024;
+pub const MIN_PRODUCER_DIMENSION: u32 = 32;
+pub const PRODUCER_DIMENSION: u32 = 2048;
 // 単一foot serverの各窓が別poolを保有する。九窓と一部更新の余地だけを許す。
 pub const CLIENT_SHM_POOLS: usize = 16;
-pub const PIXEL_BYTES: usize = 128 * 1024 * 1024;
 pub const POSITIONER_COORDINATE: u32 = 32_768;
 pub const FORWARD_CHANNELS: usize = 12;
 pub const EXEC_RING_BYTES: usize = 64 * 1024;

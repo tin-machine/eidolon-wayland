@@ -16,7 +16,7 @@ class KeyboardWireTests(unittest.TestCase):
         for index, layout in enumerate(['us','jis']):
             keyboard = dict(keyboard=True, layout=layout, include_paths=0, keymap_sha256=package['dependencies']['keymaps'][layout]['sha256'],
                             wire_keymap_sha256='3'*64, focus_window=None, pressed=0, delivered=12, resets=2)
-            client = dict(keymap_format=1, keymap_sha256='3'*64, keymap_bytes=50000, repeat=[25,600], enters=[[],[]], leaves=2,
+            client = dict(keymap_format=1, keymap_sha256='3'*64, keymap_bytes=50000, repeat=[25,3000], enters=[[],[]], leaves=2,
                           keys=[[42,1,123],[3,1,123],[3,0,123],[42,0,123],[30,1,123],[30,0,123],
                                 [29,1,123],[42,1,123],[30,1,123],[29,0,124],[30,0,124],[42,0,124]],
                           modifiers=[[1,0,0,0],[0,0,0,0]], order=['keymap','repeat','enter']+['key']*12+['leave','enter','leave'], error=None)
@@ -38,7 +38,7 @@ class KeyboardWireTests(unittest.TestCase):
         self.assertTrue(keyboard_wire_result(snapshot,nonce,build,4242,package))
         self.assertFalse(keyboard_wire_result(snapshot,'old',build,4242,package))
         for section, field, value in [('client','keys',[[50,1,123]]), ('client','modifiers',[[1,0,0,0]]),
-                ('client','enters',[[42],[]]), ('client','repeat',[0,0]), ('client','keymap_sha256','4'*64),
+                ('client','enters',[[42],[]]), ('client','repeat',[25,600]), ('client','keymap_sha256','4'*64),
                 ('keyboard','include_paths',1), ('keyboard','pressed',1), ('keyboard','keymap_sha256','4'*64),
                 ('keyboard','focus_window','1')]:
             bad = copy.deepcopy(snapshot); bad['check']['cycles'][0]['report'][section][field] = value

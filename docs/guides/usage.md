@@ -39,6 +39,9 @@ US/JISはキー配列だけを変更する。かな漢字変換は専用の`eido
 
 ```sh
 install -m 700 scripts/termux/eidolon-start "$PREFIX/bin/eidolon-start"
+# 配布 ZIP に含まれる終了履歴 reader
+install -m 700 scripts/termux/eidolon-exit-history "$PREFIX/bin/eidolon-exit-history"
+install -Dm 400 scripts/termux/exit-history.jar "$PREFIX/libexec/eidolon/exit-history.jar"
 mkdir -p "$HOME/.termux"
 # termux.propertiesに以下の設定を一度だけ追加・編集する。
 # allow-external-apps=true
@@ -48,6 +51,9 @@ termux-reload-settings
 Eidolonの「設定と詳細」→「Termux連携を許可」でAndroidの権限を許可する。
 この連携には[Termux公式RUN_COMMAND](https://github.com/termux/termux-app/wiki/RUN_COMMAND-Intent)の
 実行権限と`allow-external-apps=true`の両方が必要。製品が送る実行file/引数は固定である。
+ヘルパーの起動に失敗すると、ランチャーに SSH 設定の検査やサービスの起動など、失敗した段階が表示される。「Termux に再接続」から接続をやり直せる。直近の失敗はランチャーの「設定」からも確認できる。「Termux の前回終了を確認」は、接続を再試行せずに Android の終了履歴を照会する。
+終了履歴 reader は Termux 自身の UID で動作し、Android が記録した Termux 本体の終了時刻と理由を返す。Android の記録を取得できた場合に「前回終了」として起動要求とは別に表示する。reader を導入していない端末や履歴を取得できない OS でも、ヘルパーの終了コードに応じた説明が表示される。
+
 開発用ADBからの同等導入は`python3 scripts/quest-setup-extensions --serial SERIAL --grant-run-command`。
 変更前の設定fileはTermux内のprivate backupへ保存される。
 

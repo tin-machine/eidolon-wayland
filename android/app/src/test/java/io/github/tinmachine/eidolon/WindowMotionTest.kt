@@ -16,13 +16,16 @@ class WindowMotionTest {
         val starts=WindowMoveStarts();for(source in 1L..8) assertTrue(starts.accept(source,10))
         assertFalse(starts.accept(9,20));assertFalse(starts.accept(1,9));assertTrue(starts.accept(1,11))
     }
-    @Test fun captureDoesNotJumpAndTranslationIncludesDepth() {
+    @Test fun captureDoesNotJumpAndPushesOrPullsAtTenTimesTheDepth() {
         val c=capture();assertTrue(c.initial.near(c.preview(owner,WindowMotionPose.at(.2,1.0,.3),1)!!))
         val p=c.preview(owner,WindowMotionPose.at(.5,1.2,.7),2)!!.p
-        listOf(.3,1.6,3.5).zip(p).forEach { (expected, actual) -> assertEquals(expected,actual,.00001) }
+        listOf(.3,1.6,5.5).zip(p).forEach { (expected, actual) -> assertEquals(expected,actual,.00001) }
+        assertEquals(.5,c.preview(owner,WindowMotionPose.at(.2,1.0,.2),3)!!.p[2],.00001)
+        assertTrue(c.initial.near(c.preview(owner,WindowMotionPose.at(.2,1.0,.3),4)!!))
     }
     @Test fun rotationMovesTheWholeWindowAboutTheCapturedSourceOffset() {
-        val c=WindowMoveCapture(owner,WindowMotionPose.at(),WindowMotionPose.at(0.0,1.0,2.0),0,Vector3(0f,1f,0f))
+        // The displacement from the rotation is perpendicular to the captured depth axis.
+        val c=WindowMoveCapture(owner,WindowMotionPose.at(),WindowMotionPose.at(0.0,1.0,2.0),0,Vector3(-2f,1f,0f))
         val rotated=WindowMotionPose(listOf(0.0,0.0,0.0),listOf(0.0,sqrt(.5),0.0,sqrt(.5)))
         val p=c.preview(owner,rotated,1)!!
         assertEquals(2.0,p.p[0],.00001);assertEquals(1.0,p.p[1],.00001);assertEquals(0.0,p.p[2],.00001)

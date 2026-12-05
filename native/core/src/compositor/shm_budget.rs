@@ -110,7 +110,7 @@ mod tests {
         let display = Display::<ProtocolState>::new().unwrap();
         let (client, _peer) = client(&display);
         let budget = PoolBudget::default();
-        // Nine observed foot pools are about 3MiB each, below the unchanged 64MiB client cap.
+        // Nine observed foot pools are about 3 MiB each.
         let mut leases = (0..9)
             .map(|_| budget.reserve(client.clone(), 3 * 1024 * 1024).unwrap())
             .collect::<Vec<_>>();
@@ -139,12 +139,13 @@ mod tests {
             .unwrap();
         assert!(budget.reserve(first, 1).is_err());
         assert!(a.grow(limits::CLIENT_SHM_BYTES + 1).is_err());
-        let b = budget.reserve(second, limits::CLIENT_SHM_BYTES).unwrap();
+        let rest = limits::TOTAL_SHM_BYTES - limits::CLIENT_SHM_BYTES;
+        let b = budget.reserve(second, rest).unwrap();
         assert_eq!(budget.usage().bytes, limits::TOTAL_SHM_BYTES);
         assert!(budget.reserve(third.clone(), 1).is_err());
         drop(a);
         let c = budget.reserve(third, 1).unwrap();
-        assert_eq!(budget.usage().bytes, limits::CLIENT_SHM_BYTES + 1);
+        assert_eq!(budget.usage().bytes, rest + 1);
         drop((b, c));
         assert_eq!(budget.usage(), Usage::default());
     }

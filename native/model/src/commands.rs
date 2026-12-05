@@ -596,6 +596,8 @@ pub enum Command {
         target: crate::surface::TargetKey,
         width: u32,
         height: u32,
+        #[serde(default)]
+        restore_on_timeout: bool,
     },
     SetPhysicalSize {
         schema: u32,
@@ -1286,7 +1288,7 @@ mod tests {
             ("content_frame", serde_json::json!("0")),
             (
                 "physical_size",
-                serde_json::json!({"width_m":5.,"height_m":0.9}),
+                serde_json::json!({"width_m":crate::resize::PhysicalSize::MAX_METERS+1.,"height_m":0.9}),
             ),
             (
                 "pose",
@@ -1329,7 +1331,7 @@ mod tests {
             assert!(Command::parse(&value.to_string()).is_err());
         }
         let mut value: serde_json::Value = serde_json::from_str(source).unwrap();
-        value["expected_size"]["width_m"] = 3.0.into();
+        value["expected_size"]["width_m"] = crate::resize::PhysicalSize::MAX_METERS.into();
         assert!(Command::parse(&value.to_string()).is_err());
     }
     #[test]

@@ -1,0 +1,8 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Query only Android's record for the Termux app UID. No services are started.
+prefix=/data/data/com.termux/files/usr
+reader="$prefix/libexec/eidolon/exit-history.jar"
+[ -r "$reader" ] && [ -x "$prefix/bin/timeout" ] || exit 1
+export CLASSPATH="$reader"
+exec "$prefix/bin/timeout" -k 1 2 /system/bin/app_process /system/bin \
+    io.github.tinmachine.eidolon.termux.TermuxExitHistory 2>/dev/null

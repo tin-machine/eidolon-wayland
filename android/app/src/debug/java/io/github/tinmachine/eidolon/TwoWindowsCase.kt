@@ -54,8 +54,8 @@ object TwoWindowsCase {
         fun attach(window:String,minimumImages:Int=3):Consumer {
             var plan=JSONObject()
             waitFor { plan=plans(state()).firstOrNull { it.getString("action")=="create" && it.getJSONObject("target").getString("window")==window } ?: JSONObject();plan.has("target") }
-            val canvas=plan.optJSONObject("decoration")?.getJSONObject("canvas")
-            val width=canvas?.getInt("width") ?: 1024;val height=canvas?.getInt("height") ?: 768
+            val size=plan.getJSONObject("surface_size")
+            val width=size.getInt("width");val height=size.getInt("height")
             val pixels=FootCase.Pixels();val reader=ImageReader.newInstance(width,height,PixelFormat.RGBA_8888,3)
             val consumer=Consumer(plan,reader,pixels);consumers[window]=consumer
             reader.setOnImageAvailableListener({ source -> source.acquireLatestImage()?.use { if(consumer.sampling.get()) pixels.add(it) } },handler)

@@ -514,6 +514,14 @@ impl Session {
         Some(snapshot)
     }
 
+    pub(crate) fn candidate_overflow(&self) -> Option<std::sync::Arc<crate::candidate_overflow::CandidateOverflow>> {
+        if self.closing {
+            return None;
+        }
+        let overflow = self.protocol.as_ref()?.candidate_overflow()?;
+        self.owns_window(overflow.window).then_some(overflow)
+    }
+
     pub fn capture_clipboard(
         &mut self,
         window: WindowId,
@@ -677,6 +685,7 @@ impl Session {
         target: eidolon_model::surface::TargetKey,
         request: eidolon_model::ids::CommandSeq,
         size: LogicalSize,
+        restore_on_timeout: bool,
     ) -> Result<(), &'static str> {
         if self.closing || target.session != self.session() || !self.owns_window(target.window) {
             return Err("STALE");
@@ -684,7 +693,7 @@ impl Session {
         self.protocol
             .as_mut()
             .ok_or("NOT_READY")?
-            .request_resize_owned(target, request, size)
+            .request_resize_owned(target, request, size, restore_on_timeout)
     }
     pub fn set_physical_size(
         &mut self,

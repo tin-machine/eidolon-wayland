@@ -161,8 +161,8 @@ mod tests {
             (0, 2, 0, 8),
             (2, -1, 0, 8),
             (2, 0, 0, 8),
-            (2065, 2, 0, 8260),
-            (2, 2065, 0, 8),
+            (6145, 2, 0, 24580),
+            (2, 6145, 0, 8),
             (2, 2, -1, 8),
             (2, 2, 0, -1),
             (2, 2, 0, 7),
@@ -183,5 +183,22 @@ mod tests {
             Err(CopyError::UnsupportedFormat)
         ));
         assert!(layout(metadata(), 24).is_ok());
+    }
+
+    #[test]
+    fn maximum_frame_and_thin_decoration_fit_the_new_dimension_limit() {
+        let mut data = BufferData {
+            offset: 0,
+            width: 6144,
+            height: 6144,
+            stride: 6144 * 4,
+            format: Format::Argb8888,
+        };
+        assert!(validate_layout(data, 144 * 1024 * 1024).is_ok());
+        data.height = 5;
+        assert!(validate_layout(data, 6144 * 5 * 4).is_ok());
+        data.width = 6145;
+        data.stride = 6145 * 4;
+        assert!(validate_layout(data, 6145 * 5 * 4).is_err());
     }
 }
