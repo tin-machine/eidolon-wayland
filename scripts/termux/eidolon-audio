@@ -1,0 +1,184 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""Private Termux audio bridge and fixed Eidolon HUD probe."""
+
+from contextlib import suppress
+import errno
+import fcntl
+import os
+from pathlib import Path
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+
+PREFIX = Path("/data/data/com.termux/files/usr")
+HOME = PREFIX.parent / "home"
+ROOT = PREFIX / "var/run/eidolon-audio"
+GRAPH = ROOT / "graph"
+FRONT = ROOT / "client/native"
+BACK = ROOT / "android/native"
+STATE = HOME / ".local/state/eidolon-audio"
+SINK = "eidolon_quest"
+ANDROID_SINK = "eidolon_android"
+
+
+def pulse(socket_path, *args):
+    return subprocess.run(
+        [str(PREFIX / "bin/pactl"), f"--server=unix:{socket_path}", *args],
+        env={**os.environ, "LC_ALL": "C", "PULSE_CLIENTCONFIG": "/dev/null"},
+        capture_output=True, text=True, timeout=1.5, check=True,
+    ).stdout
+
+
+def sink_state(endpoint, name):
+    try:
+        rows = pulse(endpoint, "list", "short", "sinks").splitlines()
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return None
+    for row in rows:
+        fields = row.split("\t")
+        if len(fields) == 5 and fields[1] == name:
+            return fields[-1]
+    return None
+
+
+def audio_status():
+    front = sink_state(FRONT, SINK)
+    back = sink_state(BACK, ANDROID_SINK) if front is not None else None
+    if front is None or back is None:
+        return "stopped"
+    return "playing" if front == back == "RUNNING" else "idle"
+
+
+def private_dir(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError(f"Unsafe directory: {path}")
+
+
+def clear_stale(endpoint):
+    try:
+        info = endpoint.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"Unsafe socket path: {endpoint}")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(1)
+        try:
+            connection.connect(str(endpoint))
+        except OSError as error:
+            if error.errno != errno.ECONNREFUSED:
+                raise
+        else:
+            raise RuntimeError(f"Audio endpoint already in use: {endpoint}")
+    endpoint.unlink()
+
+
+def supervise():
+    for directory in (STATE, ROOT, BACK.parent, FRONT.parent, GRAPH):
+        private_dir(directory)
+    # The lock is also used by the pre-runit Eidolon audio setup.
+    with (STATE / "restart.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for endpoint in (BACK, FRONT, GRAPH / "pipewire-0", GRAPH / "pipewire-0-manager"):
+            clear_stale(endpoint)
+        run_bridge()
+
+
+def run_bridge():
+    env = {
+        **os.environ, "PREFIX": str(PREFIX), "HOME": str(HOME), "TMPDIR": str(PREFIX / "tmp"),
+        "PATH": f"{PREFIX}/bin:/system/bin", "LC_ALL": "C", "XDG_RUNTIME_DIR": str(GRAPH),
+        "PIPEWIRE_RUNTIME_DIR": str(GRAPH), "PULSE_RUNTIME_PATH": str(FRONT.parent),
+    }
+    for key in ("PULSE_SERVER", "PULSE_SINK", "PIPEWIRE_REMOTE", "DBUS_SESSION_BUS_ADDRESS"):
+        env.pop(key, None)
+    children = []
+    stopping = False
+
+    def request_stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    def spawn(program, *args, **updates):
+        children.append(subprocess.Popen([str(PREFIX / "bin" / program), *args],
+                                         cwd=HOME, env={**env, **updates}, stdin=subprocess.DEVNULL))
+
+    def live():
+        if any(child.poll() is not None for child in children):
+            raise RuntimeError("An audio daemon exited")
+
+    def wait_for(predicate, message):
+        for _ in range(40):
+            if stopping:
+                return False
+            live()
+            if predicate():
+                return True
+            time.sleep(.15)
+        raise RuntimeError(message)
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    try:
+        spawn("pulseaudio", "-n", "-F", str(STATE / "android-sles.pa"), "--daemonize=no",
+              "--use-pid-file=no", "--exit-idle-time=-1",
+              XDG_RUNTIME_DIR=str(BACK.parent), PULSE_RUNTIME_PATH=str(BACK.parent))
+        if not wait_for(lambda: sink_state(BACK, ANDROID_SINK), "Android audio sink unavailable"):
+            return
+        spawn("pipewire")
+        if not wait_for(lambda: (GRAPH / "pipewire-0").is_socket(), "PipeWire socket unavailable"):
+            return
+        spawn("wireplumber")
+        spawn("pipewire-pulse")
+        def frontend_ready():
+            try:
+                pulse(FRONT, "info")
+            except subprocess.SubprocessError:
+                return False
+            return True
+
+        if not wait_for(frontend_ready, "PipeWire Pulse socket unavailable"):
+            return
+        pulse(FRONT, "load-module", "module-tunnel-sink", f"server=unix:{BACK}",
+              f"sink={ANDROID_SINK}", f"sink_name={SINK}", "rate=48000", "channels=2", "latency_msec=80")
+        if not wait_for(lambda: sink_state(FRONT, SINK), "PipeWire audio sink unavailable"):
+            return
+        pulse(FRONT, "set-default-sink", SINK)
+        while not stopping:
+            live()
+            time.sleep(.5)
+    finally:
+        for child in reversed(children):
+            with suppress(ProcessLookupError):
+                child.terminate()
+        for child in reversed(children):
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def main():
+    os.umask(0o077)
+    args = sys.argv[1:]
+    if args == ["status"]:
+        print(f"eidolon-audio-v1 {audio_status()}")
+    elif args == ["run"]:
+        supervise()
+    elif args == ["cava"]:
+        os.environ["PULSE_SERVER"] = f"unix:{FRONT}"
+        cava = str(PREFIX / "bin/cava")
+        os.execv(cava, [cava, "-p", str(HOME / ".config/eidolon/cava.conf")])
+    else:
+        raise SystemExit("Usage: eidolon-audio {status|run|cava}")
+
+
+if __name__ == "__main__":
+    main()

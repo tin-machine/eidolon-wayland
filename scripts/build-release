@@ -50,6 +50,7 @@ with zipfile.ZipFile(bundle, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
     for name in ['scripts/pairing.py', 'scripts/termux/eidolon-pair',
                  'scripts/termux/eidolon-session.py', 'scripts/termux/eidolon-gui.py', 'scripts/termux/eidolon_gui_owner.py',
                  'scripts/termux/eidolon-start', 'scripts/termux/eidolon-japanese', 'scripts/termux-bootstrap.sh',
+                 'scripts/termux/eidolon-audio', 'scripts/termux/eidolon-audio-setup.py',
                  'THIRD_PARTY_NOTICES.md']:
         archive.write(source / name, name)
     for document in ('docs/guides/usage.md',

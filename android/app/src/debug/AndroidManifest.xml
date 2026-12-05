@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <!-- native固定検査中のCPU休止を防ぐ。通常SDK/実sleep検査やreleaseへは付与しない。 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- HUD の開発診断用。ADB から明示的に付与する。 -->
+    <uses-permission android:name="android.permission.DUMP" tools:ignore="ProtectedPermissions" />
     <instrumentation android:name=".NativeCheckInstrumentation"
         android:targetPackage="io.github.tinmachine.eidolon" android:functionalTest="true" />
     <instrumentation android:name=".GpuFdInstrumentation"
