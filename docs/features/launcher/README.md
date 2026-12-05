@@ -7,6 +7,7 @@
 | 読む目的 | 文書 | 状態 |
 | --- | --- | --- |
 | 手首ラジアル、ホスト識別、全アプリ導線、drag-out、テーマ、複数案の実装と選別 | [Spatial Launcher UI 比較計画](spatial-launcher-experiment-plan-20261121.md) | proposed。製品実装・Quest 受入の証拠ではない |
+| 棚と手から設定の各カテゴリを直接開く、2台目の Linux を追加する、Windows の Excel を並べる | [共通アプリモデルと Linux・Windows 接続先の追加計画](multi-host-linux-windows-plan-20261205.md) | 設計案。組み込みアプリ、既存設定の移行、SSH 初回登録、RemoteApp の受入条件を記載 |
 | 0.1.94 を起点に実装する。手首の左右、素手／コントローラーの姿勢登録、カード、誤操作と取消を決める | [実装詳細と単位別の確認例](spatial-launcher-implementation-20261121.md) | proposed。SDK 照合と装着試験を区別 |
 | 各 UI 案、配置ボタンと全アプリ、円／六角形の見た目を比較する | [UI サンプル画像](spatial-launcher-ui-samples-20261121.md) | AI 生成のコンセプト。実装画面ではない |
 | 同じ APK で比較し、採用案を記録する | [Quest 比較手順と記録テンプレート](spatial-launcher-evaluation-20261121.md) | runbook / template。測定結果は未記入 |
