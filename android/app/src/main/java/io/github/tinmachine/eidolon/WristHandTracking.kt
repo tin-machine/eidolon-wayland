@@ -75,7 +75,7 @@ internal class WristHandTracking : AutoCloseable {
             HandTapSurface(
                 HandTapJoint(it.t.tapPoint(), output[offset + 35]),
                 (it.q * Vector3(0f, -1f, 0f)).tapPoint(),
-                joint(0), joint(1), (3..5).map(::contactJoint),
+                joint(0), joint(1), middleFinger = contactJoint(4),
             )
         }
         return HandTapPose(surface, contactJoint(2), HandAimState(output[offset + 8].toInt()))

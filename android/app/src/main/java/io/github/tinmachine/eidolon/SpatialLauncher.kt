@@ -50,6 +50,7 @@ import com.meta.spatial.toolkit.DpPerMeterDisplayOptions
 import com.meta.spatial.toolkit.Panel
 import com.meta.spatial.toolkit.PanelStyleOptions
 import com.meta.spatial.toolkit.QuadShapeOptions
+import com.meta.spatial.toolkit.SceneObjectSystem
 import com.meta.spatial.toolkit.Transform
 import com.meta.spatial.toolkit.UIPanelSettings
 import com.meta.spatial.toolkit.Visible
@@ -87,8 +88,13 @@ internal class SpatialLauncher(
         release = { if (WristInputOwnership.controller == it) WristInputOwnership.finishController(it) },
     )
     private val handTapControllers = Query.where { has(Controller.id, AvatarAttachment.id, Transform.id) }
-    private val handTapGuide = HandTapGuide()
     private val appContext = context.applicationContext
+    private val handTapGuide = HandTapGuide(appContext)
+    private data class HandTapCatalogApp(
+        val assignment: HandTapAssignment, val entries: List<LauncherEntry>, val path: String,
+        val icon: HandTapIconSource, val key: String?,
+    )
+    private val handTapCatalogApps = mutableMapOf<HandTapSlot, HandTapCatalogApp>()
     private var handTapPanel: Entity? = null
     private var handTapKeyboard: PanelKeyboardBridge? = null
     private var input = mutableStateOf(readSetting("wristInput", WristInput.AUTO))
@@ -493,9 +499,10 @@ internal class SpatialLauncher(
         return WristAction.hit(.5f + local.x / .40f, .5f - local.y / .40f, skin.value)
     }
 
-    fun bind(scene: Scene) {
+    fun bind(scene: Scene, objects: SceneObjectSystem) {
         close()
         this.scene = scene
+        handTapGuide.bind(scene, objects)
     }
 
     fun setActive(value: Boolean) {
@@ -570,7 +577,7 @@ internal class SpatialLauncher(
 
     private fun updateHandTapGrip(sdk: Scene) {
         val panel = handTapPanel ?: return
-        if (handTap.previewing.value || movingShelf.value || placement.value != null ||
+        if (movingShelf.value || placement.value != null ||
             NativeSessionHost.isLayoutEditing() || NativeSessionHost.appDialog.value != null ||
             TerminalImeController.activeState.value) {
             handTapGrip.cancel()
@@ -596,6 +603,24 @@ internal class SpatialLauncher(
                     ?.textureCoordinate?.let { Offset(it.x, it.y) }
             }
         }
+    }
+
+    private fun handTapApp(slot: HandTapSlot): HandTapGuide.App? {
+        val assigned = handTap.assignments[slot] ?: return null
+        val state = NativeSessionHost.shelfState(assigned.source)
+        val entries = assigned.catalogEntries(state)
+        val catalog = handTapCatalogApps[slot]?.takeIf {
+            it.assignment === assigned && it.entries === entries && it.path == state.path
+        } ?: run {
+            val entry = entries.singleOrNull(assigned::matches)
+            val icon = HandTapIconSource(
+                assigned.host, assigned.app, entry?.label ?: assigned.label, entry?.icon ?: assigned.icon,
+                entry?.iconHash, entry?.iconPng,
+            )
+            val key = entry?.let { launcherAppKey(assigned.source, state, it) }
+            HandTapCatalogApp(assigned, entries, state.path, icon, key).also { handTapCatalogApps[slot] = it }
+        }
+        return HandTapGuide.App(catalog.icon, catalog.key?.let(NativeSessionHost.appFailures::runState))
     }
 
     private fun launchHandTap(slot: HandTapSlot) {
@@ -716,6 +741,8 @@ internal class SpatialLauncher(
 
     private fun updateWrist() {
         if (handTapGrip.drag != null) {
+            handTap.reset()
+            handTapGuide.close()
             if (wrist != null) dropWrist()
             return
         }
@@ -758,18 +785,21 @@ internal class SpatialLauncher(
         }
         val now = SystemClock.elapsedRealtime()
         if (!handTap.needsTracking) handTapGuide.close()
-        val handTapOwns = handTap.update(handPair, now,
+        val view = if (handTap.needsTracking || next != null) viewer() else null
+        val eye = view?.t?.let { HandTapPoint(it.x, it.y, it.z) }
+        val handTapOwns = handTap.update(handPair, eye, now,
             busy = movingShelf.value || placement.value != null || press.held || handDragOrigin != null ||
                 handPinching || NativeSessionHost.isLayoutEditing() || TerminalImeController.activeState.value ||
                 NativeSessionHost.appDialog.value != null,
             guide = { side, reading, stage, selectedIndex ->
-                handTapGuide.draw(side, reading, stage, now, selectedIndex)
+                handTapGuide.draw(side, reading, stage, now, selectedIndex, view, ::handTapApp)
             },
             launch = ::launchHandTap,
         )
+        handTapGuide.flushIcons()
         if (handTapOwns) WristInputOwnership.handTailUntil = now + 100L
         if (next == null) return
-        val view = viewer() ?: run { resetWrist(); return }
+        if (view == null) { resetWrist(); return }
         val handMode = next == WristInput.HANDS
         val support = if (handMode) checkNotNull(handPair?.get(menuSide)).palm else checkNotNull(supportController)
         val relativeUp = if (handMode) Vector3(0f, -1f, 0f) else configuredUp() ?: Vector3(0f, 1f, 0f)
@@ -1059,6 +1089,8 @@ internal class SpatialLauncher(
         setActive(false)
         hands.close()
         closeHandTapSettings()
+        handTapCatalogApps.clear()
+        handTapGuide.unbind()
         hideShelf()
         dropWrist()
         shortcuts.values.forEach { it.entity.destroy() }

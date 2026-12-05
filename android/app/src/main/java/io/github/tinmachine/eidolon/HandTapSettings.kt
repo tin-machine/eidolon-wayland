@@ -25,6 +25,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 
 @Composable
 internal fun HandTapSettings(launcher: HandTapLauncher, grip: HandTapGrip, close: () -> Unit) {
@@ -36,12 +37,6 @@ internal fun HandTapSettings(launcher: HandTapLauncher, grip: HandTapGrip, close
     val selected = HandTapSlot(side, face, region)
     val assigned = launcher.assignments[selected]
     val observed = launcher.detected.value
-    LaunchedEffect(preview, observed) {
-        if (preview && observed != null) {
-            side = observed.side
-            face = observed.face
-        }
-    }
     Surface(modifier = Modifier.onSizeChanged { grip.panelSize = it },
         color = Color(0xFF152534), contentColor = Color.White) {
         Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -50,6 +45,42 @@ internal fun HandTapSettings(launcher: HandTapLauncher, grip: HandTapGrip, close
                 Text(if (launcher.enabled.value) "有効" else "無効")
                 Switch(checked = launcher.enabled.value, onCheckedChange = launcher::enable)
                 TextButton(onClick = close) { Text("閉じる") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("リングを常時表示")
+                Switch(checked = launcher.alwaysShow.value, onCheckedChange = {
+                    grip.cancel()
+                    launcher.setAlwaysShow(it)
+                })
+                Column(Modifier.weight(1f)) {
+                    var angle by remember(launcher.showAngle.value) {
+                        mutableFloatStateOf(launcher.showAngle.value.toFloat())
+                    }
+                    Text("表示開始角度 ${angle.roundToInt()}°")
+                    Slider(
+                        value = angle, onValueChange = { angle = it },
+                        onValueChangeFinished = {
+                            grip.cancel()
+                            launcher.setShowAngle(angle.roundToInt())
+                        },
+                        valueRange = handTapAngleRange.first.toFloat()..handTapAngleRange.last.toFloat(),
+                        enabled = !launcher.alwaysShow.value,
+                    )
+                }
+                Column(Modifier.weight(1f)) {
+                    var size by remember(launcher.ringSizePercent.value) {
+                        mutableFloatStateOf(launcher.ringSizePercent.value.toFloat())
+                    }
+                    Text("円の大きさ ${size.roundToInt()}%")
+                    Slider(
+                        value = size, onValueChange = { size = it },
+                        onValueChangeFinished = {
+                            grip.cancel()
+                            launcher.setRingSizePercent(size.roundToInt())
+                        },
+                        valueRange = handTapRingSizePercentRange.first.toFloat()..handTapRingSizePercentRange.last.toFloat(),
+                    )
+                }
             }
             Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                 Column(Modifier.width(254.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -67,10 +98,10 @@ internal fun HandTapSettings(launcher: HandTapLauncher, grip: HandTapGrip, close
                         }, { Text(option.label) })
                     }
                     val highlighted = observed?.takeIf { it.side == side && it.face == face }?.region
-                    val labels = HandTapRegion.entries.associateWith {
-                        launcher.assignments[HandTapSlot(side, face, it)]?.label ?: "未設定"
+                    val assignments = HandTapRegion.entries.associateWith {
+                        launcher.assignments[HandTapSlot(side, face, it)]
                     }
-                    HandTapDiagram(side, face, region, highlighted, labels, grip, { region = it },
+                    HandTapDiagram(side, face, region, highlighted, assignments, grip, { region = it },
                         Modifier.width(210.dp).weight(1f))
                     TextButton(onClick = {
                         grip.cancel()
@@ -82,71 +113,74 @@ internal fun HandTapSettings(launcher: HandTapLauncher, grip: HandTapGrip, close
                 Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(selected.label, style = MaterialTheme.typography.titleLarge)
                     if (preview) {
-                        Text("手の甲は水色、手のひらは紫の輪です。反対の人差し指を入れると、甲は黄色、ひらはピンクに変わります。横か上へ出すと緑に光り、選択できます。")
                         val tracking = launcher.tracking.value
-                        Text(when {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text(trackingLine("左手", tracking.left), style = MaterialTheme.typography.bodySmall)
+                            Text(trackingLine("右手", tracking.right), style = MaterialTheme.typography.bodySmall)
+                        }
+                        val progress = launcher.progress.value
+                        val guidance = when {
                             tracking.busy -> "別の操作中です。指を離してください。"
                             observed != null -> "認識中　${observed.label}"
-                            tracking.available -> "手の向きと指の位置を確認しています"
-                            else -> "操作面の手と、反対の手の人差し指をカメラに向けてください"
-                        })
-                        val progress = launcher.progress.value
-                        Text(trackingLine("左手", tracking.left))
-                        Text(progress.left.label, style = MaterialTheme.typography.bodySmall)
-                        Text(trackingLine("右手", tracking.right))
-                        Text(progress.right.label, style = MaterialTheme.typography.bodySmall)
-                        launcher.confirmed.value?.let { Text("タップを確認　${it.label}", color = Color(0xFF8DEBD0)) }
-                    } else {
-                        if (assigned == null) Text("未設定")
-                        else {
-                            Text("${launcherIcon(assigned.icon)}  ${assigned.label} · ${assigned.hostLabel}")
-                            val state = NativeSessionHost.shelfState(assigned.source)
-                            assigned.launchRefusal(state, state.entries.singleOrNull(assigned::matches))?.let {
-                                Text(it, color = Color(0xFFFFD296))
-                            }
+                            side == WristSide.LEFT -> progress.left.label
+                            else -> progress.right.label
+                        }
+                        Text(guidance, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (assigned == null) Text("未設定")
+                    else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            HandTapAssignedIcon(assigned)
+                            Text("${assigned.label} · ${assigned.hostLabel}", Modifier.padding(start = 6.dp).weight(1f),
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
                             TextButton(onClick = { launcher.assign(selected, null) }, enabled = grip.drag == null) {
                                 Text("割り当てを解除")
                             }
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(query, { query = it }, Modifier.weight(1f), singleLine = true,
-                                label = { Text("アプリ名・ホスト名で検索") })
-                            TextButton(onClick = NativeSessionHost::refreshLauncherMenu) { Text("一覧を更新") }
+                        val state = NativeSessionHost.shelfState(assigned.source)
+                        assigned.launchRefusal(state, state.entries.singleOrNull(assigned::matches))?.let {
+                            Text(it, color = Color(0xFFFFD296), style = MaterialTheme.typography.bodySmall)
                         }
-                        LazyColumn(Modifier.weight(1f)) {
-                            for (source in LauncherSource.entries) {
-                                val state = NativeSessionHost.shelfState(source)
-                                val host = hostName(source)
-                                val entries = state.entries.ifEmpty {
-                                    NativeSessionHost.shelfCatalogs[launcherSourceKey(source)]?.entries.orEmpty()
-                                }.filter { it.matchesShelfQuery(query.trim(), source.linux, host, source.title) }
-                                item {
-                                    Text(host, Modifier.padding(top = 8.dp), color = Color(0xFF8DEBD0))
-                                    if (entries.isEmpty()) Text("表示できるアプリがありません")
-                                }
-                                items(entries) { entry ->
-                                    val app = if (entry.available) HandTapAssignment.create(source, entry) else null
-                                    TextButton(
-                                        enabled = app != null,
-                                        onClick = { if (grip.drag == null && app != null) launcher.assign(selected, app) },
-                                        modifier = Modifier.fillMaxWidth().handTapHit(grip.apps, app),
-                                    ) {
-                                        LauncherAppIcon(source, state, entry)
-                                        Text(entry.label, Modifier.padding(start = 6.dp).weight(1f),
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(query, { query = it }, Modifier.weight(1f), singleLine = true,
+                            label = { Text("アプリ名・ホスト名で検索") })
+                        TextButton(onClick = NativeSessionHost::refreshLauncherMenu) { Text("一覧を更新") }
+                    }
+                    LazyColumn(Modifier.weight(1f)) {
+                        for (source in LauncherSource.entries) {
+                            val state = NativeSessionHost.shelfState(source)
+                            val host = hostName(source)
+                            val entries = state.entries.ifEmpty {
+                                NativeSessionHost.shelfCatalogs[launcherSourceKey(source)]?.entries.orEmpty()
+                            }.filter { it.matchesShelfQuery(query.trim(), source.linux, host, source.title) }
+                            item {
+                                Text(host, Modifier.padding(top = 8.dp), color = Color(0xFF8DEBD0))
+                                if (entries.isEmpty()) Text("表示できるアプリがありません")
+                            }
+                            items(entries) { entry ->
+                                val app = if (entry.available) HandTapAssignment.create(source, entry) else null
+                                TextButton(
+                                    enabled = app != null,
+                                    onClick = { if (grip.drag == null && app != null) launcher.assign(selected, app) },
+                                    modifier = Modifier.fillMaxWidth().handTapHit(grip.apps, app),
+                                ) {
+                                    LauncherAppIcon(source, state, entry)
+                                    Text(entry.label, Modifier.padding(start = 6.dp).weight(1f),
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
                     }
-                    if (!preview) {
-                        val held = grip.drag
-                        Text(if (held == null) "アプリをグリップで掴み、手の図の枠で離すと割り当てられます。"
-                            else "掴んでいるアプリ · ${held.app.label} · ${held.app.hostLabel}",
-                            color = Color(0xFFD1E0EA), style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val held = grip.drag
+                    val confirmed = launcher.confirmed.value
+                    val message = when {
+                        held != null -> "掴んでいるアプリ · ${held.app.label} · ${held.app.hostLabel}"
+                        confirmed == null -> "アプリをグリップで掴み、手の図の枠で離すと割り当てられます。"
+                        confirmed !in launcher.assignments -> "この枠は未設定です。"
+                        else -> "アプリを起動するには、設定画面を閉じてください。"
                     }
-                    Text("手のタップでアプリを起動するには、設定画面を閉じてください。", color = Color(0xFFD1E0EA),
+                    Text(message, color = if (confirmed != null) Color(0xFF8DEBD0) else Color(0xFFD1E0EA),
                         style = MaterialTheme.typography.bodySmall)
                 }
             }
@@ -171,14 +205,22 @@ private fun <T> Modifier.handTapHit(areas: MutableSet<() -> Pair<Rect, T>?>, val
 }
 
 private fun trackingLine(side: String, hand: HandTapHandStatus): String {
-    val system = if (hand.menu) "・Questメニュー" else if (hand.reserved) "・システム姿勢" else ""
-    return "$side　${hand.face?.label ?: "手の姿勢 —"}・輪${hand.pads}　人差し指 ${if (hand.tip) "○" else "—"}$system"
+    val facing = hand.facing ?: return "$side　手の姿勢 —"
+    return "$side　${facing.face.label} ${facing.degrees.roundToInt()}°"
+}
+
+@Composable
+private fun HandTapAssignedIcon(assigned: HandTapAssignment) {
+    val state = NativeSessionHost.shelfState(assigned.source)
+    val entry = assigned.catalogEntries(state).singleOrNull(assigned::matches)
+    if (entry != null) LauncherAppIcon(assigned.source, state, entry)
+    else Text(launcherIcon(assigned.icon))
 }
 
 @Composable
 private fun HandTapDiagram(
     side: WristSide, face: HandTapFace, selected: HandTapRegion, detected: HandTapRegion?,
-    labels: Map<HandTapRegion, String>, grip: HandTapGrip, select: (HandTapRegion) -> Unit, modifier: Modifier,
+    assignments: Map<HandTapRegion, HandTapAssignment?>, grip: HandTapGrip, select: (HandTapRegion) -> Unit, modifier: Modifier,
 ) {
     val mirror = (side == WristSide.RIGHT) != (face == HandTapFace.BACK)
     Box(modifier) {
@@ -251,8 +293,12 @@ private fun HandTapDiagram(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(item.label, color = Color.White)
-                        Text(labels.getValue(item), color = Color(0xFFE1ECF0), maxLines = 1,
-                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                        val app = assignments[item]
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (app != null) HandTapAssignedIcon(app)
+                            Text(app?.label ?: "未設定", color = Color(0xFFE1ECF0), maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                 }
             }

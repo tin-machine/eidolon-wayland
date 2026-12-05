@@ -1,5 +1,7 @@
 package io.github.tinmachine.eidolon
 
+import kotlin.math.abs
+import kotlin.math.asin
 import kotlin.math.sqrt
 
 internal enum class HandTapFace(val label: String) {
@@ -24,6 +26,42 @@ internal data class HandTapPoint(val x: Float, val y: Float, val z: Float) {
     fun planarLength(normal: HandTapPoint) = (this - normal * dot(normal)).length()
 }
 
+internal data class HandTapFacing(val face: HandTapFace, val degrees: Double) {
+    companion object {
+        fun measure(surface: HandTapSurface, viewer: HandTapPoint): HandTapFacing? {
+            val towardViewer = viewer - surface.palm.center
+            val length = towardViewer.length()
+            if (!length.isFinite() || length < .001f) return null
+            val facing = surface.palmNormal.dot(towardViewer) / length
+            if (!facing.isFinite()) return null
+            val face = if (facing >= 0f) HandTapFace.PALM else HandTapFace.BACK
+            return HandTapFacing(face, Math.toDegrees(asin(abs(facing).coerceAtMost(1f).toDouble())))
+        }
+    }
+}
+
+internal const val DEFAULT_HAND_TAP_ANGLE = 70
+internal val handTapAngleRange = 1..89
+internal const val DEFAULT_HAND_TAP_RING_SIZE_PERCENT = 100
+internal val handTapRingSizePercentRange = 60..140
+
+/** A five-degree gap keeps a tracked ring visible through small movements near the threshold. */
+internal class HandTapVisibility {
+    private var face: HandTapFace? = null
+    private var lastSample = 0L
+
+    fun update(now: Long, facing: HandTapFacing?, threshold: Int): Boolean {
+        val sameFace = facing?.face == face && now - lastSample in 0L..150L
+        val hideBelow = (threshold - 5).coerceAtLeast(1)
+        val visible = facing != null && if (sameFace) facing.degrees >= hideBelow else facing.degrees > threshold
+        face = if (visible) facing.face else null
+        lastSample = now
+        return visible
+    }
+
+    fun reset() { face = null }
+}
+
 internal data class HandTapJoint(val center: HandTapPoint, val radius: Float) {
     fun skinRadius(fallback: Float) = radius.takeIf { it in 0.003f..0.033f } ?: fallback
 }
@@ -33,7 +71,7 @@ internal data class HandTapSurface(
     val palmNormal: HandTapPoint,
     val wrist: HandTapPoint?,
     val middleBase: HandTapPoint?,
-    val fingers: List<HandTapJoint?>,
+    val middleFinger: HandTapJoint?,
 )
 
 /** Bit layout shared with native/spatial-anchor/src/xr/hands.rs, slot 8 of each hand. */
@@ -55,6 +93,7 @@ internal enum class HandTapStage(val label: String) {
     PAUSED("別の操作中"),
     SYSTEM("反対の手はQuestのシステム操作中"),
     TILT("手のひらか手の甲を上に向ける"),
+    FACING("手のひらか手の甲を顔に向ける"),
     AIM("指先を指側か中央に合わせる"),
     DEPTH("指先を手の上に近づける"),
     AMBIGUOUS("片方の手を操作面にする"),
@@ -75,10 +114,13 @@ internal data class HandTapPad(
 
 internal data class HandTapTargets(val face: HandTapFace, val normal: HandTapPoint, val pads: List<HandTapPad>) {
     companion object {
-        fun from(side: WristSide, surface: HandTapSurface, show: (HandTapSlot) -> Boolean = { true }): HandTapTargets {
-            val palmUp = surface.palmNormal.y >= 0f
-            val face = if (palmUp) HandTapFace.PALM else HandTapFace.BACK
-            val normal = if (palmUp) surface.palmNormal else surface.palmNormal * -1f
+        fun from(
+            side: WristSide, surface: HandTapSurface,
+            face: HandTapFace = if (surface.palmNormal.y >= 0f) HandTapFace.PALM else HandTapFace.BACK,
+            ringSizePercent: Int = DEFAULT_HAND_TAP_RING_SIZE_PERCENT,
+            show: (HandTapSlot) -> Boolean = { true },
+        ): HandTapTargets {
+            val normal = if (face == HandTapFace.PALM) surface.palmNormal else surface.palmNormal * -1f
             val palm = surface.palm.center
             val separation = surface.middleBase?.let { (it - palm).length() }
             val pads = mutableListOf<HandTapPad>()
@@ -87,16 +129,18 @@ internal data class HandTapTargets(val face: HandTapFace, val normal: HandTapPoi
                 val slot = HandTapSlot(side, face, region)
                 if (show(slot)) pads += HandTapPad(index, slot, joint.center + normal * skinRadius, radius)
             }
-            add(0, HandTapRegion.CENTER, surface.palm, (separation?.times(1.6f) ?: .048f).coerceIn(.036f, .066f))
+            val handRadius = (separation?.times(1.6f) ?: .048f).coerceIn(.036f, .066f)
+            val radius = handRadius * (ringSizePercent.coerceIn(handTapRingSizePercentRange) / 100f)
+            add(0, HandTapRegion.CENTER, surface.palm, radius)
             val wrist = surface.wrist
             val handLength = if (wrist != null && surface.middleBase != null) (surface.middleBase - wrist).length() else null
-            if (wrist != null && handLength != null && handLength in 0.035f..0.135f && separation != null) {
-                surface.fingers.forEachIndexed { i, joint ->
-                    if (joint != null && (joint.center - wrist).length() > handLength + .012f &&
-                        (joint.center - palm).planarLength(normal) > separation + .009f) {
-                        add(i + 1, HandTapRegion.FINGERS, joint, .036f)
-                    }
-                }
+            val middle = surface.middleFinger
+            if (wrist != null && middle != null && handLength != null &&
+                handLength in 0.035f..0.135f && separation != null &&
+                (middle.center - wrist).length() > handLength + .012f &&
+                (middle.center - palm).planarLength(normal) > separation + .009f
+            ) {
+                add(1, HandTapRegion.FINGERS, middle, radius)
             }
             return HandTapTargets(face, normal, pads)
         }
@@ -127,19 +171,29 @@ internal class HandTapReading(
     }
 
     companion object {
-        fun fromHands(side: WristSide, support: HandTapPose?, pointer: HandTapPose?, show: (HandTapSlot) -> Boolean): HandTapReading {
-            // The stationary palm supplies geometry. Only the opposite hand supplies the input.
-            if (pointer?.aim?.reserved == true) {
-                return HandTapReading(HandTapStage.SYSTEM, support?.surface?.let { HandTapTargets.from(side, it, show) })
-            }
-            return read(side, support?.surface, pointer?.tip, show)
+        fun fromHands(
+            side: WristSide, support: HandTapPose?, pointer: HandTapPose?,
+            face: HandTapFace? = null, ringSizePercent: Int = DEFAULT_HAND_TAP_RING_SIZE_PERCENT,
+            show: (HandTapSlot) -> Boolean,
+        ): HandTapReading {
+            // Only the opposite hand supplies input. A system pose can still supply surface geometry.
+            val tip = pointer?.tip?.takeUnless { pointer.aim.reserved }
+            val reading = read(side, support?.surface, tip, face, ringSizePercent, show)
+            return if (pointer?.aim?.reserved == true) HandTapReading(HandTapStage.SYSTEM, reading.targets)
+            else reading
         }
 
-        fun read(side: WristSide, surface: HandTapSurface?, tip: HandTapJoint?,
-                 show: (HandTapSlot) -> Boolean = { true }): HandTapReading {
-            val targets = surface?.let { HandTapTargets.from(side, it, show) }
+        fun read(
+            side: WristSide, surface: HandTapSurface?, tip: HandTapJoint?,
+            face: HandTapFace? = null, ringSizePercent: Int = DEFAULT_HAND_TAP_RING_SIZE_PERCENT,
+            show: (HandTapSlot) -> Boolean = { true },
+        ): HandTapReading {
+            val targets = surface?.let { surface ->
+                if (face == null) HandTapTargets.from(side, surface, ringSizePercent = ringSizePercent, show = show)
+                else HandTapTargets.from(side, surface, face, ringSizePercent, show)
+            }
             if (targets == null || tip == null) return HandTapReading(HandTapStage.TRACKING, targets)
-            if (targets.normal.y < .70f) return HandTapReading(HandTapStage.TILT, targets)
+            if (face == null && targets.normal.y < .70f) return HandTapReading(HandTapStage.TILT, targets)
             val stage = when {
                 targets.pads.any { it.contains(tip, targets.normal) } -> HandTapStage.START_OUTSIDE
                 targets.pads.any { (tip.center - it.skin).planarLength(targets.normal) <= it.radius } -> HandTapStage.DEPTH

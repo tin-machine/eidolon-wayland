@@ -33,6 +33,7 @@ import com.meta.spatial.toolkit.Panel
 import com.meta.spatial.toolkit.PanelRegistration
 import com.meta.spatial.toolkit.PanelStyleOptions
 import com.meta.spatial.toolkit.QuadShapeOptions
+import com.meta.spatial.toolkit.SceneObjectSystem
 import com.meta.spatial.toolkit.Transform
 import com.meta.spatial.toolkit.UIPanelSettings
 import com.meta.spatial.vr.VRFeature
@@ -193,7 +194,7 @@ class MainActivity : AppSystemActivity() {
         }
         mousepadAnchor.bind(scene, epoch)
         nativePanels.sceneReady(epoch, scene)
-        spatialLauncher.bind(scene)
+        spatialLauncher.bind(scene, systemManager.findSystem<SceneObjectSystem>())
         hud.bind(scene, epoch)
         hud.setActive(resumed && observedXr in setOf("VISIBLE", "FOCUSED"))
         refreshMouseScene()
