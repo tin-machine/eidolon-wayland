@@ -15,6 +15,16 @@ class AppRefTest {
             AppRef.forEntry(gentoo.copy(title = "Renamed"), entry.copy(id = "new-session-token"), gentoo.profile))
     }
 
+    @Test fun settingsShortcutsReachTheTwoPaneWindowOrTheHandEditor() {
+        val sections = SettingsPage.entries.flatMap { it.sections.toList() }
+        val windowRoutes = SettingsRoute.entries - setOf(SettingsRoute.TOP, SettingsRoute.HAND_TAP)
+        assertEquals(windowRoutes.size, sections.size)
+        assertEquals(windowRoutes.toSet(), sections.toSet())
+        assertEquals(SettingsPage.CONNECTION, SettingsPage.forRoute(SettingsRoute.TOP))
+        assertEquals(SettingsPage.LAUNCHER, SettingsPage.forRoute(SettingsRoute.WRIST))
+        assertEquals(SettingsPage.LAUNCHER, SettingsPage.forRoute(SettingsRoute.HUD))
+    }
+
     @Test fun builtInSettingsDoNotUseTheRemoteAppBudget() {
         val route = SettingsRoute.HUD
         assertEquals(AppRef.BuiltIn("settings.hud"), AppRef.forEntry(LauncherSource.EIDOLON, route.entry(), "eidolon"))

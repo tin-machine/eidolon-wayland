@@ -363,7 +363,7 @@ internal class SpatialLauncher(
             Text(preset.value.title, color = Color.White)
         }
         WristSettings()
-        OutlinedButton(onClick = ::openHandTapSettings, colors = colors) { Text("手のタップランチャー") }
+        OutlinedButton(onClick = { NativeSessionHost.openSettings(SettingsRoute.HAND_TAP) }, colors = colors) { Text("手のタップランチャー") }
         if (expanded.value) {
             for (row in LauncherPreset.entries.chunked(2)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -432,7 +432,7 @@ internal class SpatialLauncher(
         val theme = NativeSessionHost.themeUi.value
         when (action) {
             WristAction.APPS -> open()
-            WristAction.SETTINGS -> NativeSessionHost.openSettings(SettingsRoute.TOP)
+            WristAction.SETTINGS -> NativeSessionHost.openSettings(SettingsRoute.WRIST)
             WristAction.RECALL -> if (preset.value == LauncherPreset.STANDARD) NativeSessionHost.showLauncher() else summon(force = true)
             WristAction.MOTION -> if (!theme.loading) NativeSessionHost.setTheme(theme.selection, !theme.reduced)
             WristAction.DECOR -> if (!theme.loading) {

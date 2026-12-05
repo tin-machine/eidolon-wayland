@@ -128,7 +128,7 @@ object NativeSessionHost {
     private val additionalShelf = mutableStateOf<Map<String, LauncherUi>>(emptyMap())
     internal val launcherConnectionsUi = mutableStateOf<List<LauncherConnection>>(emptyList())
     internal val launcherConnectionMessage = mutableStateOf("")
-    internal val settingsNavigation = mutableStateOf(SettingsRequest(SettingsRoute.TOP, 0))
+    internal val pendingSettings = mutableStateOf<SettingsRoute?>(null)
     internal val shownSettings = mutableStateOf<SettingsRoute?>(null)
     internal val handTapSettingsShown = mutableStateOf(false)
 
@@ -149,7 +149,7 @@ object NativeSessionHost {
 
     internal fun openSettings(route: SettingsRoute) {
         launcherExpanded.value = false
-        settingsNavigation.value = SettingsRequest(route, settingsNavigation.value.sequence + 1)
+        pendingSettings.value = route
         resetInput()
     }
 

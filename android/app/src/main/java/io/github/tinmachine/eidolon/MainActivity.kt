@@ -8,8 +8,11 @@ import android.view.KeyEvent
 import android.widget.Toast
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Button
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Alignment
@@ -118,6 +121,9 @@ class MainActivity : AppSystemActivity() {
         PhysicalKeyboard(this, onOpenLauncher = { spatialLauncher.open() }) { TerminalImeController.toggle() }
     }
     private val mouse by lazy { PhysicalMouse(applicationContext, nativePanels) }
+    private var settingsWindow: Entity? = null
+    private var settingsKeyboard: PanelKeyboardBridge? = null
+    private val settingsRoute = mutableStateOf(SettingsRoute.TOP)
     private val settingsResumeCount = mutableIntStateOf(0)
     private var handExtensions = emptySet<String>()
     private val spatialLauncher: SpatialLauncher by lazy {
@@ -211,20 +217,10 @@ class MainActivity : AppSystemActivity() {
                 ComposeView(context).apply {
                     setContent {
                         MaterialTheme {
-                            val request = NativeSessionHost.settingsNavigation.value
-                            LaunchedEffect(request) {
-                                if (request.sequence != 0L && ownsScene()) {
-                                    spatialLauncher.openSettingsRoute(request.route)
-                                    if (request.route != SettingsRoute.HAND_TAP) bringSettingsIntoView()
-                                }
-                            }
+                            LaunchedEffect(NativeSessionHost.pendingSettings.value) { openPendingSettings() }
                             ControlPanel(
-                                ::chooseTheme, ::allowTermux, ::openTermux,
-                                { TermuxServiceSettings(this@MainActivity, settingsResumeCount.intValue, ::openTermux) },
-                                mouse.enabled.value,
+                                ::allowTermux, ::openTermux, mouse.enabled.value,
                                 { if (ownsScene()) mouse.toggle() },
-                                { hud.enabled.value }, hud::toggle, hud::recenter, { hud.rotation.value }, hud::toggleRotation,
-                                hud.preset.value, hud::selectPreset,
                                 launcherControls = { spatialLauncher.Presets() },
                             ) { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) }
                         }
@@ -243,6 +239,42 @@ class MainActivity : AppSystemActivity() {
                     bindGrip(R.id.phase0_panel, obj)
                     mouse.track(view)
                     keyboardPanels.add(PanelKeyboardBridge(view,window, linuxKeys = true) {event -> ownsScene() && (mouse.key(event) || keyboard.dispatch(event,"control"))})
+                }
+            } },
+        ),
+        ComposeViewPanelRegistration(
+            R.id.settings_panel,
+            composeViewCreator = { owner, context -> ComposeView(context).apply {
+                setContent {
+                    MaterialTheme(colorScheme = settingsColors) {
+                        val route = settingsRoute.value
+                        SideEffect {
+                            if (ownsScene() && settingsWindow?.id == owner.id) NativeSessionHost.shownSettings.value = route
+                        }
+                        SettingsPanel(route,
+                            onPage = { if (ownsScene() && settingsWindow?.id == owner.id) settingsRoute.value = it },
+                            onClose = { if (ownsScene() && settingsWindow?.id == owner.id) closeSettingsWindow() },
+                        ) { section ->
+                            SettingsSection(section, ::chooseTheme, ::allowTermux,
+                                { TermuxServiceSettings(this@MainActivity, settingsResumeCount.intValue, ::openTermux) },
+                                hud, { spatialLauncher.Presets() }, { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) })
+                        }
+                    }
+                }
+            } },
+            settingsCreator = { UIPanelSettings(
+                shape = QuadShapeOptions(width = 1.63f, height = 1.12f),
+                display = DpPerMeterDisplayOptions(),
+                style = PanelStyleOptions(themeResourceId = R.style.EidolonTheme),
+            ) },
+            panelSetupWithComposeView = { view, obj, _ -> view.post {
+                if (ownsScene() && obj.entity != null && settingsWindow?.id == obj.entity?.id) {
+                    bindGrip(R.id.settings_panel, obj)
+                    mouse.track(view)
+                    obj.display?.presentation?.window?.let { window ->
+                        settingsKeyboard?.close()
+                        settingsKeyboard = PanelKeyboardBridge(view, window) { event -> ownsScene() && mouse.key(event) }
+                    }
                 }
             } },
         ),
@@ -389,13 +421,38 @@ class MainActivity : AppSystemActivity() {
         refreshMouseScene()
     }
 
-    private fun bringSettingsIntoView() {
-        val control = panel ?: return
-        val viewer = runCatching { scene.getViewerPose() }.getOrNull() ?: return
-        val center = (viewer * Pose(Vector3(0f, -.08f, 1.42f))).t
-        val pose = ViewerPanelPlacement.facing(viewer.t, center) ?: return
-        fixedPanelGrips[R.id.phase0_panel]?.grip?.cancel()
-        control.setComponent(Transform(pose))
+    private fun openPendingSettings() {
+        val route = NativeSessionHost.pendingSettings.value ?: return
+        if (!ownsScene() || !resumed || observedXr != "FOCUSED") return
+        if (route == SettingsRoute.HAND_TAP) {
+            spatialLauncher.openSettingsRoute(route)
+            if (!NativeSessionHost.handTapSettingsShown.value) return
+            closeSettingsWindow()
+        } else {
+            val viewer = runCatching { scene.getViewerPose() }.getOrNull() ?: return
+            val center = (viewer * Pose(Vector3(.18f, -.085f, 1.8f))).t
+            val pose = ViewerPanelPlacement.facing(viewer.t, center) ?: return
+            spatialLauncher.openSettingsRoute(route)
+            settingsRoute.value = route
+            val existing = settingsWindow
+            if (existing == null) {
+                settingsWindow = Entity.create(listOf(Panel(R.id.settings_panel), Transform(pose)))
+            } else {
+                fixedPanelGrips[R.id.settings_panel]?.grip?.cancel()
+                existing.setComponent(Transform(pose))
+            }
+        }
+        NativeSessionHost.pendingSettings.value = null
+    }
+
+    private fun closeSettingsWindow() {
+        val current = settingsWindow ?: return
+        settingsWindow = null
+        if (ownsScene()) NativeSessionHost.shownSettings.value = null
+        fixedPanelGrips.remove(R.id.settings_panel)?.close()
+        settingsKeyboard?.close()
+        settingsKeyboard = null
+        current.destroy()
     }
 
     private fun refreshMouseScene() {
@@ -414,9 +471,11 @@ class MainActivity : AppSystemActivity() {
         if (!focused) fixedPanelGrips.values.forEach { it.grip.cancel() }
         mouse.setFocusedScene(xrScene.takeIf { focused })
         spatialLauncher.setActive(focused)
+        if (focused) openPendingSettings()
     }
 
     override fun onSpatialShutdown() {
+        closeSettingsWindow()
         fixedPanelGrips.values.forEach { it.close() }
         fixedPanelGrips.clear()
         staticPanelsFaced = false
@@ -438,6 +497,11 @@ class MainActivity : AppSystemActivity() {
     }
 
     companion object {
+        private val settingsColors = darkColorScheme(
+            primary = Color(0xFFA8E5EF), onPrimary = Color(0xFF0D3540),
+            secondaryContainer = Color(0xFF1E5361), onSecondaryContainer = Color(0xFFE0F6FA),
+            onSurface = Color(0xFFECF6FA), onSurfaceVariant = Color(0xFFCBDCE4), outline = Color(0xFF6C899B),
+        )
         internal const val CONTROL_X = -1.45f
         internal const val CONTROL_Y = 1.4f
         internal const val CONTROL_Z = 1.4f

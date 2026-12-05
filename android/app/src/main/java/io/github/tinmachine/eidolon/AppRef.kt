@@ -34,5 +34,3 @@ internal enum class SettingsRoute(val id: String, val label: String) {
 
     fun entry() = LauncherEntry(id, if (this == TOP) label else "設定 › $label", "builtin:settings", true, null)
 }
-
-internal data class SettingsRequest(val route: SettingsRoute, val sequence: Long)
