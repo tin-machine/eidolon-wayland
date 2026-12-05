@@ -1,9 +1,12 @@
 package io.github.tinmachine.eidolon
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.Choreographer
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
@@ -33,7 +36,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runInterruptible
 import java.util.Locale
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -61,6 +66,7 @@ import com.meta.spatial.toolkit.UIPanelSettings
 import com.meta.spatial.toolkit.Visible
 
 internal class QuestStatusHud(context: Context, private val owner: Long) {
+    private val app = context.applicationContext
     private val settings = context.getSharedPreferences("quest_status_hud", Context.MODE_PRIVATE)
     private val handler = Handler(Looper.getMainLooper())
     private var entity: Entity? = null
@@ -132,7 +138,8 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
             setContent { this@QuestStatusHud.DrawHud() }
         }},
         settingsCreator = { UIPanelSettings(
-            shape = QuadShapeOptions(width = .84f, height = .46f),
+            // The normal HUD is 230 dp high. Reserve room for the extra debug row and ring stack.
+            shape = QuadShapeOptions(width = .84f, height = if (hasChildProcessHudPermission()) .64f else .59f),
             display = DpPerMeterDisplayOptions(),
             rendering = UIPanelRenderOptions(PanelRenderMode.Mesh()),
             style = object : PanelStyleOptions(R.style.EidolonTheme) {
@@ -347,7 +354,57 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
                     }
                 }
             }
+            if (theme.layout != HudLayout.ALERTS) {
+                val color = Color(theme.normalColor)
+                ChildProcessLine(color)
+                AudioLine(color)
+            }
         }
+    }
+
+    private fun hasChildProcessHudPermission(): Boolean =
+        BuildConfig.DEBUG && app.checkSelfPermission(Manifest.permission.DUMP) == PackageManager.PERMISSION_GRANTED
+
+    @Composable
+    private fun ChildProcessLine(color: Color) {
+        if (!hasChildProcessHudPermission()) return
+        val reading = remember { mutableStateOf<QuestChildProcessUsage?>(null) }
+        LaunchedEffect(Unit) {
+            while (true) {
+                val next = runInterruptible(Dispatchers.IO) { QuestChildProcesses.read() }
+                if (next != reading.value && next != null) {
+                    Log.d("EidolonProcessHud", "child_processes=${next.active}/${next.limit}")
+                }
+                reading.value = next
+                delay(5_000)
+            }
+        }
+        val usage = reading.value
+        val value = usage?.let { "${it.active} / ${it.limit}" } ?: "—"
+        Text("子プロセス $value", color = color, fontSize = 13.sp, maxLines = 1)
+    }
+
+    @Composable
+    private fun AudioLine(color: Color) {
+        if (!visible.value) return
+        val mediaVolume = remember { mutableStateOf("—") }
+        val termux = remember { mutableStateOf<TermuxAudioState?>(null) }
+        LaunchedEffect(Unit) {
+            while (true) {
+                mediaVolume.value = QuestAudioHud.volume(app)
+                delay(1_000)
+            }
+        }
+        LaunchedEffect(Unit) {
+            while (true) {
+                val reading = QuestAudioHud.termuxState(app)
+                if (reading != termux.value) Log.d("EidolonAudioHud", "termux_audio=${reading?.wireValue ?: "unavailable"}")
+                termux.value = reading
+                delay(5_000)
+            }
+        }
+        Text("メディア音量 ${mediaVolume.value}　 Termux 音声 ${termux.value?.label ?: "取得不可"}",
+            color = color, fontSize = 13.sp, maxLines = 1)
     }
 
     private fun compactValue(row: HudRow): String = when (row.metric) {

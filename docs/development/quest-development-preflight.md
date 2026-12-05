@@ -200,6 +200,41 @@ timeout 15s adb -s "$quest_endpoint" get-state
 
 `lifecycle` profileでは、通常の脱着/sleep試験を始める前に、近接override、`stayon`、本体Auto Sleep、MQST、Developer Hubの自動再無効化、castingの影響を確認する。自分の変更を復元し、試験で要求する通常設定へ移したことを記録する。他の所有者の継続設定が残る場合は担当者と調整し、解除できない条件で通常sleep試験の合格を報告しない。試験後の開発設定への復帰も、その開発セッションの所有範囲だけに限る。
 
+### 再起動後の開発設定
+
+1. 承認済みの開発用 Quest 3 で最初の実機作業を行う際、Codex は[対象照合とロック](#2-対象と開発セッションの所有者を固定する)を行う。Wi-Fi ADB が切れていれば確認済みの USB 経路から復旧し、照合済みの Wi-Fi 経路を使う。
+2. 現在の給電・起動状態と近接 override を記録する。給電中に起動維持が無効の場合は [給電中の設定](#44-給電中のstayonは補助として必要時だけ) を適用する。近接 override が無い場合は ADB で `adb -s "$quest_serial" shell am broadcast -a com.oculus.vrpowermanager.prox_close` を実行する。まだ眠っていれば `adb -s "$quest_serial" shell input keyevent KEYCODE_WAKEUP` を実行し、[近接状態と Awake](#45-適用結果を確認してから開発へ進む) を確認する。
+3. 起動完了後、[Termux の子プロセス上限](#termux-の子プロセス上限)を確認し、必要な場合だけ 512 に設定する。無人試験で境界の一時停止が必要な場合はルートの `AGENTS.md` に従う。
+4. 設定変更と所有者を非公開の作業記録に残す。近接 override は継続開発に引き継ぎ、通常の装着検知やスリープの試験に移る際は[復元手順](#6-終了時は自分が変更した設定だけ復元または引き継ぐ)を使う。
+
+### Termux の子プロセス上限
+
+開発用 Quest 3 では、ActivityManager が端末全体で追跡する子プロセス数の上限 `max_phantom_processes` を 512 にする。再起動後は、照合済みの ADB 経路と物理端末のロックを使い、接続を管理するホストから保存値と有効値を確認する。
+
+```sh
+adb -s "$quest_serial" shell device_config get activity_manager max_phantom_processes
+adb -s "$quest_serial" shell dumpsys activity settings | grep -F max_phantom_processes
+```
+
+保存値が `512`、有効値が `max_phantom_processes=512` ならそのまま試験を再開する。再起動直後に値が一致しない場合は、起動完了後に読み直す。起動完了後に保存値か有効値が 512 と異なる場合は次を実行し、上の2コマンドで反映を確認する。
+
+```sh
+adb -s "$quest_serial" shell device_config put activity_manager max_phantom_processes 512
+```
+
+元の保存値と変更結果は非公開のセッション記録に残す。復元時は元の値を `put` し、元が `null` なら `device_config delete activity_manager max_phantom_processes` を使う。上限を下げると、その時点で超過している子プロセスが終了することがある。[Android 14 の上限更新処理](https://github.com/aosp-mirror/platform_frameworks_base/blob/android-14.0.0_r1/services/core/java/com/android/server/am/ActivityManagerConstants.java#L1781-L1789)
+
+#### 開発版 HUD で子プロセス数を表示する
+
+開発版の通常の HUD では、ActivityManager が追跡する件数と有効上限を `子プロセス 件数 / 上限` と表示できる。試験する場合は、Android の「使用状況へのアクセス」で Eidolon を許可し、開発版を入れた Quest に次の2つの開発用権限を付与する。ActivityManager の照会は両方の権限を確認する。[Android 14 の照会権限](https://github.com/aosp-mirror/platform_frameworks_base/blob/android-14.0.0_r1/core/java/com/android/internal/util/DumpUtils.java#L119-L160)
+
+```sh
+adb -s "$quest_serial" shell pm grant io.github.tinmachine.eidolon android.permission.DUMP
+adb -s "$quest_serial" shell pm grant io.github.tinmachine.eidolon android.permission.PACKAGE_USAGE_STATS
+```
+
+Eidolon で HUD を表示すると、Quest 内で約5秒ごとに読み取る。警告だけのプリセットは警告表示専用。調査を終える場合は `DUMP` の開発用付与を `adb -s "$quest_serial" shell pm revoke io.github.tinmachine.eidolon android.permission.DUMP` で解除できる。
+
 ## 6. 終了時は、自分が変更した設定だけ復元または引き継ぐ
 
 個別のテスト終了ではなく、**開発セッションを終える時点**で判断する。

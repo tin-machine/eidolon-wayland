@@ -371,6 +371,8 @@ Phase 0ではbuild情報とJNI readinessだけでもよい。Surface、transport
 
 ### 操作と観測の入口
 
+通常起動時は描画診断用のカラーパネルを生成しない。SDK Surface の色パターンを検査する場合は、開発版を導入した照合済みの端末に `scripts/quest-check --serial "$quest_serial" --case pattern` を実行する。診断用パネルは検査終了後に回収される。
+
 debug buildに、テストパターン選択、windowの移動・拡大・focus要求、背景切替、接続の開始・停止、診断snapshot等の入口を段階的に設ける案とする。instrumentation、アプリ専用のローカルsocket／ADB forward、debug専用の明示的なAndroid component等を比較し、必要になった範囲だけ選ぶ。無制限の外部command実行や汎用remote shellを製品へ追加する提案ではない。
 
 Rustを状態の正本として、テスト用入口も通常のcommand／event処理へ流す。Kotlin adapterがSDKへ適用した結果をRustへ返し、owner thread／bounded queue／世代管理を守る。テストだけ別のwindow stateを直接書き換えて、本来の処理を飛ばす構成にしない。release buildには制御入口を含めない方針とする。

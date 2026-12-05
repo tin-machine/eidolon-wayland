@@ -389,11 +389,11 @@ impl Controller {
         }
         if let Message::Attach { key, sdk: true, .. } = &message {
             if let Some((_, surface)) = state.sdk_surfaces.iter().find(|(owned, _)| owned == key) {
-                return if *surface == SdkSurface::Released {
-                    Status::Stale
-                } else {
-                    Status::Accepted
-                };
+                if *surface == SdkSurface::Released {
+                    return Status::Stale;
+                }
+                state.snapshot.duplicates += 1;
+                return Status::Accepted;
             }
             if state.sdk_surfaces.len() == limits::SDK_BINDINGS {
                 return Status::Busy;
@@ -1769,6 +1769,12 @@ mod tests {
         });
         assert_eq!(renderer.observe_sdk_detach(key), Status::NotReady);
         assert!(renderer.snapshot().sdk_detached.is_empty());
+        assert_eq!(
+            renderer.attach_for_sdk(key, PlatformWindow::default(), 64, 64, RenderMode::Windows),
+            Status::Accepted
+        );
+        assert_eq!(renderer.snapshot().duplicates, 1);
+        assert_eq!(renderer.snapshot().attaches, 1);
 
         assert_eq!(renderer.detach(key), Status::Accepted);
         wait(|| renderer.snapshot().sdk_detached == [key]);

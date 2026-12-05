@@ -24,6 +24,8 @@ class ReleaseToolsTests(unittest.TestCase):
                 files={name:archive.read('scripts/termux/'+name) for name in FILES};dependency_pins(files)
                 for name in ('scripts/termux/eidolon-pair','scripts/pairing.py','scripts/termux/eidolon-start','scripts/termux-bootstrap.sh','docs/features/termux/termux-wayland-tools.md','THIRD_PARTY_NOTICES.md'):
                     self.assertIn(name,archive.namelist())
+                self.assertIn('scripts/termux/eidolon-audio', archive.namelist())
+                self.assertIn('scripts/termux/eidolon-audio-setup.py', archive.namelist())
                 for path in ('guides/usage.md', 'features/termux/termux-wayland-tools.md',
                              'evidence/integration/extensions-nx01-nx08-20261107.md'):
                     self.assertEqual(archive.read('docs/'+path), archive.read('docs/'+Path(path).name))

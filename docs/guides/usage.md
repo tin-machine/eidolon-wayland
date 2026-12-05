@@ -113,6 +113,28 @@ GUI workerとownerも同じ配布物に含め、主helperが固定SHAを照合�
 固定Freedoom GUIは別途engine/asset/runtimeの照合と明示登録が必要で、この初回手順だけではゲームを起動しない。
 bootstrapはSSH/serviceの設定用であり、通常更新では再実行せず、接続を閉じて上の3fileを更新する。
 
+### Termux の音声と CAVA
+
+上の同一ビルドの Termux helper と SSH サービスを準備した後、Termux で一度実行する。
+
+```sh
+python3 scripts/termux/eidolon-audio-setup.py
+sv status eidolon-audio
+eidolon-audio status
+```
+
+セットアップは PipeWire、WirePlumber、PulseAudio と CAVA を導入する。音声サービスは `eidolon-sshd` と同じ
+runit に登録され、Termux でサービス管理が起動すると自動で始まる。旧手順で音声デーモンを別途起動している
+環境では、旧手順で起動したインスタンスを終了してから実行する。独自の PulseAudio 接続先があれば設定を保持する。
+
+Eidolon で Termux のアプリ一覧を再読み込みすると **CAVA** が出る。選ぶと専用ターミナルで
+`eidolon_quest.monitor` の周波数表示が始まる。手動起動は `eidolon-audio cava`。
+既定以外のアプリ一覧を使う場合は `--catalog パス` を指定する。
+
+通常の HUD に Quest のメディア音量と Termux 音声の状態が出る。`待機` は再生できる状態、
+`再生中` は Termux から Quest への出力が動作中、`停止` は音声経路が応答しない状態を示す。
+Termux 連携やヘルパーの照会ができない場合は `取得不可` と表示する。
+
 ## 公開鍵をペアリングする
 
 1. Eidolonの「設定と詳細」→「接続設定・初回ペアリング」を開き、「APK公開鍵をコピー」を押す。
