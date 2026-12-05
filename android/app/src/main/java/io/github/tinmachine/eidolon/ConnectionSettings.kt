@@ -41,6 +41,7 @@ import androidx.compose.runtime.LaunchedEffect
     if(!state.canSave) Text("接続先の変更は、前の接続・ウィンドウ・回収の終了確認後にできます。",color=Color.White)
     var expanded by remember {mutableStateOf(false)}
     Button(onClick={expanded=!expanded;NativeSessionHost.resetInput()}) {Text(if(expanded) "接続設定を閉じる" else "接続設定・初回ペアリング")}
+    LauncherConnectionSettings()
     if(!expanded) return
     GuiSessionPolicySettings()
     if(linux) { LinuxConnectionSettings();return }
@@ -247,9 +248,10 @@ import androidx.compose.runtime.LaunchedEffect
     }
 }
 
-@Composable private fun ConnectionField(value:String,change:(String)->Unit,label:String,enabled:Boolean,singleLine:Boolean=true) {
+@Composable internal fun ConnectionField(value:String,change:(String)->Unit,label:String,enabled:Boolean,singleLine:Boolean=true,
+                                          modifier: Modifier = Modifier) {
     val token=remember {"connection-${java.util.UUID.randomUUID()}"}
     DisposableEffect(token) {onDispose {NativeSessionHost.panelTextInput(token,false)}}
     OutlinedTextField(value=value,onValueChange=change,label={Text(label)},enabled=enabled,singleLine=singleLine,
-        modifier=Modifier.onFocusChanged {NativeSessionHost.panelTextInput(token,it.isFocused)})
+        modifier=modifier.onFocusChanged {NativeSessionHost.panelTextInput(token,it.isFocused)})
 }

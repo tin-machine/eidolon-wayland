@@ -148,7 +148,7 @@ internal fun HandTapSettings(launcher: HandTapLauncher, grip: HandTapGrip, close
                         TextButton(onClick = NativeSessionHost::refreshLauncherMenu) { Text("一覧を更新") }
                     }
                     LazyColumn(Modifier.weight(1f)) {
-                        for (source in LauncherSource.entries) {
+                        for (source in NativeSessionHost.launcherSources()) {
                             val state = NativeSessionHost.shelfState(source)
                             val host = hostName(source)
                             val entries = state.entries.ifEmpty {

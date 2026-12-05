@@ -1,0 +1,172 @@
+package io.github.tinmachine.eidolon
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+
+@Composable
+internal fun LauncherConnectionSettings() {
+    var method by remember { mutableStateOf<String?>(null) }
+    var editing by remember { mutableStateOf<LauncherConnection.Linux?>(null) }
+    var removing by remember { mutableStateOf<LauncherConnection?>(null) }
+    val connections = NativeSessionHost.launcherConnectionsUi.value
+    val target = editing
+    if (target != null) {
+        Text("${target.name} の接続設定", color = Color.White)
+        LinuxConnectionForm(target) { editing = null }
+        TextButton(onClick = { editing = null }) { Text("取消") }
+        Text(NativeSessionHost.launcherConnectionMessage.value, color = Color.White)
+        return
+    }
+    for (connection in connections) {
+        val source = connection.source
+        val state = NativeSessionHost.shelfState(source)
+        Text("${connection.name} · ${if (source.linux) "Linux / SSH" else "Windows / RDP"}", color = Color.White)
+        Text(state.message, color = Color.White)
+        Row {
+            if (connection is LauncherConnection.Linux) {
+                OutlinedButton(
+                    enabled = !state.busy || state.menuRefreshFailed || state.recoveryWait != null,
+                    onClick = { NativeSessionHost.refreshShelfHost(source) },
+                ) { Text("接続・一覧を確認") }
+                if (state.canStop) TextButton(onClick = { NativeSessionHost.stopShelfHost(source) }) { Text("接続を閉じる") }
+                TextButton(enabled = !state.canStop, onClick = { editing = connection }) { Text("編集") }
+            }
+            TextButton(enabled = !state.canStop, onClick = { removing = connection }) { Text("削除") }
+        }
+    }
+    removing?.let { connection ->
+        AlertDialog(onDismissRequest = { removing = null },
+            title = { Text("${connection.name} を削除") },
+            text = { Text("この接続先を使うお気に入りと手の割り当ては、再割り当てが必要になります。") },
+            confirmButton = { TextButton(onClick = {
+                removing = null
+                NativeSessionHost.removeLauncherConnection(connection)
+            }) { Text("接続先を削除") } },
+            dismissButton = { TextButton(onClick = { removing = null }) { Text("取消") } },
+        )
+    }
+    NativeSessionHost.launcherConnectionMessage.value.takeIf { it.isNotEmpty() }?.let { Text(it, color = Color.White) }
+    if (method == null) Row {
+        Button(onClick = { method = "linux" }) { Text("＋ Linux 接続先を追加") }
+        OutlinedButton(onClick = { method = "windows" }) { Text("＋ Windows 接続先を追加") }
+    } else Column(Modifier.fillMaxWidth()) {
+        if (method == "linux") LinuxConnectionForm(null) { method = null }
+        else AddWindowsConnection { method = null }
+        TextButton(onClick = { method = null }) { Text("取消") }
+    }
+}
+
+@Composable
+private fun LinuxConnectionForm(previous: LauncherConnection.Linux?, saved: () -> Unit) {
+    val context = LocalContext.current
+    val focus = LocalFocusManager.current
+    val publicKey = NativeSessionHost.linuxLauncherPublicKey
+    var name by remember(previous) { mutableStateOf(previous?.name.orEmpty()) }
+    var host by remember(previous) { mutableStateOf(previous?.profile?.host.orEmpty()) }
+    var port by remember(previous) { mutableStateOf(previous?.profile?.port?.toString() ?: "22") }
+    var username by remember(previous) { mutableStateOf(previous?.profile?.username.orEmpty()) }
+    var hostKey by remember(previous) { mutableStateOf(previous?.profile?.hostKey.orEmpty()) }
+    var path by remember(previous) { mutableStateOf(previous?.waypipe?.path.orEmpty()) }
+    var sha by remember(previous) { mutableStateOf(previous?.waypipe?.sha256.orEmpty()) }
+    var confirmed by remember(host, port, username, hostKey) { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    Text("別経路で確認した Ed25519 ホスト鍵を入力し、次の公開鍵を対象ユーザーへ登録します。", color = Color.White)
+    SelectionContainer { Text(publicKey.ifEmpty { "公開鍵を準備中" }, color = Color.White) }
+    TextButton(enabled = publicKey.isNotEmpty(), onClick = {
+        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Eidolon Linux public key", publicKey))
+    }) { Text("Linux 用公開鍵をコピー") }
+    ConnectionInput("表示名", name, { name = it }, 80)
+    ConnectionInput("IPv4 アドレス", host, { host = it }, 15)
+    ConnectionInput("SSH ポート", port, { port = it }, 5)
+    ConnectionInput("SSH ユーザー名", username, { username = it }, 64, enabled = previous == null)
+    ConnectionInput("Ed25519 ホスト公開鍵", hostKey, { hostKey = it }, 4096, enabled = previous == null)
+    val fingerprint = runCatching { ConnectionProfile.fingerprint(hostKey.trim()) }.getOrNull()
+    if (!fingerprint.isNullOrBlank()) Text(fingerprint, color = Color.White)
+    Row {
+        Checkbox(confirmed, { confirmed = it }, enabled = !fingerprint.isNullOrBlank())
+        Text("この接続先のホスト指紋と照合しました", color = Color.White)
+    }
+    ConnectionInput("Waypipe の絶対パス", path, { path = it }, 1024)
+    ConnectionInput("Waypipe の SHA-256", sha, { sha = it }, 64)
+    Button(enabled = !busy && confirmed && publicKey.isNotEmpty() && name.isNotBlank() &&
+        host.isNotBlank() && username.isNotBlank() && path.isNotBlank() && sha.length == 64, onClick = {
+        focus.clearFocus(force = true)
+        busy = true
+        NativeSessionHost.saveLinuxLauncherConnection(
+            LinuxConnectionDraft(name.trim(), host.trim(), port.trim(), username.trim(), hostKey.trim()),
+            path.trim(), sha.trim().lowercase(), confirmed, previous,
+        ) { success ->
+            busy = false
+            if (success) saved()
+        }
+    }) { Text(if (previous == null) "未検証で保存" else "変更を保存") }
+}
+
+@Composable
+private fun AddWindowsConnection(saved: () -> Unit) {
+    val focus = LocalFocusManager.current
+    var name by remember { mutableStateOf("") }
+    var host by remember { mutableStateOf("") }
+    var port by remember { mutableStateOf("3389") }
+    var username by remember { mutableStateOf("") }
+    var certificate by remember { mutableStateOf("") }
+    var alias by remember { mutableStateOf("") }
+    var appName by remember { mutableStateOf("") }
+    var apps by remember { mutableStateOf<List<LauncherConnection.RemoteApp>>(emptyList()) }
+    var busy by remember { mutableStateOf(false) }
+    Text("接続先と公開アプリを保存できます。アプリを開くには RDP クライアントが必要です。", color = Color.White)
+    ConnectionInput("表示名", name, { name = it }, 80)
+    ConnectionInput("ホスト名または IPv4 アドレス", host, { host = it }, 253)
+    ConnectionInput("RDP ポート", port, { port = it }, 5)
+    ConnectionInput("ユーザー名（必要ならドメイン付き）", username, { username = it }, 160)
+    ConnectionInput("照合済み TLS 証明書の SHA-256（任意）", certificate, { certificate = it }, 64)
+    for (app in apps) Row {
+        Text(app.name, color = Color.White)
+        TextButton(onClick = { apps = apps - app }) { Text("除く") }
+    }
+    ConnectionInput("公開アプリの別名", alias, { alias = it }, 128)
+    ConnectionInput("公開アプリの表示名", appName, { appName = it }, 80)
+    val app = runCatching { LauncherConnection.RemoteApp(alias.trim().removePrefix("||"), appName.trim()) }.getOrNull()
+    OutlinedButton(enabled = app != null && apps.size < 32 && apps.none { it.alias == app.alias }, onClick = {
+        if (app != null) {
+            apps = apps + app
+            alias = ""
+            appName = ""
+        }
+    }) { Text("公開アプリを追加") }
+    val number = port.toIntOrNull()
+    Button(enabled = !busy && name.isNotBlank() && host.isNotBlank() && username.isNotBlank() &&
+        number != null && alias.isBlank() && appName.isBlank(), onClick = {
+        focus.clearFocus(force = true)
+        busy = true
+        NativeSessionHost.addWindowsLauncherConnection(name.trim(), host.trim(), checkNotNull(number),
+            username.trim(), certificate.trim().lowercase().ifBlank { null }, apps) { success ->
+            busy = false
+            if (success) saved()
+        }
+    }) { Text("Windows 接続先を保存") }
+}
+
+@Composable
+private fun ConnectionInput(label: String, value: String, change: (String) -> Unit, limit: Int, enabled: Boolean = true) {
+    ConnectionField(value, { change(it.take(limit)) }, label, enabled = enabled, modifier = Modifier.fillMaxWidth())
+}

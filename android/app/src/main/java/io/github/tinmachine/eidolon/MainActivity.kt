@@ -211,6 +211,10 @@ class MainActivity : AppSystemActivity() {
                 ComposeView(context).apply {
                     setContent {
                         MaterialTheme {
+                            val request = NativeSessionHost.settingsNavigation.value
+                            androidx.compose.runtime.LaunchedEffect(request) {
+                                if (request.sequence != 0L) spatialLauncher.openSettingsRoute(request.route)
+                            }
                             ControlPanel(
                                 ::chooseTheme, ::allowTermux, ::openTermux,
                                 { TermuxServiceSettings(this@MainActivity, settingsResumeCount.intValue, ::openTermux) },

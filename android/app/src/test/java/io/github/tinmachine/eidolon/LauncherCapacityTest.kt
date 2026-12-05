@@ -14,14 +14,14 @@ class LauncherCapacityTest {
         }
         val closing = snapshot()
         assertEquals(20, closing.used)
-        for (host in LauncherSource.entries) assertNotNull(closing.refusal(host))
+        for (host in listOf(LauncherSource.TERMUX, LauncherSource.UBUNTU)) assertNotNull(closing.refusal(host))
         assertNull(closing.nextWorkspace)
 
         apps.remove(8) // Only after nativeDestroy has accepted that owner's handle.
         val released = snapshot()
         assertEquals(19, released.used)
         assertTrue(9 in apps)
-        for (host in LauncherSource.entries) assertNull(released.refusal(host))
+        for (host in listOf(LauncherSource.TERMUX, LauncherSource.UBUNTU)) assertNull(released.refusal(host))
         assertEquals(8, released.nextWorkspace)
         apps.add(checkNotNull(released.nextWorkspace))
         assertEquals(closing, snapshot())

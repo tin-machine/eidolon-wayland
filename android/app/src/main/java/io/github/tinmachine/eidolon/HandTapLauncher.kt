@@ -13,28 +13,37 @@ internal class HandTapAssignment(
     val icon: String,
     val hostLabel: String,
 ) {
-    fun matches(entry: LauncherEntry) = app == (if (desktop) entry.desktopId else entry.id)
+    private val ref: AppRef = if (source == LauncherSource.EIDOLON) AppRef.BuiltIn(app) else AppRef.Hosted(host, app)
+    fun matches(entry: LauncherEntry) = app == (if (desktop) entry.desktopId else entry.id) &&
+        ref == AppRef.forEntry(source, entry, host)
 
     fun catalogEntries(state: LauncherUi): List<LauncherEntry> {
         if (host != launcherSourceKey(source)) return emptyList()
         return state.entries.ifEmpty { NativeSessionHost.shelfCatalogs[host]?.entries.orEmpty() }
     }
 
-    fun encode() = JSONObject().put("source", source.name).put("host", host)
+    fun encode() = JSONObject().put("source", source.profile).put("host", host)
+        .put("kind", if (ref is AppRef.BuiltIn) "builtin" else "hosted")
         .put("app", app).put("desktop", desktop).put("label", label)
         .put("icon", icon).put("hostLabel", hostLabel).toString()
 
     companion object {
         fun decode(text: String): HandTapAssignment? = runCatching {
             val data = JSONObject(text)
-            HandTapAssignment(LauncherSource.valueOf(data.getString("source")), data.getString("host"),
+            val source = when (val id = data.getString("source")) {
+                "TERMUX", LauncherSource.TERMUX.profile -> LauncherSource.TERMUX
+                "UBUNTU", LauncherSource.UBUNTU.profile -> LauncherSource.UBUNTU
+                LauncherSource.EIDOLON.profile -> LauncherSource.EIDOLON
+                else -> LauncherSource(id, data.getString("hostLabel"), data.getBoolean("desktop"))
+            }
+            HandTapAssignment(source, data.getString("host"),
                 data.getString("app"), data.getBoolean("desktop"), data.getString("label"),
                 data.getString("icon"), data.getString("hostLabel"))
         }.getOrNull()?.takeIf { it.host.isNotBlank() && it.app.isNotBlank() }
 
         fun create(source: LauncherSource, entry: LauncherEntry): HandTapAssignment? {
             val binding = launcherSourceKey(source)
-            if (source.linux && NativeSessionHost.linuxConnectionUi.value.savedBinding.isBlank()) return null
+            if (source == LauncherSource.UBUNTU && NativeSessionHost.linuxConnectionUi.value.savedBinding.isBlank()) return null
             return HandTapAssignment(source, binding, entry.desktopId ?: entry.id, entry.desktopId != null,
                 entry.label, entry.icon, hostName(source))
         }

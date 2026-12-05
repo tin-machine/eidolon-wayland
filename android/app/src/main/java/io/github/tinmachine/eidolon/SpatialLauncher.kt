@@ -237,7 +237,7 @@ internal class SpatialLauncher(
                             },
                             placeApp = ::beginAppPlacement,
                             launcherControls = { this@SpatialLauncher.Presets() },
-                            openConnectionSettings = { hideShelf(); openSettings() },
+                            openConnectionSettings = { NativeSessionHost.openSettings(SettingsRoute.CONNECTIONS) },
                         )
                     }
                 } }
@@ -554,11 +554,17 @@ internal class SpatialLauncher(
         }
     }
 
+    internal fun openSettingsRoute(route: SettingsRoute) {
+        hideShelf()
+        if (route == SettingsRoute.HAND_TAP) openHandTapSettings()
+    }
+
     private fun openHandTapSettings() {
         if (!active || !live() || handTapPanel != null) return
         val eye = viewer() ?: return
         val pose = ViewerPanelPlacement.facing(eye.t, (eye * Pose(Vector3(0f, -.08f, 1.42f))).t) ?: return
         handTap.edit(true)
+        NativeSessionHost.handTapSettingsShown.value = true
         handTapPanel = Entity.create(listOf(Panel(R.id.spatial_hand_tap_settings), Transform(pose)))
         NativeSessionHost.spatialShelfOpen = true
         NativeSessionHost.refreshLauncherMenu()
@@ -571,6 +577,7 @@ internal class SpatialLauncher(
         handTapKeyboard = null
         handTapPanel?.destroy()
         handTapPanel = null
+        NativeSessionHost.handTapSettingsShown.value = false
         NativeSessionHost.spatialShelfOpen = shelf != null
         handTap.edit(false)
     }
@@ -620,7 +627,9 @@ internal class SpatialLauncher(
             val key = entry?.let { launcherAppKey(assigned.source, state, it) }
             HandTapCatalogApp(assigned, entries, state.path, icon, key).also { handTapCatalogApps[slot] = it }
         }
-        return HandTapGuide.App(catalog.icon, catalog.key?.let(NativeSessionHost.appFailures::runState))
+        val status = if (assigned.source == LauncherSource.EIDOLON && NativeSessionHost.settingIsVisible(assigned.app))
+            LauncherRunState.Running else catalog.key?.let(NativeSessionHost.appFailures::runState)
+        return HandTapGuide.App(catalog.icon, status)
     }
 
     private fun launchHandTap(slot: HandTapSlot) {
@@ -1032,6 +1041,7 @@ internal class SpatialLauncher(
     private fun shortcutBinding(source: LauncherSource): String = when (source) {
         LauncherSource.UBUNTU -> NativeSessionHost.linuxConnectionUi.value.savedBinding
         LauncherSource.TERMUX -> NativeSessionHost.connectionUi.value.savedToken
+        else -> source.profile
     }
 
     private fun launchShortcut(selection: Placement) {

@@ -23,6 +23,7 @@ object NativeBridge {
     @JvmStatic external fun nativeCreate(configJson: String): Long
     /** 正のハンドル、または負のStatusコード。 */
     @JvmStatic external fun nativeCreateCompanion(primary: Long, slot: Int): Long
+    @JvmStatic external fun nativeCreateLinuxHost(primary: Long, slot: Int, profile: String, systemd: String): Long
     @JvmStatic external fun nativeCreateTermux(primary: Long, slot: Int): Long
     @JvmStatic external fun nativeCommand(handle: Long, commandJson: String): Int
     @JvmStatic external fun nativeGenerateIdentity(): ByteArray

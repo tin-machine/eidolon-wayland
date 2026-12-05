@@ -3,7 +3,7 @@ package io.github.tinmachine.eidolon
 import android.os.SystemClock
 import org.json.JSONObject
 
-/** One independently recoverable Linux app on the same saved SSH profile. Host-worker only. */
+/** One independently recoverable Linux workspace. Host-worker only. */
 internal class CompanionLinuxSession(
     val slot: Int,
     private val nextRequest: () -> String,
@@ -38,6 +38,9 @@ internal class CompanionLinuxSession(
     private var wasRunning = false
     private var onLaunch: ((Long, String, String) -> Unit)? = null
     private var systemdPolicy: GuiSessionPolicy? = null
+    var connection: LauncherConnection.Linux? = null
+        private set
+    private val hostLabel get() = connection?.name ?: "Ubuntu"
 
     var occupiesApp = false
         private set
@@ -49,15 +52,15 @@ internal class CompanionLinuxSession(
     private var shownCatalog: LinuxDesktopV3Catalog? = null
 
     fun browse(primary: Long, profile: ConnectionProfileV2.Value, capture: String, scene: Long, xr: String, visible: Boolean,
-               systemd: GuiSessionPolicy? = null) {
-        if (handle == 0L && !begin(primary, profile, capture, null, scene, xr, visible, forBrowsing = true, systemd = systemd)) {
-            shelf = LauncherUi(linux = true, firstFailure = "NOT_READY", message = message ?: "Ubuntu に接続できません")
+               systemd: GuiSessionPolicy? = null, connection: LauncherConnection.Linux? = null) {
+        if (handle == 0L && !begin(primary, profile, capture, null, scene, xr, visible, forBrowsing = true, systemd = systemd, connection = connection)) {
+            shelf = LauncherUi(linux = true, firstFailure = "NOT_READY", message = message ?: "${connection?.name ?: "Ubuntu"} に接続できません")
             return
         }
-        if (stopping || this.capture != capture) return
+        if (stopping || this.capture != capture || this.connection?.id != connection?.id) return
         browsing = true
         if (systemdPolicy != null) return
-        if (shownCatalog == null) shelf = LauncherUi(linux = true, busy = true, message = "Ubuntu に接続中")
+        if (shownCatalog == null) shelf = LauncherUi(linux = true, busy = true, message = "$hostLabel に接続中")
         else if (!wasRunning && request == null && !launchSent) {
             snapshot?.optJSONObject("transport")?.optString("session")?.let {
                 pending = true
@@ -76,11 +79,12 @@ internal class CompanionLinuxSession(
             systemdPolicy = policy
         } else if (shownCatalog?.accepts(handle, expected.session, expected.capture, expected.revision, id) != true) return
         occupiesApp = true
-        attempt = failures.begin(launcherAppKey(LauncherSource.UBUNTU, expected, expected.entries.first { it.id == id }))
+        val source = connection?.source ?: LauncherSource.UBUNTU
+        attempt = failures.begin(launcherAppKey(source, expected, expected.entries.first { it.id == id }))
         selection = id
         pending = true
         deadline = SystemClock.elapsedRealtime() + 30000
-        launch(handle, expected.session)
+        if (systemdPolicy == null) launch(handle, expected.session)
         shelf = shelf.copy(busy = true, message = "起動中")
     }
 
@@ -88,15 +92,20 @@ internal class CompanionLinuxSession(
         primary: Long, profile: ConnectionProfileV2.Value, capture: String, app: String?,
         scene: Long, xr: String, visible: Boolean, launched: ((Long, String, String) -> Unit)? = null,
         forBrowsing: Boolean = false, appKey: String? = null, systemd: GuiSessionPolicy? = null,
+        connection: LauncherConnection.Linux? = null,
     ): Boolean {
         if (handle != 0L) return false
-        val created = NativeBridge.nativeCreateCompanion(primary, slot)
+        val created = if (connection == null) NativeBridge.nativeCreateCompanion(primary, slot)
+        else NativeBridge.nativeCreateLinuxHost(primary, slot,
+            ConnectionProfileV2Codec.encode(profile).decodeToString(), connection.systemdBinding())
         if (created <= 0L) {
             message = if (created == -NativeBridge.BUSY.toLong()) "追加アプリの描画処理がまだ回収中です。"
                 else "追加アプリのウィンドウの準備に失敗しました。接続と回収の状態を確認してください。"
             return false
         }
         handle = created
+        this.connection = connection
+        if (forBrowsing) shelf = LauncherUi(linux = true, busy = true, message = "$hostLabel に接続中")
         occupiesApp = !forBrowsing
         this.profile = profile
         this.capture = capture
@@ -191,7 +200,8 @@ internal class CompanionLinuxSession(
             if (NativeBridge.nativeDestroy(current) == NativeBridge.ACCEPTED) {
                 NativeSessionHost.clearImeForRetiredRuntime(current)
                 shownCatalog = null
-                shelf = LauncherUi(linux = true, message = message ?: "Ubuntu は未接続です")
+                shelf = LauncherUi(linux = true, message = message ?: "$hostLabel は未接続です")
+                connection = null
                 handle = 0
                 occupiesApp = false
                 snapshot = null
@@ -299,7 +309,7 @@ internal class CompanionLinuxSession(
             if (app == null && browsing) {
                 shelf = LauncherUi(runtime = current, session = session, capture = capture, linux = true, systemd = true,
                     revision = UbuntuSystemdLauncher.Revision, entries = available, total = available.size,
-                    connected = true, canStop = true, catalogComplete = true, message = "Ubuntu のアプリ一覧を取得しました")
+                    connected = true, canStop = true, catalogComplete = true, message = "$hostLabel のアプリ一覧を取得しました")
                 pending = false
             } else if (app != null && available.any { it.id == app && it.available }) {
                 val id = nextRequest()
@@ -331,7 +341,7 @@ internal class CompanionLinuxSession(
                     pending = false
                     shelf = LauncherUi(runtime = current, session = session, capture = capture, linux = true, v3 = true,
                         revision = value.revision, entries = value.entries, total = value.entries.size, connected = true,
-                        canStop = true, catalogComplete = value.installedAvailable, message = "Ubuntu のアプリ一覧を取得しました")
+                        canStop = true, catalogComplete = value.installedAvailable, message = "$hostLabel のアプリ一覧を取得しました")
                 }
             } else launch(current, session)
         }
@@ -385,7 +395,7 @@ internal class CompanionLinuxSession(
     private fun fail(reason: String = "追加アプリの起動または回収を確認できません。") {
         if (!stopping) message = reason
         if (pending && !wasRunning && !stopping && snapshot?.optJSONObject("transport")?.optBoolean("desktop_pending") != true)
-            attempt?.let { failures.record(it, AppFailure(reason, "Ubuntu · 追加アプリの起動要求")) }
+            attempt?.let { failures.record(it, AppFailure(reason, "$hostLabel · 追加アプリの起動要求")) }
         if (browsing) shelf = shelf.copy(busy = false, firstFailure = "NOT_READY", message = reason, menuRefreshFailed = true)
         pending = false
         stop()

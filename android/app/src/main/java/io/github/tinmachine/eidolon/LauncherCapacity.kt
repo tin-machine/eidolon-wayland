@@ -14,11 +14,12 @@ internal data class LauncherCapacity(
     enum class Workspace { FREE, BROWSING, APP }
 
     fun refusal(source: LauncherSource? = null): String? {
+        if (source == LauncherSource.EIDOLON) return null
         if (used >= MAX_APPS) return "同時起動は${MAX_APPS}アプリまでです。アプリを閉じてください。"
         val needsWorkspace = when (source) {
             LauncherSource.UBUNTU -> ubuntuNeedsWorkspace
             LauncherSource.TERMUX -> termuxNeedsWorkspace
-            null -> false // Add a window to the existing primary runtime.
+            else -> false // A registered Linux host has its own workspace.
         }
         return if (needsWorkspace && nextWorkspace == null) "追加アプリの起動枠が空くまでお待ちください。" else null
     }
