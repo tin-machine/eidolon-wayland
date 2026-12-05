@@ -768,13 +768,15 @@ class SpatialPanelAdapter internal constructor(
         val anchorTarget = host?.optJSONObject("anchor_preparing_target")?.optJSONObject("target")
         val plans = host?.optJSONArray("panels")?.let { values -> (0 until values.length()).map { values.getJSONObject(it) } } ?: emptyList()
         val windows = host?.optJSONObject("render")?.optString("mode") == "windows"
+        val diagnosticRequested = BuildHooks.requiresDiagnosticSurface()
         for (current in bindings.values.toList()) {
             val state = snapshots[current.handle]?.optJSONObject("runtime")
             val ownPlans = if (current.handle == handle) plans else state?.optJSONArray("panels")?.let { a ->
                 List(a.length()) { a.getJSONObject(it) }
             }.orEmpty()
             val plan = ownPlans.firstOrNull { sameKey(it.getJSONObject("target"), current.key) }
-            if (state?.optString("state") in setOf("Stopping","Stopped","Failed") || current.role == "diagnostic" && windows ||
+            if (state?.optString("state") in setOf("Stopping","Stopped","Failed") ||
+                current.role == "diagnostic" && (windows || !diagnosticRequested) ||
                 current.role == "windows" && (plan == null || plan.getString("action") == "destroy" || !plan.isNull("error"))) {
                 beginRetirement(current); current.destroy = true
             }
@@ -911,7 +913,7 @@ class SpatialPanelAdapter internal constructor(
                         create(runtime, plan, arcPose ?: pose, group, deferAnchor)
                     }
                 }
-            } else if (runtime == handle && !windows && bindings.isEmpty()) create(handle)
+            } else if (runtime == handle && !windows && diagnosticRequested && bindings.isEmpty()) create(handle)
         }
         if (!closed) {
             summonGroups = bindings.values.filter(::liveSummonBinding).mapNotNull { binding ->

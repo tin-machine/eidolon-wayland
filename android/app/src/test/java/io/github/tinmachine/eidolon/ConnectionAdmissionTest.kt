@@ -6,7 +6,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConnectionAdmissionTest {
-    /** 通常起動後。Adapterが初期診断SDKとnative Surfaceを所有し、まだアプリは接続していない。 */
+    /** 診断実行中。Adapter が診断 Surface を所有し、アプリは未接続。 */
     private fun startup() = JSONObject("""{
         "state":"Ready","scene":"3","app":null,"app_sdk_bindings":0,
         "transport":{"state":"Idle","owned_connections":0,"pending_cleanup":[],"desktop_pending":false},
@@ -37,6 +37,15 @@ class ConnectionAdmissionTest {
         assertTrue(ConnectionAdmission.canChange(runtime, false))
         assertTrue(ConnectionAdmission.canConnectLinux(runtime, false))
         assertFalse(ConnectionAdmission.canSelectRecovery(runtime, false))
+    }
+
+    @Test fun idleStartupWithoutDiagnosticSurfaceAllowsConnections() {
+        val runtime = startup()
+        runtime.getJSONObject("shutdown").put("sdk_bindings", 0)
+        runtime.getJSONObject("render").put("targets", JSONArray())
+        assertTrue(ConnectionAdmission.canChange(runtime, false))
+        assertTrue(ConnectionAdmission.canConnectLinux(runtime, false))
+        assertTrue(ConnectionAdmission.canSelectRecovery(recovery(runtime), false))
     }
 
     @Test fun diagnosticSdkBeforeAttachAndAfterDetachDoesNotBlockAdmission() {

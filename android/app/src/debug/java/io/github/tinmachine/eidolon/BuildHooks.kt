@@ -14,6 +14,7 @@ import org.json.JSONObject
 
 /** 実際のSDK Surfaceを使う固定case。UIをblockせず段階ごとに待つ。 */
 object BuildHooks {
+    fun requiresDiagnosticSurface(): Boolean = running
     fun imeProductProbeAllowed():Boolean=!running
     fun registerMeshes(activity: com.meta.spatial.toolkit.AppSystemActivity) = ThemeInputCandidates.register(activity)
     fun additionalPanels() = ThemeSurfaceProbe.registrations() + ImeProbe.registrations()

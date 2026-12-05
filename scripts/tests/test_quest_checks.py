@@ -218,9 +218,10 @@ class ResultTests(unittest.TestCase):
         snapshot = {"schema": 1, "build_info": self.info,
                     "check": {"case": "pattern", "nonce": "new", "result": "pass", "cycles": [target],
                               "paused_frames_stable": True, "stale_detach_safe": True, "duplicate_safe": True,
+                              "render": {"workers": 1, "error": None, "paused": False, "targets": [dict(target, frames=6)]},
                               "adapter": {"created": 1, "destroyed": 0, "bindings": 1, "listeners": 1, "pending": 0}},
                     "runtime": {"runtime": {"state": "Ready", "activity_visible": True, "xr_state": "FOCUSED",
-                                            "render": {"workers": 1, "error": None, "paused": False, "targets": [dict(target, frames=6)]}}}}
+                                            "render": {"workers": 1, "error": None, "paused": False, "targets": []}}}}
         self.assertTrue(surface_result(snapshot, "new", self.info, "pattern"))
         self.assertFalse(surface_result(snapshot, "old", self.info, "pattern"))
         for path, value in [("readback", False), ("generation", "0"), ("listeners", 2), ("paused_frames_stable", False)]:
@@ -231,5 +232,5 @@ class ResultTests(unittest.TestCase):
             elif path == "listeners": check["adapter"][path] = value
             else: check[path] = value
             with self.assertRaises(ValueError): surface_result(bad, "new", self.info, "pattern")
-        snapshot["runtime"]["runtime"]["render"]["targets"][0]["frames"] = 3
+        snapshot["check"]["render"]["targets"][0]["frames"] = 3
         self.assertFalse(surface_result(snapshot, "new", self.info, "pattern"))

@@ -1226,7 +1226,8 @@ def surface_result(snapshot, nonce, expected, case):
             or adapter.get("listeners") != 1 or adapter.get("pending") != 0):
         raise ValueError("SDK Entity/listener回収数が不正です")
     state = snapshot.get("runtime", {}).get("runtime", {})
-    render = state.get("render", {})
+    # 診断パネルは検査終了直後に回収されるため、終了時に採取した描画証拠を使う。
+    render = result.get("render", {})
     targets = render.get("targets", [])
     return (state.get("state") == "Ready" and state.get("activity_visible") is True
             and state.get("xr_state") in {"VISIBLE", "FOCUSED"} and render.get("workers") == 1
