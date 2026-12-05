@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -117,7 +118,6 @@ class MainActivity : AppSystemActivity() {
         PhysicalKeyboard(this, onOpenLauncher = { spatialLauncher.open() }) { TerminalImeController.toggle() }
     }
     private val mouse by lazy { PhysicalMouse(applicationContext, nativePanels) }
-    private val openDetails = mutableIntStateOf(0)
     private val settingsResumeCount = mutableIntStateOf(0)
     private var handExtensions = emptySet<String>()
     private val spatialLauncher: SpatialLauncher by lazy {
@@ -126,7 +126,7 @@ class MainActivity : AppSystemActivity() {
             PanelKeyboardBridge(view, window, linuxKeys = true) { event ->
                 ownsScene() && (mouse.key(event) || keyboard.dispatch(event, "spatial-launcher"))
             }
-        }, { handExtensions }) { openDetails.intValue += 1 }
+        }, { handExtensions })
     }
     private var themePickerToken: String? = null
 
@@ -212,8 +212,11 @@ class MainActivity : AppSystemActivity() {
                     setContent {
                         MaterialTheme {
                             val request = NativeSessionHost.settingsNavigation.value
-                            androidx.compose.runtime.LaunchedEffect(request) {
-                                if (request.sequence != 0L) spatialLauncher.openSettingsRoute(request.route)
+                            LaunchedEffect(request) {
+                                if (request.sequence != 0L && ownsScene()) {
+                                    spatialLauncher.openSettingsRoute(request.route)
+                                    if (request.route != SettingsRoute.HAND_TAP) bringSettingsIntoView()
+                                }
                             }
                             ControlPanel(
                                 ::chooseTheme, ::allowTermux, ::openTermux,
@@ -223,7 +226,6 @@ class MainActivity : AppSystemActivity() {
                                 { hud.enabled.value }, hud::toggle, hud::recenter, { hud.rotation.value }, hud::toggleRotation,
                                 hud.preset.value, hud::selectPreset,
                                 launcherControls = { spatialLauncher.Presets() },
-                                openDetailsRequest = openDetails.intValue,
                             ) { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) }
                         }
                     }
@@ -385,6 +387,15 @@ class MainActivity : AppSystemActivity() {
         if(state != SessionState.FOCUSED) { keyboard.resetShortcutState();TerminalImeController.externalLoss() }
         NativeSessionHost.setXrState(observedXr,sceneEpoch,activityOwner)
         refreshMouseScene()
+    }
+
+    private fun bringSettingsIntoView() {
+        val control = panel ?: return
+        val viewer = runCatching { scene.getViewerPose() }.getOrNull() ?: return
+        val center = (viewer * Pose(Vector3(0f, -.08f, 1.42f))).t
+        val pose = ViewerPanelPlacement.facing(viewer.t, center) ?: return
+        fixedPanelGrips[R.id.phase0_panel]?.grip?.cancel()
+        control.setComponent(Transform(pose))
     }
 
     private fun refreshMouseScene() {

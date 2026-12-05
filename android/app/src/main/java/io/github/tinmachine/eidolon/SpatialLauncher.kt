@@ -68,7 +68,6 @@ internal class SpatialLauncher(
     private val live: () -> Boolean,
     private val setupKeyboard: (ComposeView, android.view.Window) -> PanelKeyboardBridge,
     private val handsExtensions: () -> Set<String>,
-    private val openSettings: () -> Unit,
 ) : AutoCloseable {
     private val preferences = context.getSharedPreferences("spatial_launcher", Context.MODE_PRIVATE)
     private val shelfAnchor = ShelfAnchor(preferences)
@@ -433,7 +432,7 @@ internal class SpatialLauncher(
         val theme = NativeSessionHost.themeUi.value
         when (action) {
             WristAction.APPS -> open()
-            WristAction.SETTINGS -> openSettings()
+            WristAction.SETTINGS -> NativeSessionHost.openSettings(SettingsRoute.TOP)
             WristAction.RECALL -> if (preset.value == LauncherPreset.STANDARD) NativeSessionHost.showLauncher() else summon(force = true)
             WristAction.MOTION -> if (!theme.loading) NativeSessionHost.setTheme(theme.selection, !theme.reduced)
             WristAction.DECOR -> if (!theme.loading) {
@@ -557,6 +556,7 @@ internal class SpatialLauncher(
     internal fun openSettingsRoute(route: SettingsRoute) {
         hideShelf()
         if (route == SettingsRoute.HAND_TAP) openHandTapSettings()
+        else if (handTapPanel != null) closeHandTapSettings()
     }
 
     private fun openHandTapSettings() {

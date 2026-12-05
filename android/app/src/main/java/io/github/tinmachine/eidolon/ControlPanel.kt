@@ -29,7 +29,6 @@ internal fun ControlPanel(
     hudPreset: HudPreset,
     selectHudPreset: (HudPreset) -> Unit,
     launcherControls: @Composable () -> Unit = {},
-    openDetailsRequest: Int = 0,
     anchorControls: @Composable (restoring: Boolean) -> Unit,
 ) {
     var clicks by remember { mutableIntStateOf(0) }
@@ -43,13 +42,6 @@ internal fun ControlPanel(
         }
     }
     fun shows(route: SettingsRoute) = category == SettingsRoute.TOP || category == route
-    LaunchedEffect(openDetailsRequest) {
-        if (openDetailsRequest != 0) {
-            NativeSessionHost.launcherExpanded.value = false
-            category = SettingsRoute.TOP
-            details = true
-        }
-    }
     val launcherShowing = NativeSessionHost.launcherExpanded.value
     SideEffect {
         NativeSessionHost.shownSettings.value = category.takeIf { details && !launcherShowing }
