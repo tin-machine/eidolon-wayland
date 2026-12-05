@@ -59,7 +59,8 @@ object ProductSshCase {
                         "restore" -> if (current > handle && visible && runtime?.getString("state") == "Ready" && target != null && target.getLong("frames") >= 3) {
                             check(runtime.getJSONObject("transport").getString("state") == "Idle")
                             check(target.getBoolean("readback"))
-                            result.put("stop", JSONObject(checkNotNull(retired.get()))).put("new_handle", current.toString()).put("result", "pass")
+                            result.put("stop", JSONObject(checkNotNull(retired.get()))).put("new_handle", current.toString())
+                                .put("restored_target", target).put("result", "pass")
                             NativeSessionHost.publishCheck(JSONObject(result.toString())); complete(); return
                         }
                     }

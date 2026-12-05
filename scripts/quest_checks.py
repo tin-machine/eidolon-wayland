@@ -1490,13 +1490,19 @@ def product_ssh_result(snapshot, nonce, expected, termux_uid):
             or not result.get("stop", {}).get("old_runtime_destroyed") or probe.get("uid") != termux_uid
             or not probe.get("token_matched") or not probe.get("eof") or probe.get("exit_status") != 0 or probe.get("exit_signal")):
         raise ValueError("製品Host/描画/SSH/停止の検査が不正です")
+    # The debug panel may have retired by the time the host reads this snapshot.
+    restored = result.get("restored_target", {})
+    if restored.get("readback") is not True or restored.get("frames", 0) < 3 or not restored.get("key"):
+        raise ValueError("再作成した runtime の描画証拠が不正です")
     current = snapshot.get("runtime", {})
     state = current.get("runtime", {})
+    targets = state.get("render", {}).get("targets")
     return (int(result.get("new_handle", "0")) > int(result.get("old_handle", "0")) > 0
             and current.get("handle") == result.get("new_handle") and state.get("state") == "Ready"
             and state.get("activity_visible") is True and state.get("xr_state") in {"VISIBLE", "FOCUSED"}
             and state.get("transport", {}).get("state") == "Idle"
-            and state.get("transport", {}).get("owned_connections") == 0 and len(state.get("render", {}).get("targets", [])) == 1)
+            and state.get("transport", {}).get("owned_connections") == 0 and isinstance(targets, list)
+            and (not targets or (len(targets) == 1 and targets[0].get("key") == restored["key"])))
 
 
 def two_windows_result(snapshot, nonce, expected, apk_uid, termux_uid, package, *, themed=False):

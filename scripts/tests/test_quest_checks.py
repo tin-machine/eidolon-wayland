@@ -126,12 +126,22 @@ class ResultTests(unittest.TestCase):
 
     def test_product_ssh_needs_same_host_path_live_render_stop_and_fresh_return(self):
         info = {"profile": "debug"}
+        restored = {"key": {"generation": "1"}, "frames": 3, "readback": True}
         snapshot = {"schema": 1, "build_info": info, "check": {"case": "ssh-product", "nonce": "new", "result": "pass",
+                    "restored_target": restored,
                     "product_host_path": True, "render_frames_advanced": True, "stop": {"old_runtime_destroyed": True}, "old_handle": "1", "new_handle": "2",
                     "transport": {"probe": {"uid": 4242, "token_matched": True, "eof": True, "exit_status": 0, "exit_signal": False}}},
                     "runtime": {"handle": "2", "runtime": {"state": "Ready", "activity_visible": True, "xr_state": "FOCUSED",
-                                 "transport": {"state": "Idle", "owned_connections": 0}, "render": {"targets": [{}]}}}}
+                                 "transport": {"state": "Idle", "owned_connections": 0}, "render": {"targets": [restored]}}}}
         self.assertTrue(product_ssh_result(snapshot, "new", info, 4242))
+        snapshot["runtime"]["runtime"]["render"]["targets"] = [{"key": {"generation": "2"}}]
+        self.assertFalse(product_ssh_result(snapshot, "new", info, 4242))
+        snapshot["runtime"]["runtime"]["render"]["targets"] = []
+        self.assertTrue(product_ssh_result(snapshot, "new", info, 4242))
+        for field in ("readback", "frames", "key"):
+            bad = copy.deepcopy(snapshot)
+            del bad["check"]["restored_target"][field]
+            with self.assertRaises(ValueError): product_ssh_result(bad, "new", info, 4242)
         self.assertFalse(product_ssh_result(snapshot, "old", info, 4242))
         with self.assertRaises(ValueError): product_ssh_result(snapshot, "new", info, 4243)
         for field in ["product_host_path", "render_frames_advanced"]:
