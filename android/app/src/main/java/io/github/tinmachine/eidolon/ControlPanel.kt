@@ -56,9 +56,7 @@ internal fun ControlPanel(
                 onClick={TerminalImeController.toggle()}) {
                 Text(if(TerminalImeController.activeState.value) "IME入力を終了 · ${ImeShortcut.LABEL}" else "IME入力 · ${ImeShortcut.LABEL}")
             }
-            Button(onClick=toggleMouse) {
-                Text(if (mouseEnabled) "マウス ON · Ctrl+Alt+M" else "マウス OFF · Ctrl+Alt+M")
-            }
+            MouseToggle(mouseEnabled, toggleMouse)
         }
         if(!linux && NativeSessionHost.termuxHelp.value) Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
             Button(onClick=allowTermux) {Text("Termux連携を許可")}
@@ -78,6 +76,11 @@ internal fun ControlPanel(
             else "固定GTKデモ · 切断・lease失効で未保存の作業も終了します",color=Color(0xFFFFD59E),style=MaterialTheme.typography.bodySmall)
         Button(onClick = { NativeSessionHost.openSettings(SettingsRoute.TOP) }) { Text("設定と詳細") }
     }
+}
+
+@Composable
+internal fun MouseToggle(enabled: Boolean, onToggle: () -> Unit) {
+    Button(onClick = onToggle) { Text(if (enabled) "マウス ON · Ctrl+Alt+M" else "マウス OFF · Ctrl+Alt+M") }
 }
 
 @Composable

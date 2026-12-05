@@ -251,13 +251,15 @@ class MainActivity : AppSystemActivity() {
                         SideEffect {
                             if (ownsScene() && settingsWindow?.id == owner.id) NativeSessionHost.shownSettings.value = route
                         }
+                        val close = { if (ownsScene() && settingsWindow?.id == owner.id) closeSettingsWindow() }
                         SettingsPanel(route,
                             onPage = { if (ownsScene() && settingsWindow?.id == owner.id) settingsRoute.value = it },
-                            onClose = { if (ownsScene() && settingsWindow?.id == owner.id) closeSettingsWindow() },
+                            onClose = close,
                         ) { section ->
                             SettingsSection(section, ::chooseTheme, ::allowTermux,
                                 { TermuxServiceSettings(this@MainActivity, settingsResumeCount.intValue, ::openTermux) },
-                                hud, { spatialLauncher.Presets() }, { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) })
+                                hud, { MouseToggle(mouse.enabled.value) { if (ownsScene()) mouse.toggle() } }, close,
+                                { spatialLauncher.Presets() }, { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) })
                         }
                     }
                 }

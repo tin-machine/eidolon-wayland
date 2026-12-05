@@ -2,7 +2,6 @@ package io.github.tinmachine.eidolon
 
 import android.os.Build
 import android.util.Log
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -35,32 +34,34 @@ internal fun SettingsPanel(
     sectionContent: @Composable (SettingsRoute) -> Unit,
 ) {
     val page = SettingsPage.forRoute(route)
-    Column(Modifier.fillMaxSize().background(Color(0xFF102331)).padding(20.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Eidolon の設定", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
-            OutlinedButton(onClick = onClose) { Text("設定を閉じる") }
-        }
-        HorizontalDivider(Modifier.padding(vertical = 10.dp))
-        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-            Column(Modifier.width(205.dp).fillMaxHeight().verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                for (item in SettingsPage.entries) {
-                    val select = { onPage(item.sections.first()) }
-                    if (item == page) {
-                        FilledTonalButton(onClick = select, modifier = Modifier.fillMaxWidth()) { Text(item.title) }
-                    } else {
-                        TextButton(onClick = select, modifier = Modifier.fillMaxWidth()) { Text(item.title) }
+    Surface(color = Color(0xFF102331), contentColor = MaterialTheme.colorScheme.onSurface) {
+        Column(Modifier.fillMaxSize().padding(20.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Eidolon の設定", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
+                OutlinedButton(onClick = onClose) { Text("設定を閉じる") }
+            }
+            HorizontalDivider(Modifier.padding(vertical = 10.dp))
+            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                Column(Modifier.width(205.dp).fillMaxHeight().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    for (item in SettingsPage.entries) {
+                        val select = { onPage(item.sections.first()) }
+                        if (item == page) {
+                            FilledTonalButton(onClick = select, modifier = Modifier.fillMaxWidth()) { Text(item.title) }
+                        } else {
+                            TextButton(onClick = select, modifier = Modifier.fillMaxWidth()) { Text(item.title) }
+                        }
                     }
                 }
-            }
-            key(route) {
-                Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(page.title, style = MaterialTheme.typography.titleLarge)
-                    // A direct launcher shortcut puts its own section at the top of the page.
-                    for (section in page.sections.sortedBy { it != route }) {
-                        if (page.sections.size > 1) Text(section.label, style = MaterialTheme.typography.titleMedium)
-                        sectionContent(section)
+                key(route) {
+                    Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(page.title, style = MaterialTheme.typography.titleLarge)
+                        // A direct launcher shortcut puts its own section at the top of the page.
+                        for (section in page.sections.sortedBy { it != route }) {
+                            if (page.sections.size > 1) Text(section.label, style = MaterialTheme.typography.titleMedium)
+                            sectionContent(section)
+                        }
                     }
                 }
             }
@@ -75,6 +76,8 @@ internal fun SettingsSection(
     allowTermux: () -> Unit,
     termuxServiceControls: @Composable () -> Unit,
     hud: QuestStatusHud,
+    mouseControls: @Composable () -> Unit,
+    closeSettings: () -> Unit,
     launcherControls: @Composable () -> Unit,
     anchorControls: @Composable (Boolean) -> Unit,
 ) {
@@ -100,6 +103,23 @@ internal fun SettingsSection(
                     Text(if(theme.reduced) "アニメーションを有効に" else "動きを抑える")
                 }
             }
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                Button(onClick={NativeSessionHost.setBackground("passthrough")}) { Text("現実を背景に") }
+                Button(onClick={NativeSessionHost.setBackground("virtual")}) { Text("単色の背景に") }
+            }
+        }
+        SettingsRoute.KEYBOARD -> {
+            mouseControls()
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                Button(onClick={NativeSessionHost.setKeyboardLayout("us")}) { Text("US配列") }
+                Button(onClick={NativeSessionHost.setKeyboardLayout("jis")}) { Text("JIS配列") }
+            }
+        }
+        SettingsRoute.SHORTCUTS -> {
+            InputShortcutSettings()
+        }
+        SettingsRoute.LAYOUT -> {
+            WorkingSetControls()
             val summon = NativeSessionHost.summonPreferences.value
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp), verticalAlignment=Alignment.CenterVertically) {
                 Text("呼び寄せ距離 ${summon.distanceCm} cm", color=Color.White)
@@ -115,22 +135,6 @@ internal fun SettingsSection(
                 TextButton(enabled = higher.valid, onClick = { NativeSessionHost.setSummonPreferences(higher) }) { Text("上へ") }
                 TextButton(enabled = lower.valid, onClick = { NativeSessionHost.setSummonPreferences(lower) }) { Text("下へ") }
             }
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                Button(onClick={NativeSessionHost.setBackground("passthrough")}) { Text("現実を背景に") }
-                Button(onClick={NativeSessionHost.setBackground("virtual")}) { Text("単色の背景に") }
-            }
-        }
-        SettingsRoute.KEYBOARD -> {
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                Button(onClick={NativeSessionHost.setKeyboardLayout("us")}) { Text("US配列") }
-                Button(onClick={NativeSessionHost.setKeyboardLayout("jis")}) { Text("JIS配列") }
-            }
-        }
-        SettingsRoute.SHORTCUTS -> {
-            InputShortcutSettings()
-        }
-        SettingsRoute.LAYOUT -> {
-            WorkingSetControls()
             for (window in NativeSessionHost.windowChoices.value) {
                 Text("ウィンドウ ${window.window} · 初期枠: ${WindowBudget.position(window.slot)}",color=Color.White)
                 if(window.ambiguous) Text("同じアプリを複数開いているため、配置は今回の接続中に保持します",color=Color.White)
@@ -217,7 +221,7 @@ internal fun SettingsSection(
                 Text(if(observing) "負荷の計測を停止" else "負荷の計測を再開")
             }
 
-            Button(onClick = { NativeSessionHost.resetInput() }) { Text("操作パネルへ戻る") }
+            Button(onClick = { NativeSessionHost.resetInput(); closeSettings() }) { Text("操作パネルへ戻る") }
             Button(onClick = { NativeSessionHost.disconnect() }) { Text("接続を閉じる") }
             Text("Spatial SDK 0.15.0 · Android API ${Build.VERSION.SDK_INT}", color = Color.White)
             Button(onClick = {
