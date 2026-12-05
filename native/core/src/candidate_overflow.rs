@@ -35,26 +35,6 @@ pub struct CandidateOverflow {
     layers: Vec<SurfaceLayer>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn growing_candidates_do_not_flip_at_the_bottom_edge() {
-        let size = |w, h| LogicalSize::new(w, h).unwrap();
-        let canvas = size(800, 600);
-        let (short, overflow) = below_caret(canvas, size(175, 30), 25, 560);
-        assert!(overflow.is_none());
-        let (long, overflow) = below_caret(canvas, size(175, 274), 25, 560);
-        assert_eq!(short, long);
-        assert_eq!(long.y, 560);
-        assert_eq!(overflow, LogicalRect::new(25, 600, 175, 234).ok());
-        let (last_line, overflow) = below_caret(canvas, size(175, 274), 799, 600);
-        assert_eq!(last_line.y, 600);
-        assert_eq!(overflow, LogicalRect::new(625, 600, 175, 274).ok());
-    }
-}
-
 impl CandidateOverflow {
     pub(crate) fn updated(
         old: Option<&Arc<Self>>,
@@ -135,5 +115,25 @@ impl CandidateOverflow {
             }
         }
         pixels
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn growing_candidates_do_not_flip_at_the_bottom_edge() {
+        let size = |w, h| LogicalSize::new(w, h).unwrap();
+        let canvas = size(800, 600);
+        let (short, overflow) = below_caret(canvas, size(175, 30), 25, 560);
+        assert!(overflow.is_none());
+        let (long, overflow) = below_caret(canvas, size(175, 274), 25, 560);
+        assert_eq!(short, long);
+        assert_eq!(long.y, 560);
+        assert_eq!(overflow, LogicalRect::new(25, 600, 175, 234).ok());
+        let (last_line, overflow) = below_caret(canvas, size(175, 274), 799, 600);
+        assert_eq!(last_line.y, 600);
+        assert_eq!(overflow, LogicalRect::new(625, 600, 175, 274).ok());
     }
 }
