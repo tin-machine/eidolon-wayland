@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, time::Duration};
 
 pub fn logical_size(width: u32, height: u32) -> Result<LogicalSize, &'static str> {
-    if !(320..=crate::limits::WINDOW_DIMENSION).contains(&width)
-        || !(200..=crate::limits::WINDOW_DIMENSION).contains(&height)
+    if !(320..=limits::WINDOW_DIMENSION).contains(&width)
+        || !(200..=limits::WINDOW_DIMENSION).contains(&height)
     {
         return Err("INVALID_ARGUMENT");
     }

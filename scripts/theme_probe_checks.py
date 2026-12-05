@@ -26,13 +26,14 @@ def theme_sdk_result(snapshot, nonce, expected, uid, termux_uid, package):
             raise ValueError("SDK装飾の表示面/input面/回収が不一致です")
         for target in render["targets"]:
             logical = windows[target["key"]["window"]]["logical_size"]
-            size = max(1280, min(2048, max(logical["width"], logical["height"]+32)))
+            size = max(1280, min(6144, max(logical["width"], logical["height"]+32)))
+            raster_side = min(size, 2048)
             plan = next((p for p in state["panels"] if p.get("target") == target["key"]), {})
             layout = plan.get("decoration") or {}
             timing = target.get("frame_timing", {})
             if (layout.get("content") != logical or layout.get("canvas") != dict(width=size, height=size)
                     or layout.get("content_origin") != [(size-logical["width"])//2, (size-logical["height"])//2]
-                    or target.get("content_size") != logical or target.get("width") != size or target.get("height") != size
+                    or target.get("content_size") != logical or target.get("width") != raster_side or target.get("height") != raster_side
                     or target.get("decoration_frames", 0) < 3 or plan.get("error") is not None
                     or timing.get("samples") != target["frames"]
                     or sum(timing.get("histogram_ms", [])) != timing.get("samples")):

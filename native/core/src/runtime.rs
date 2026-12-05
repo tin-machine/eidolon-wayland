@@ -640,7 +640,9 @@ impl Shared {
         });
         let unchanged = match (&self.candidate, &candidate) {
             (None, None) => true,
-            (Some((old_key, old)), Some((key, current))) => old_key == key && Arc::ptr_eq(old, current),
+            (Some((old_key, old)), Some((key, current))) => {
+                old_key == key && Arc::ptr_eq(old, current)
+            }
             _ => false,
         };
         if !unchanged {

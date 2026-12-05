@@ -514,7 +514,9 @@ impl Session {
         Some(snapshot)
     }
 
-    pub(crate) fn candidate_overflow(&self) -> Option<std::sync::Arc<crate::candidate_overflow::CandidateOverflow>> {
+    pub(crate) fn candidate_overflow(
+        &self,
+    ) -> Option<std::sync::Arc<crate::candidate_overflow::CandidateOverflow>> {
         if self.closing {
             return None;
         }

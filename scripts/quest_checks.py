@@ -522,6 +522,14 @@ def ray_result(snapshot, nonce, expected):
     return True
 
 
+def sdk_raster_size(canvas):
+    if not isinstance(canvas, dict) or any(type(canvas.get(axis)) is not int or not 1 <= canvas[axis] <= 6144
+                                           for axis in ('width', 'height')):
+        raise ValueError('描画元の論理寸法が不正です')
+    divisor = max(2048, canvas['width'], canvas['height'])
+    return {axis: max(32, (canvas[axis] * 2048 + divisor // 2) // divisor) for axis in ('width', 'height')}
+
+
 def foot_sdk_result(snapshot, nonce, expected, apk_uid, termux_uid, package):
     if snapshot.get('schema') != 1 or snapshot.get('build_info') != expected:
         return False
@@ -564,13 +572,16 @@ def foot_sdk_result(snapshot, nonce, expected, apk_uid, termux_uid, package):
                 or forward.get('mode') != 'foot' or forward.get('state') != 'running' or forward.get('uid') != termux_uid or forward.get('error') is not None
                 or forward.get('tools',{}).get('foot') != dict(version='1.28.0')
                 or render.get('mode') != 'windows' or render.get('error') is not None or render.get('contexts') != 1 or render.get('paused') is not False
-                or targets[0].get('role') != 'windows' or targets[0].get('frames',0) < 3 or targets[0].get('width') != 1024 or targets[0].get('height') != 768
+                or targets[0].get('role') != 'windows' or targets[0].get('frames',0) < 3
                 or len(windows) != 1 or windows[0].get('window') != key['window'] or windows[0].get('life') != 'Mapped'
                 or not isinstance(targets[0].get('content_frame'),str) or not re.fullmatch(r'[1-9][0-9]*', targets[0]['content_frame'])
                 or len(plans) != 1 or plans[0].get('action') != 'create' or plans[0].get('target') != key
                 or plans[0].get('applied') is not True or plans[0].get('error') is not None
                 or adapter.get('bindings') != 1 or adapter.get('listeners') != 1):
             raise ValueError('通常SDKでの実foot/実可視性/適用済みの証明が不正です')
+        raster = sdk_raster_size((plans[0].get('decoration') or {}).get('canvas', windows[0].get('logical_size')))
+        if plans[0].get('surface_size') != raster or any(targets[0].get(k) != v for k,v in raster.items()):
+            raise ValueError('foot の描画面が論理寸法に追従していません')
         if previous_adapter and (adapter.get('created',0) <= previous_adapter.get('created',0) or adapter.get('destroyed',0) <= previous_adapter.get('destroyed',0)):
             raise ValueError('旧SDK Entityの回収がありません')
         previous, first_key, previous_adapter = int(key['generation']), key, adapter
@@ -1565,16 +1576,17 @@ def two_windows_result(snapshot, nonce, expected, apk_uid, termux_uid, package, 
             key=target.get('key',{}); window=key.get('window'); pixels=row.get('pixels',{}).get(window,{})
             plan=next((p for p in runtime.get('panels',[]) if p.get('target')==key),{})
             layout=plan.get('decoration') or {}
-            canvas=layout.get('canvas', {}) if themed else dict(width=1024,height=768)
+            canvas=layout.get('canvas', {}) if themed else windows[window].get('logical_size')
+            raster=sdk_raster_size(canvas)
             if (key.get('session')!=session or key.get('scene')!='1' or target.get('role')!='windows' or target.get('frames',0)<3
-                    or target.get('content_frame')!=windows[window].get('frame') or target.get('width')!=canvas.get('width') or target.get('height')!=canvas.get('height')
+                    or target.get('content_frame')!=windows[window].get('frame') or plan.get('surface_size')!=raster or any(target.get(k)!=v for k,v in raster.items())
                     or plan.get('action')!='create' or plan.get('applied') is not True or plan.get('error') is not None or plan.get('slot') not in (0,1)
                     or pixels.get('non_uniform_images',0)<1 or pixels.get('distinct_images',0)<3 or pixels.get('sample_step')!=4
                     or len(set(pixels.get('hashes',[])))!=pixels.get('distinct_images')):
                 raise ValueError('二枚の世代・SDK適用ack・実pixel/present証明が不正です')
             if themed:
                 logical_size=windows[window].get('logical_size')
-                size=max(1280, min(2048,max(logical_size['width'],logical_size['height']+32)))
+                size=max(1280, min(6144,max(logical_size['width'],logical_size['height']+32)))
                 expected_origin=[(size-logical_size['width'])//2,(size-logical_size['height'])//2]
                 timing=target.get('frame_timing',{})
                 if (layout.get('content')!=logical_size or canvas!=dict(width=size,height=size)
