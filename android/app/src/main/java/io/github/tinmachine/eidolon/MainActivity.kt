@@ -254,6 +254,7 @@ class MainActivity : AppSystemActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        InputDebugLog.initialize(applicationContext)
         themePickerToken = savedInstanceState?.getString("theme_picker_token")
         Log.i(TAG, "activity_created version=${BuildConfig.VERSION_CODE} api=${Build.VERSION.SDK_INT}")
         val native = NativeBridge.status
@@ -500,8 +501,10 @@ class MainActivity : AppSystemActivity() {
     fun dispatchImePanelKey(event: KeyEvent, source: String): Boolean = ownsScene() && keyboard.dispatch(event,source)
     fun resetImeShortcut() { keyboard.resetShortcutState() }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
-        (ownsScene() && (mouse.key(event) || keyboard.dispatch(event))) || super.dispatchKeyEvent(event)
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.repeatCount == 0) InputDebugLog.record { "keyboard action=${event.action}" }
+        return (ownsScene() && (mouse.key(event) || keyboard.dispatch(event))) || super.dispatchKeyEvent(event)
+    }
 
     override fun onPointerCaptureChanged(hasCapture: Boolean) {
         super.onPointerCaptureChanged(hasCapture)

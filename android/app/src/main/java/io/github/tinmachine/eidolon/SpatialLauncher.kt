@@ -60,7 +60,7 @@ import com.meta.spatial.toolkit.getAbsoluteTransform
 
 private const val HAND_SOURCE = -1L
 internal const val APP_SHELF_HEIGHT = 1.5f
-internal const val PLACEMENT_HANDLE_HEIGHT = .10f
+internal const val PLACEMENT_HANDLE_HEIGHT = .13f
 
 /** Keep the entire grab surface above the shelf and on its viewer-facing (-Z) side. */
 internal fun appPlacementHandlePose(shelf: Pose) =
@@ -98,7 +98,7 @@ internal class SpatialLauncher(
         claim = { WristInputOwnership.controller = it },
         release = { if (WristInputOwnership.controller == it) WristInputOwnership.finishController(it) },
     )
-    private val handTapControllers = Query.where { has(Controller.id, AvatarAttachment.id, Transform.id) }
+    private val controllers = Query.where { has(Controller.id, AvatarAttachment.id, Transform.id) }
     private val appContext = context.applicationContext
     private val handTapGuide = HandTapGuide(appContext)
     private val handTapCatalogApps = mutableMapOf<HandTapSlot, Pair<HandTapAssignment, androidx.compose.runtime.State<HandTapGuide.App>>>()
@@ -116,9 +116,9 @@ internal class SpatialLauncher(
     @Volatile private var actualInput: WristInput? = null
     private var handNeutral = false
     private var handPinching = false
-    private var placementDrag: ViewerPanelPlacement.Drag? = null
-    private var handDragOffset: Pose? = null
-    private var handDragOrigin: Pose? = null
+    private val handleDrag = LauncherHandleDrag()
+    private val handleFeedback = mutableStateOf(HandleFeedback.IDLE)
+    private var lastHandleSample: String? = null
     private var lastTheme = preferences.getString("lastDecor", "builtin") ?: "builtin"
     private var preview: Entity? = null
 
@@ -155,10 +155,6 @@ internal class SpatialLauncher(
     private var poseBeforeMove: Pose? = null
     private var shelfGrip: PanelGrip? = null
     private var shelfSource: Long? = null
-    private var handleOrigin: Pose? = null
-    private var controllerDrag: Entity? = null
-    private var controllerOffset: Pose? = null
-    private var handleListener: Pair<SceneObject, Long>? = null
     private sealed interface Placement {
         val target: LauncherTarget
         class Button(override val target: LauncherTarget) : Placement
@@ -177,6 +173,7 @@ internal class SpatialLauncher(
                 val now = SystemClock.elapsedRealtime()
                 if (lastInputFrameMs != 0L && now - lastInputFrameMs > 150L) {
                     // Drop stale grip samples, but keep the selected app available for another grab.
+                    if (handleDrag.owner != null) InputDebugLog.record { "handle_cancel reason=stale_frame" }
                     cancelResizeHands()
                     resetWrist()
                     handTapGuide.close()
@@ -193,7 +190,10 @@ internal class SpatialLauncher(
                 traceWrist("Eidolon.wrist.update") { updateWrist() }
                 reportedInputError = false
             } catch (e: RuntimeException) {
-                if (!reportedInputError) android.util.Log.w("EidolonWrist", e.javaClass.simpleName)
+                if (!reportedInputError) {
+                    android.util.Log.w("EidolonWrist", e.javaClass.simpleName)
+                    InputDebugLog.record { "wrist_error type=${e.javaClass.simpleName}" }
+                }
                 reportedInputError = true
                 wristStatus.value = "手首の入力を確認できません"
                 cancelResizeHands()
@@ -250,6 +250,8 @@ internal class SpatialLauncher(
                             },
                             placeApp = ::beginAppPlacement,
                             cancelPlacement = if (placement.value != null) ::cancelAppPlacement else null,
+                            placementFeedback = if (placement.value == null || handleFeedback.value == HandleFeedback.IDLE) null
+                                else handleFeedback.value.caption,
                             youtube = youtube,
                             launcherControls = { this@SpatialLauncher.Presets() },
                             openConnectionSettings = { NativeSessionHost.openSettings(SettingsRoute.CONNECTIONS) },
@@ -316,21 +318,23 @@ internal class SpatialLauncher(
             R.id.spatial_launcher_handle,
             composeViewCreator = { _, context -> ComposeView(context).apply { setContent {
                 MaterialTheme {
-                    Box(Modifier.fillMaxSize().background(Color(0xFF394B68)), contentAlignment = Alignment.Center) {
-                        Text(placement.value?.let { "取っ手 · " + NativeSessionHost.resolveLauncherApp(it.target).title }
-                            ?: "棚を引く", color = Color.White, maxLines = 2)
+                    val stage = handleFeedback.value
+                    val color = when (stage) {
+                        HandleFeedback.IDLE -> Color(0xFF394B68)
+                        HandleFeedback.AIMED -> Color(0xFF735300)
+                        HandleFeedback.HELD -> Color(0xFF175680)
+                        HandleFeedback.READY -> Color(0xFF116444)
+                        HandleFeedback.OUT_OF_RANGE -> Color(0xFF833A33)
+                    }
+                    Column(Modifier.fillMaxSize().background(color), verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(stage.caption, color = Color.White, style = MaterialTheme.typography.labelLarge)
+                        Text(placement.value?.let { NativeSessionHost.resolveLauncherApp(it.target).title } ?: "棚を引く",
+                            color = Color.White, maxLines = 2)
                     }
                 }
             } } },
-            settingsCreator = { settings(.40f, PLACEMENT_HANDLE_HEIGHT) },
-            panelSetupWithComposeView = { _, obj, _ ->
-                val id = obj.entity?.id
-                handler.post {
-                    if (id != null && handle?.id == id && live()) {
-                        handleListener = obj to obj.addInputListener(handleInputListener(id))
-                    }
-                }
-            },
+            settingsCreator = { settings(.46f, PLACEMENT_HANDLE_HEIGHT, 720f) },
         ),
         ComposeViewPanelRegistration(
             R.id.spatial_launcher_preview,
@@ -471,6 +475,8 @@ internal class SpatialLauncher(
             }
         }
     }
+
+    private fun selectionButton() = if (side.value.left) ButtonBits.ButtonTriggerR else ButtonBits.ButtonTriggerL
 
     private fun wristInputListener(id: Long) = object : InputListener {
         override fun onInput(receiver: SceneObject, hitInfo: HitInfo, sourceOfInput: Entity,
@@ -617,7 +623,7 @@ internal class SpatialLauncher(
             handTapGrip.cancel()
             return
         }
-        val sources = handTapControllers.eval().filter { physicalController(it) != null }
+        val sources = controllers.eval().filter { physicalController(it) != null }
         for (side in WristSide.entries) {
             val attachment = if (side.left) "left_controller" else "right_controller"
             val source = sources.singleOrNull { it.getComponent<AvatarAttachment>().type == attachment }
@@ -783,14 +789,21 @@ internal class SpatialLauncher(
         val unobstructed = "XR_EXT_hand_tracking_data_source" in extensions
         var handPair = if (canSampleHands && handTap.needsTracking) hands.sample(sdk, unobstructed, contacts = true) else null
         var supportController: Pose? = null
+        var touchPointer: LauncherHandleDrag.Pointer? = null
         fun sampleHands(): WristHandTracking.Pair = handPair ?: traceWrist("Eidolon.wrist.hands") {
             hands.sample(sdk, "XR_EXT_hand_tracking_data_source" in extensions)
         }.also { handPair = it }
-        val next = selectTrackedWristInput(mode, actualInput) { source ->
+        // In automatic mode a physical controller can take aim even after selecting the card with a hand.
+        val preferred = if (app != null && handleDrag.owner == null) null else actualInput
+        val next = selectTrackedWristInput(mode, preferred) { source ->
             if (source == WristInput.CONTROLLERS) {
                 traceWrist("Eidolon.wrist.controllers") {
                     supportController = controller(menuSide.left)
-                    (app != null || supportController != null) && controller(menuSide.opposite.left) != null
+                    val tracked = controller(menuSide.opposite.left) != null
+                    if (tracked && (app != null || preset.value == LauncherPreset.PULL)) {
+                        touchPointer = controllerPointer(menuSide.opposite)
+                    }
+                    tracked && (if (app != null) touchPointer != null else supportController != null)
                 }
             } else {
                 canSampleHands && sampleHands().let { pair ->
@@ -800,6 +813,7 @@ internal class SpatialLauncher(
         }
         if (wantsResizeHands() && canSampleHands) resizeHands(sdk, sampleHands())
         if (next != actualInput) {
+            if (app != null) InputDebugLog.record { "handle_source side=${menuSide.opposite} input=${next ?: "untracked"}" }
             resetWrist()
             actualInput = next
         }
@@ -816,7 +830,7 @@ internal class SpatialLauncher(
         val view = if (handTap.needsTracking || next != null) viewer() else null
         val eye = view?.t?.let { HandTapPoint(it.x, it.y, it.z) }
         val handTapOwns = handTap.update(handPair, eye, now,
-            busy = movingShelf.value || placement.value != null || press.held || handDragOrigin != null ||
+            busy = movingShelf.value || placement.value != null || press.held || handleDrag.owner != null ||
                 handPinching || NativeSessionHost.isLayoutEditing() || TerminalImeController.activeState.value ||
                 NativeSessionHost.appDialog.value != null,
             guide = { side, reading, stage, selectedIndex ->
@@ -839,12 +853,12 @@ internal class SpatialLauncher(
         val shelfHome = if (placement.value != null) shelf?.let { appPlacementHandlePose(getAbsoluteTransform(it)) } else null
         if (next == null || view == null) {
             if (next != null) resetWrist()
-            if (shelfHome != null) updateHandle(shelfHome, handMode)
+            if (shelfHome != null) updateHandle(sdk, shelfHome, view, null)
             return
         }
         val relativeUp = if (handMode) Vector3(0f, -1f, 0f) else configuredUp() ?: Vector3(0f, 1f, 0f)
         val menuPose = support?.let { Pose(it.t + Vector3(0f, .14f, .025f), view.q) }
-        val holding = press.held || handleOrigin != null || handDragOrigin != null
+        val holding = press.held || handleDrag.owner != null
         val shown = support != null && !(handMode && handTap.previewing.value) && selectedInput != WristInput.OFF &&
             visibility.update((support.q * relativeUp).y, now, holding)
         if (shown && menuPose != null) {
@@ -860,152 +874,109 @@ internal class SpatialLauncher(
             shown && menuPose != null && preset.value == LauncherPreset.PULL -> menuPose * Pose(Vector3(0f, -.26f, 0f))
             else -> null
         }
-        if (home != null) updateHandle(home, handMode)
-        else clearHandle()
-        if (handMode && !handTapOwns) {
-            val hand = checkNotNull(handPair?.get(menuSide.opposite))
-            updateHandInput(sdk, checkNotNull(hand.aim), hand.pinching, view)
-        }
-    }
-
-    private fun updateHandle(home: Pose, handMode: Boolean) {
-        val item = handle ?: Entity.create(listOf(
-            Panel(R.id.spatial_launcher_handle), Transform(home),
-        )).also { handle = it }
-        if (handMode) {
-            if (handDragOrigin == null) item.setComponent(Transform(home))
-            return
-        }
-        val source = controllerDrag
-        val origin = handleOrigin
-        val offset = controllerOffset
-        if (source == null || origin == null || offset == null) {
-            item.setComponent(Transform(home))
-            return
-        }
-        val controller = runCatching { source.getComponent<Controller>() }.getOrNull()
-        val sourcePose = runCatching { getAbsoluteTransform(source) }.getOrNull()
-        if (controller?.isActive != true || controller.type != ControllerType.CONTROLLER ||
-            sourcePose == null || !valid(sourcePose)) {
+        val hand = if (handMode && !handTapOwns) handPair?.get(menuSide.opposite) else null
+        val captured = if (home != null) {
+            val pointer = when {
+                !handMode -> touchPointer
+                hand?.aim != null -> LauncherHandleDrag.Pointer(HAND_SOURCE, hand.aim, if (hand.pinching) 1 else 0)
+                else -> null
+            }
+            updateHandle(sdk, home, view, pointer)
+        } else {
             clearHandle()
-            return
+            false
         }
-        val candidate = sourcePose * offset
-        item.setComponent(Transform(candidate))
-        if (controller.buttonState and selectionButton() != 0) showPreview(candidate)
-        else {
-            endControllerDrag()
-            clearPreview()
-            finishDrop(origin, candidate)
-        }
+        if (hand?.aim != null) updateHandInput(sdk, hand.aim, hand.pinching, captured)
     }
 
-    private fun selectionButton() = if (side.value.left) ButtonBits.ButtonTriggerR else ButtonBits.ButtonTriggerL
+    private fun controllerPointer(side: WristSide): LauncherHandleDrag.Pointer? {
+        val attachment = if (side.left) "left_controller" else "right_controller"
+        val entity = controllers.eval().singleOrNull {
+            it.getComponent<AvatarAttachment>().type == attachment && physicalController(it) != null
+        } ?: return null
+        val aim = getAbsoluteTransform(entity)
+        if (!valid(aim) || aim.q.norm() !in .9f..1.1f) return null
+        val buttons = if (side.left) ButtonBits.ButtonTriggerL or ButtonBits.ButtonSqueezeL
+            else ButtonBits.ButtonTriggerR or ButtonBits.ButtonSqueezeR
+        return LauncherHandleDrag.Pointer(entity.id, aim, entity.getComponent<Controller>().buttonState and buttons)
+    }
 
-    private fun handleInputListener(id: Long) = object : InputListener {
-        override fun onInput(receiver: SceneObject, hitInfo: HitInfo, sourceOfInput: Entity,
-            changed: Int, state: Int, downTime: Long): Boolean {
-            if (actualInput != WristInput.CONTROLLERS || changed and selectionButton() == 0) return false
-            if (state and selectionButton() != 0) handler.post {
-                val item = handle?.takeIf { it.id == id }
-                if (!active || !live() || actualInput != WristInput.CONTROLLERS || item == null ||
-                    controllerDrag != null || press.held) return@post
-                val controller = runCatching { sourceOfInput.getComponent<Controller>() }.getOrNull()
-                if (controller?.isActive != true || controller.type != ControllerType.CONTROLLER ||
-                    controller.buttonState and selectionButton() == 0) return@post
-                val from = runCatching { getAbsoluteTransform(sourceOfInput) }.getOrNull() ?: return@post
-                if (!valid(from)) return@post
-                val start = getAbsoluteTransform(item)
-                placementDrag = ViewerPanelPlacement.Drag.start(
-                    start.t, viewer()?.t ?: return@post, ViewerPanelPlacement.DepthScale.CONTROLS
-                ) ?: return@post
-                controllerDrag = sourceOfInput
-                handleOrigin = start
-                controllerOffset = from.inverse() * start
-                WristInputOwnership.controller = sourceOfInput.id
+    private fun updateHandle(sdk: Scene, home: Pose, view: Pose?, pointer: LauncherHandleDrag.Pointer?): Boolean {
+        val item = handle ?: Entity.create(listOf(Panel(R.id.spatial_launcher_handle), Transform(home))).also { handle = it }
+        val before = handleDrag.owner
+        val available = pointer?.takeIf { !press.held && !movingShelf.value &&
+            (WristInputOwnership.controller == null || WristInputOwnership.controller == it.source) }
+        val hit = if (before == null && available != null) sdk.lineSegmentIntersect(
+            available.aim.t, available.aim * Vector3(0f, 0f, 8f))?.entity?.id else null
+        val aimed = hit == item.id
+        if (InputDebugLog.enabled && placement.value != null) {
+            val ray = when {
+                pointer == null -> "untracked"
+                available == null -> "busy"
+                before != null -> "captured"
+                aimed -> "handle"
+                hit != null -> "other"
+                else -> "miss"
             }
-            return true
+            val sample = "handle_input source=${actualInput ?: "none"} side=${side.value.opposite} ray=$ray buttons=${pointer?.buttons ?: 0}"
+            if (lastHandleSample != sample) InputDebugLog.record { sample }
+            lastHandleSample = sample
+        } else lastHandleSample = null
+        val frame = if (view != null) handleDrag.sample(home, view.t, available, aimed) else {
+            handleDrag.reset()
+            LauncherHandleDrag.Frame(HandleFeedback.IDLE, home)
         }
-
-        override fun onPointerEvent(receiver: SceneObject, hitInfo: HitInfo, type: Int,
-            sourceOfInput: Entity, scrollInfo: Vector2, semanticType: Int) {
-            if (type == PointerEventType.Cancel.id) handler.post {
-                if (handle?.id == id && controllerDrag?.id == sourceOfInput.id) clearHandle()
-            }
+        val owner = handleDrag.owner
+        if (before != owner) {
+            releaseHandleInput(before)
+            if (owner != null && owner != HAND_SOURCE) WristInputOwnership.controller = owner
         }
+        if (owner == HAND_SOURCE) WristInputOwnership.handTailUntil = SystemClock.elapsedRealtime() + 100L
+        if (placement.value != null && handleFeedback.value != frame.feedback)
+            InputDebugLog.record { "handle_feedback state=${frame.feedback}" }
+        if (before != null && owner == null) InputDebugLog.record {
+            "handle_end result=${when {
+                frame.drop != null -> "placed"
+                available?.source != before -> "tracking_lost"
+                frame.releasedAt == HandleFeedback.HELD -> "too_short"
+                else -> "out_of_range"
+            }}"
+        }
+        handleFeedback.value = frame.feedback
+        if (placement.value != null && frame.releasedAt != null && frame.drop == null) {
+            NativeSessionHost.launcherPlacementMessage.value = if (frame.releasedAt == HandleFeedback.HELD)
+                "移動が 20 cm 未満でした。取っ手をもう一度つかみ、緑色になったら離してください。"
+            else "配置範囲の外です。取っ手をもう一度つかみ、頭から 0.6〜4 m の範囲に置いてください。"
+        }
+        item.setComponent(Transform(frame.pose))
+        // The button preview is the moving, viewer-facing app label itself.
+        if (owner != null && placement.value !is Placement.Button && frame.feedback != HandleFeedback.OUT_OF_RANGE) {
+            val ghost = preview
+            if (ghost == null) preview = Entity.create(listOf(Panel(R.id.spatial_launcher_preview, MeshCollision.NoCollision), Transform(frame.pose)))
+            else ghost.setComponent(Transform(frame.pose))
+        } else clearPreview()
+        frame.drop?.let { pose ->
+            val app = placement.value
+            if (app == null) showShelf(pose) else commitAppPlacement(app, pose)
+        }
+        return before != null || owner != null
     }
 
-    private fun endControllerDrag() {
-        val source = controllerDrag
-        if (source != null && WristInputOwnership.controller == source.id) {
-            WristInputOwnership.finishController(source.id)
-        }
-        controllerDrag = null
-        controllerOffset = null
-        handleOrigin = null
+    private fun releaseHandleInput(owner: Long?) {
+        if (owner != null && owner != HAND_SOURCE && WristInputOwnership.controller == owner)
+            WristInputOwnership.finishController(owner)
     }
 
-    private fun updateHandInput(sdk: Scene, aim: Pose, pinching: Boolean, view: Pose) {
-        val ownsPinch = press.held || handDragOrigin != null
-        if (ownsPinch) WristInputOwnership.handTailUntil = SystemClock.elapsedRealtime() + 100L
-        // A pinch that began while the menu was hidden still has to reach neutral.
-        val hit = if (wrist != null || handle != null) sdk.lineSegmentIntersect(aim.t, aim * Vector3(0f, 0f, 8f)) else null
+    private fun updateHandInput(sdk: Scene, aim: Pose, pinching: Boolean, handleCaptured: Boolean) {
+        if (press.held || handleCaptured) WristInputOwnership.handTailUntil = SystemClock.elapsedRealtime() + 100L
+        val hit = if (wrist != null && !handleCaptured) sdk.lineSegmentIntersect(aim.t, aim * Vector3(0f, 0f, 8f)) else null
         val target = if (wrist?.id != null && wrist?.id == hit?.entity?.id) hit?.point?.let(::targetAt) else null
         hover.value = target
-        if (!movingShelf.value && pinching && !handPinching && handNeutral) {
-            val item = handle
-            if (item != null && hit?.entity?.id == item.id) {
-                val start = getAbsoluteTransform(item)
-                handDragOrigin = start
-                placementDrag = ViewerPanelPlacement.Drag.start(
-                    start.t, view.t, ViewerPanelPlacement.DepthScale.CONTROLS
-                ) ?: return
-                handDragOffset = aim.inverse() * start
-                WristInputOwnership.handTailUntil = SystemClock.elapsedRealtime() + 100L
-            } else {
-                press.start(HAND_SOURCE, target)
-                if (press.held) WristInputOwnership.handTailUntil = SystemClock.elapsedRealtime() + 100L
-            }
-        }
-        val origin = handDragOrigin
-        val offset = handDragOffset
-        if (origin != null && offset != null) {
-            val moved = aim * offset
-            val candidate = Pose(moved.t, view.q.removePitchAndRoll())
-            handle?.setComponent(Transform(candidate))
-            showPreview(candidate)
-            if (!pinching) {
-                handDragOffset = null
-                handDragOrigin = null
-                clearPreview()
-                finishDrop(origin, candidate)
-            }
-        } else if (!pinching && handPinching) {
-            press.release(HAND_SOURCE, target)?.let(::dispatch)
-        }
+        if (!handleCaptured && !movingShelf.value && pinching && !handPinching && handNeutral) press.start(HAND_SOURCE, target)
+        if (!pinching && handPinching) press.release(HAND_SOURCE, target)?.let(::dispatch)
         pressed.value = press.action
         handPinching = pinching
         if (!pinching) handNeutral = true
-    }
-
-    private fun dropPose(candidate: Pose): Pose? {
-        val eye = viewer()?.t ?: return null
-        return placementDrag?.pose(candidate.t, eye)?.takeIf(::validDrop)
-    }
-
-    private fun showPreview(candidate: Pose) {
-        if (!valid(candidate)) { clearPreview(); return }
-        val pose = dropPose(candidate) ?: run { clearPreview(); return }
-        val entity = preview
-        if (entity == null) preview = Entity.create(listOf(Panel(R.id.spatial_launcher_preview, MeshCollision.NoCollision), Transform(pose)))
-        else entity.setComponent(Transform(pose))
-    }
-
-    private fun finishDrop(origin: Pose, candidate: Pose) {
-        if (candidate.t.distanceTo(origin.t) < .20f) return
-        val pose = dropPose(candidate) ?: run { clearPreview(); return }
-        val app = placement.value
-        if (app == null) showShelf(pose) else commitAppPlacement(app, pose)
     }
 
     private fun clearPreview() {
@@ -1014,14 +985,13 @@ internal class SpatialLauncher(
     }
 
     private fun clearHandle() {
-        placementDrag = null
-        endControllerDrag()
-        handleListener?.let { (obj, token) -> runCatching { obj.removeInputListener(token) } }
-        handleListener = null
+        if (handleDrag.owner != null) InputDebugLog.record { "handle_cancel reason=reset" }
+        releaseHandleInput(handleDrag.owner)
+        handleDrag.reset()
+        handleFeedback.value = HandleFeedback.IDLE
         handle?.destroy()
         handle = null
-        handDragOrigin = null
-        handDragOffset = null
+        lastHandleSample = null
         clearPreview()
     }
 
@@ -1035,7 +1005,8 @@ internal class SpatialLauncher(
         val hand = side.value.opposite.title + "手"
         val destination = if (shortcut) "起動ボタンを置く場所" else "窓を開く場所"
         NativeSessionHost.launcherPlacementMessage.value =
-            "棚の上の取っ手を${hand}で指し、人差し指トリガー（素手は親指と人差し指のピンチ）でつかみ、20 cm 以上動かして${destination}で離してください。"
+            "棚の上の取っ手を${hand}で指し、人差し指トリガーか中指グリップ（素手は親指と人差し指のピンチ）でつかみ、20 cm 以上動かして${destination}で離してください。"
+        InputDebugLog.record { "placement_selected kind=${if (shortcut) "button" else "window"} side=${side.value.opposite} mode=${input.value}" }
         placement.value = if (shortcut) Placement.Button(target) else Placement.Window(target, state)
     }
 
@@ -1083,7 +1054,7 @@ internal class SpatialLauncher(
         press.clear()
         pressed.value = null
         hover.value = null
-        if (controllerDrag == null && shelfSource == null && handTapGrip.drag == null)
+        if (handleDrag.owner == null && shelfSource == null && handTapGrip.drag == null)
             WristInputOwnership.controller?.let(WristInputOwnership::finishController)
     }
 
@@ -1091,7 +1062,7 @@ internal class SpatialLauncher(
         actualInput = null
         visibility.reset()
         // Reacquiring an input source must not replace the panel under a stationary pointer.
-        dropWrist(keepAppHandle = handleOrigin == null && handDragOrigin == null)
+        dropWrist(keepAppHandle = handleDrag.owner == null)
         handNeutral = false
         handPinching = false
     }

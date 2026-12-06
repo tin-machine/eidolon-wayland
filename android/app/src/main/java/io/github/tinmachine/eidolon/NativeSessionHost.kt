@@ -4504,6 +4504,7 @@ object NativeSessionHost {
         try { action() }
         catch (failure: Exception) {
             Log.e(TAG, "host_failure class=${failure.javaClass.simpleName}")
+            InputDebugLog.record { "host_error type=${failure.javaClass.simpleName}" }
             ui.post { summary.value = "Failed" }
             if (failure is CredentialStore.Failure) {
                 Log.e(TAG, "credential_failure code=${failure.code}")

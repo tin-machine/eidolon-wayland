@@ -130,6 +130,7 @@ internal fun LauncherSettings(
     anchorStatus: String = "",
     placeApp: ((LauncherTarget, LauncherUi, Boolean) -> Unit)? = null,
     cancelPlacement: (() -> Unit)? = null,
+    placementFeedback: String? = null,
     launcherControls: (@Composable () -> Unit)? = null,
     openConnectionSettings: (() -> Unit)? = null,
     youtube: (YouTubeLink, Boolean) -> Unit,
@@ -187,6 +188,7 @@ internal fun LauncherSettings(
                 }
                 if (anchorStatus.isNotEmpty()) Text(anchorStatus, color = candy)
                 NativeSessionHost.launcherPlacementMessage.value.takeIf { it.isNotEmpty() }?.let { Text(it, color = candy) }
+                placementFeedback?.let { Text(it, color = Color.White) }
                 if (cancelPlacement != null) TextButton(onClick = cancelPlacement) { Text("配置を取り消す") }
                 if (showYouTube) {
                     val link = YouTubeLink.parse(videoUrl)

@@ -209,6 +209,20 @@ internal fun SettingsSection(
             }
         }
         SettingsRoute.DIAGNOSTICS -> {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("入力・エラーのデバッグログ")
+                Switch(checked = InputDebugLog.enabled, onCheckedChange = InputDebugLog::enable)
+            }
+            Text("取っ手の照準・掴み・配置、窓のボタン操作、キーの押下・解放、実行時エラーを記録します。入力文字は保存しません。",
+                style = MaterialTheme.typography.bodySmall)
+            var inputLog by remember { mutableStateOf<List<String>?>(null) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { inputLog = InputDebugLog.entries() }) {
+                    Text(if (inputLog == null) "最近の入力ログを表示" else "入力ログを更新")
+                }
+                if (inputLog != null) TextButton(onClick = { inputLog = null }) { Text("入力ログを閉じる") }
+            }
+            inputLog?.let { Text(it.joinToString("\n").ifEmpty { "記録はまだありません" }, style = MaterialTheme.typography.bodySmall) }
             DisposableEffect(hud) {
                 hud.setDiagnosticsActive(true)
                 onDispose { hud.setDiagnosticsActive(false) }
