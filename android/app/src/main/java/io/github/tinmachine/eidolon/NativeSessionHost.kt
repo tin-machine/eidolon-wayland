@@ -409,7 +409,7 @@ object NativeSessionHost {
                     xrState.get(), activityVisible.get(), systemd = guiSessionPolicy)
                 return
             }
-            pumpSystemdCatalog(snapshot().getJSONObject("runtime"))
+            pumpSystemdCatalog(snapshot().getJSONObject("runtime"), refresh = true)
             if (launcherState.canConnect && !connectPending) enqueueConnect()
         } else if (selectedProfileId != LinuxConnectionProfile.ID) {
             val saved = linuxProfile ?: return
@@ -1398,10 +1398,11 @@ object NativeSessionHost {
     private var systemdCatalogSession: String? = null
     private var systemdCatalog = emptyList<LauncherEntry>()
 
-    private fun updateSystemdCatalog(session: String, chromeAvailable: Boolean) {
-        if (systemdCatalogSession == session) return
-        systemdCatalog = UbuntuSystemdLauncher.readCatalog(handle, session, chromeAvailable) ?: return
-        systemdCatalogSession = session
+    private fun updateSystemdCatalog(session: String, chromeAvailable: Boolean, refresh: Boolean) {
+        if (!refresh && systemdCatalogSession == session) return
+        val entries = UbuntuSystemdLauncher.readCatalog(handle, session, chromeAvailable)
+        systemdCatalogSession = session.takeIf { entries != null }
+        systemdCatalog = entries.orEmpty()
     }
 
     private fun systemdAppOwners(primary: JSONObject): Map<String, Pair<Long, JSONObject>> {
@@ -1426,7 +1427,7 @@ object NativeSessionHost {
             val primarySelected = selectedProfileId == LinuxConnectionProfile.ID
             val owner = if (primarySelected) launcherState else companionLinux.shelf
             if (!owner.systemd || owner.runtime != expected.runtime || owner.session != expected.session ||
-                owner.revision != expected.revision || owner.busy ||
+                owner.revision != expected.revision || owner.busy || !owner.connected || owner.menuRefreshFailed ||
                 owner.entries.none { it.id == entry.id && it.available }) return@safely
 
             val existing = systemdAppOwners(primary)[entry.desktopId]
@@ -1505,7 +1506,7 @@ object NativeSessionHost {
         }
     }
 
-    private fun pumpSystemdCatalog(runtime: JSONObject) {
+    private fun pumpSystemdCatalog(runtime: JSONObject, refresh: Boolean = false) {
         val transport = runtime.getJSONObject("transport")
         val report = transport.optJSONObject("systemd_chrome")
         val phase = report?.optString("phase").orEmpty()
@@ -1513,7 +1514,7 @@ object NativeSessionHost {
         val session = transport.optString("session").takeIf { connected }.orEmpty()
         val available = connected && phase == "available"
         val running = connected && phase == "running"
-        if (available && session.isNotEmpty()) updateSystemdCatalog(session, report?.optBoolean("chrome_available") == true)
+        if (available && session.isNotEmpty()) updateSystemdCatalog(session, report?.optBoolean("chrome_available") == true, refresh)
         val appId = report?.opt("app_id") as? String
         val label = systemdCatalog.firstOrNull { it.desktopId == appId }?.label ?: "Ubuntu アプリ"
         val awaitingCleanup = connected && (phase == "cleanup_pending" || transport.optBoolean("desktop_pending"))
@@ -1546,15 +1547,16 @@ object NativeSessionHost {
             transport.optString("state") == "Failed" -> "Ubuntu の systemd、Waypipe、Chrome を確認してください"
             else -> "Ubuntu に接続してください"
         }
-        val entries = if (available || active) systemdEntries(systemdCatalog, runtime, busy || !(available || running))
-            else emptyList()
+        val hasCatalog = (available || active) && session.isNotEmpty() && systemdCatalogSession == session
+        val entries = if (hasCatalog) systemdEntries(systemdCatalog, runtime, busy || !(available || running)) else emptyList()
         launcherUpdate(LauncherUi(
             session = session, connected = available || active, busy = busy,
             revision = UbuntuSystemdLauncher.Revision, runtime = handle, capture = runtimeSettingsCapture.orEmpty(),
             entries = entries, total = entries.size, message = message, linux = true, systemd = true,
             canConnect = linuxConfigured() && ConnectionAdmission.canConnectLinux(runtime, busy),
             canStop = pendingDisconnect == null && (transport.optInt("owned_connections") > 0 || connectPending),
-            running = running, catalogComplete = available || active, phase = phase.ifEmpty { "catalog_waiting" },
+            running = running, catalogComplete = hasCatalog, menuRefreshFailed = available && !hasCatalog,
+            phase = phase.ifEmpty { "catalog_waiting" },
         ))
     }
 

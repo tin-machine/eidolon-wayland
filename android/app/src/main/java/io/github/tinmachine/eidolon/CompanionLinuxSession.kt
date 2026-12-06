@@ -64,6 +64,7 @@ internal class CompanionLinuxSession(
         else if (!wasRunning && request == null && !launchSent) {
             snapshot?.optJSONObject("transport")?.optString("session")?.let {
                 pending = true
+                shelf = shelf.copy(menuRefreshing = true)
                 deadline = SystemClock.elapsedRealtime() + 30000
                 command("linux_desktop_v3_inspect", JSONObject().put("session", it))
             }
@@ -71,7 +72,8 @@ internal class CompanionLinuxSession(
     }
 
     fun selectApp(expected: LauncherUi, id: String, policy: GuiSessionPolicy) {
-        if (!browsing || stopping || launchSent || request != null) return
+        if (!browsing || stopping || launchSent || request != null ||
+            !shelf.connected || shelf.menuRefreshing || shelf.menuRefreshFailed) return
         if (systemdPolicy != null) {
             if (!expected.systemd || expected.runtime != handle || expected.session != shelf.session ||
                 expected.capture != capture || expected.revision != shelf.revision ||
@@ -305,7 +307,11 @@ internal class CompanionLinuxSession(
         val policy = systemdPolicy
         if (policy != null && phase == "DesktopReady") {
             if (systemd?.optString("phase") != "available") return
-            val available = UbuntuSystemdLauncher.readCatalog(handle, session, systemd.optBoolean("chrome_available")) ?: return
+            val available = UbuntuSystemdLauncher.readCatalog(handle, session, systemd.optBoolean("chrome_available"))
+            if (available == null) {
+                if (browsing) shelf = shelf.copy(connected = true, catalogComplete = false, menuRefreshFailed = true)
+                return
+            }
             val app = selection
             if (app == null && browsing) {
                 shelf = LauncherUi(runtime = current, session = session, capture = capture, linux = true, systemd = true,
@@ -337,7 +343,11 @@ internal class CompanionLinuxSession(
             }
             "DesktopReady" -> if (browsing && selection == null) {
                 if (shownCatalog == null || pending) {
-                    val value = readCatalog(current, session) ?: return
+                    val value = readCatalog(current, session)
+                    if (value == null) {
+                        shelf = shelf.copy(connected = true, catalogComplete = false, menuRefreshFailed = true)
+                        return
+                    }
                     shownCatalog = value
                     pending = false
                     shelf = LauncherUi(runtime = current, session = session, capture = capture, linux = true, v3 = true,
