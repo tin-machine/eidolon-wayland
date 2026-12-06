@@ -28,13 +28,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
 import java.util.UUID
 
 private val candy = Color(0xFFFFC4DF)
-private val launcherColors = darkColorScheme(
+internal val launcherColors = darkColorScheme(
     primary = Color(0xFFE5C5FA),
     onPrimary = Color(0xFF28203D),
     secondaryContainer = Color(0xFFD6C6FF),
@@ -128,7 +133,7 @@ internal fun LauncherSettings(
     toggleFix: (() -> Unit)? = null,
     fixed: Boolean = false,
     anchorStatus: String = "",
-    placeApp: ((LauncherTarget, LauncherUi, Boolean) -> Unit)? = null,
+    placeApp: ((LauncherTarget, LauncherUi, Boolean, ShelfCardOrigin) -> Unit)? = null,
     cancelPlacement: (() -> Unit)? = null,
     placementFeedback: String? = null,
     launcherControls: (@Composable () -> Unit)? = null,
@@ -168,7 +173,13 @@ internal fun LauncherSettings(
             val wide = maxWidth >= 620.dp
             val dialog = NativeSessionHost.appDialog.value
             Column(if (dialog == null) Modifier else Modifier.clearAndSetSemantics { }.onPreviewKeyEvent { true }, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                if (cancelPlacement != null) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(placementFeedback ?: NativeSessionHost.launcherPlacementMessage.value,
+                            Modifier.weight(1f), color = Color.White)
+                        TextButton(onClick = cancelPlacement) { Text("配置を取り消す") }
+                    }
+                } else Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(modifier = Modifier.weight(1f), enabled = placeShelf != null || finishShelf != null,
                         onClick = { (placeShelf ?: finishShelf)?.invoke() }) {
                         Text(if (finishShelf != null) "アプリランチャー · トリガー長押しで移動" else "アプリランチャー", color = candy)
@@ -187,9 +198,8 @@ internal fun LauncherSettings(
                     TextButton(onClick = close) { Text("閉じる") }
                 }
                 if (anchorStatus.isNotEmpty()) Text(anchorStatus, color = candy)
-                NativeSessionHost.launcherPlacementMessage.value.takeIf { it.isNotEmpty() }?.let { Text(it, color = candy) }
-                placementFeedback?.let { Text(it, color = Color.White) }
-                if (cancelPlacement != null) TextButton(onClick = cancelPlacement) { Text("配置を取り消す") }
+                if (cancelPlacement == null) NativeSessionHost.launcherPlacementMessage.value
+                    .takeIf { it.isNotEmpty() }?.let { Text(it, color = candy) }
                 if (showYouTube) {
                     val link = YouTubeLink.parse(videoUrl)
                     LauncherField("YouTube の動画 URL（省略するとホーム）", videoUrl, { videoUrl = it })
@@ -284,7 +294,7 @@ internal fun LauncherSettings(
                                 items(rows, key = { (host, entry) -> launcherSourceKey(host) + ":" + entry.id }) { (host, entry) ->
                                     val state = hosts.getValue(host)
                                     val showDesktopId = host.linux && labelCounts.getValue(host).getValue(entry.label.lowercase()) > 1
-                                    ShelfAppCard(host, entry, state, showDesktopId, placeApp)
+                                    ShelfAppCard(host, entry, state, showDesktopId, cancelPlacement != null, placeApp)
                                 }
                             }
                         }
@@ -416,27 +426,55 @@ internal object ShelfReasonFocus {
 internal fun hostName(source: LauncherSource) = if (source == LauncherSource.UBUNTU)
     NativeSessionHost.linuxConnectionUi.value.displayName.ifBlank { source.title } else source.title
 
+/** Normalized to the entire shelf panel, independent of virtual display resolution and grid scroll. */
+internal class ShelfCardOrigin(val showDesktopId: Boolean) {
+    var bounds: Rect? = null
+        private set
+
+    fun measure(row: LayoutCoordinates) {
+        val root = row.findRootCoordinates().size
+        val visible = row.boundsInRoot()
+        if (root.width <= 0 || root.height <= 0 || visible.isEmpty) return
+        // When the row is clipped, keep the grab target centered on the visible portion.
+        val halfWidth = row.size.width / 2f
+        val halfHeight = row.size.height / 2f
+        val center = visible.center
+        bounds = Rect((center.x - halfWidth) / root.width, (center.y - halfHeight) / root.height,
+            (center.x + halfWidth) / root.width, (center.y + halfHeight) / root.height)
+    }
+}
+
+internal val shelfCardColor = Color(0xFF402E48)
+internal val shelfCardOutline = Color(0xFFA987A5)
+
+@Composable
+internal fun ShelfAppFace(app: ResolvedLauncherApp, showDesktopId: Boolean, modifier: Modifier = Modifier,
+    trailing: @Composable () -> Unit) {
+    Row(modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        LauncherAppIcon(app.source, app.state, app.entry, app.connection)
+        Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+            Text(app.entry.label, color = Color.White, style = MaterialTheme.typography.titleMedium)
+            Text(app.host, color = Color(0xFFBBF2DC))
+            app.refusal?.let { Text(it, color = candy, style = MaterialTheme.typography.bodySmall) }
+            app.runState()?.label?.let { Text(it, color = Color(0xFFBBF2DC), style = MaterialTheme.typography.bodySmall) }
+            if (showDesktopId) app.entry.desktopId?.let { Text(it, color = Color.White, style = MaterialTheme.typography.bodySmall) }
+        }
+        trailing()
+    }
+}
+
 @Composable
 private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: LauncherUi,
-    showDesktopId: Boolean, place: ((LauncherTarget, LauncherUi, Boolean) -> Unit)?) {
+    showDesktopId: Boolean, placing: Boolean, place: ((LauncherTarget, LauncherUi, Boolean, ShelfCardOrigin) -> Unit)?) {
     var menu by remember { mutableStateOf(false) }
+    val origin = remember(showDesktopId) { ShelfCardOrigin(showDesktopId) }
     val target = LauncherTarget.from(source, state, entry)
     val app = NativeSessionHost.resolveLauncherApp(target)
     val failure = NativeSessionHost.appFailures.reason(app.key)
     val favorite = target.ref.key()
-    OutlinedCard(onClick = { NativeSessionHost.openLauncherApp(target, onShelf = true) }, colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFF402E48)), border = BorderStroke(1.dp, Color(0xFFA987A5))) {
-        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            LauncherAppIcon(app.source, app.state, app.entry, app.connection)
-            Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
-                Text(app.entry.label, color = Color.White, style = MaterialTheme.typography.titleMedium)
-                Text(app.host, color = Color(0xFFBBF2DC))
-                val status = app.runState()?.label
-                app.refusal?.let { Text(it, color = candy, style = MaterialTheme.typography.bodySmall) }
-                if (status != null) Text(status, color = Color(0xFFBBF2DC), style = MaterialTheme.typography.bodySmall)
-                if (showDesktopId) entry.desktopId?.let {
-                    Text(it, color = Color.White, style = MaterialTheme.typography.bodySmall)
-                }
-            }
+    OutlinedCard(onClick = { if (!placing) NativeSessionHost.openLauncherApp(target, onShelf = true) },
+        colors = CardDefaults.outlinedCardColors(containerColor = shelfCardColor), border = BorderStroke(1.dp, shelfCardOutline)) {
+        ShelfAppFace(app, showDesktopId, Modifier.onGloballyPositioned(origin::measure)) {
             Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
                 if (failure != null) Box(Modifier.fillMaxSize().background(Color(0xFFFFCE71), CircleShape)
                     .clearAndSetSemantics { contentDescription = entry.label + " · 前回の起動で問題がありました" },
@@ -444,7 +482,7 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
                     Text("!", color = Color(0xFF281D30), fontWeight = FontWeight.Bold)
                 }
             }
-            TextButton(onClick = { menu = !menu }, modifier = Modifier.semantics { contentDescription = entry.label + " の操作" }) { Text("⋯") }
+            TextButton(enabled = !placing, onClick = { menu = !menu }, modifier = Modifier.semantics { contentDescription = entry.label + " の操作" }) { Text("⋯") }
         }
         if (menu) Column {
             TextButton(onClick = { NativeSessionHost.toggleLauncherFavorite(favorite); menu = false }) {
@@ -453,8 +491,8 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
             if (place != null && (source.linux || source == LauncherSource.TERMUX || source == LauncherSource.EIDOLON)) {
                 if ((source == LauncherSource.UBUNTU || source == LauncherSource.TERMUX) &&
                     state.v3 && state.runtime == NativeSessionHost.launcherUi.value.runtime)
-                    TextButton(enabled = app.refusal == null, onClick = { place(target, state, false); menu = false }) { Text("引き出して起動") }
-                TextButton(onClick = { place(target, state, true); menu = false }) { Text("起動ボタンを置く") }
+                    TextButton(enabled = app.refusal == null, onClick = { place(target, state, false, origin); menu = false }) { Text("引き出して起動") }
+                TextButton(onClick = { place(target, state, true, origin); menu = false }) { Text("起動ボタンを置く") }
             }
         }
     }

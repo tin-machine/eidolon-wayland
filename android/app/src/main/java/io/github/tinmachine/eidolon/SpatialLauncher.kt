@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.os.Trace
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.FlowRow
@@ -13,8 +14,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -26,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
@@ -59,12 +64,13 @@ import com.meta.spatial.toolkit.Visible
 import com.meta.spatial.toolkit.getAbsoluteTransform
 
 private const val HAND_SOURCE = -1L
+internal const val APP_SHELF_WIDTH = 2.4f
 internal const val APP_SHELF_HEIGHT = 1.5f
-internal const val PLACEMENT_HANDLE_HEIGHT = .13f
+private const val SHELF_DP_PER_METER = 540f
 
-/** Keep the entire grab surface above the shelf and on its viewer-facing (-Z) side. */
-internal fun appPlacementHandlePose(shelf: Pose) =
-    shelf * Pose(Vector3(0f, (APP_SHELF_HEIGHT + PLACEMENT_HANDLE_HEIGHT) / 2f + .035f, -.06f))
+/** Convert Compose's top-left origin to the shelf's local plane, then lift the copy toward the user. */
+internal fun shelfCardCopyPose(shelf: Pose, bounds: Rect) = shelf * Pose(Vector3(
+    (bounds.center.x - .5f) * APP_SHELF_WIDTH, (.5f - bounds.center.y) * APP_SHELF_HEIGHT, -.06f))
 
 internal enum class LauncherPreset(val title: String) {
     STANDARD("標準"), SUMMON("前方に呼ぶ"), PULL("手元から引き出す"), PINNED("棚を置いておく")
@@ -157,8 +163,9 @@ internal class SpatialLauncher(
     private var shelfSource: Long? = null
     private sealed interface Placement {
         val target: LauncherTarget
-        class Button(override val target: LauncherTarget) : Placement
-        class Window(override val target: LauncherTarget, val snapshot: LauncherUi) : Placement
+        val origin: ShelfCardOrigin
+        class Button(override val target: LauncherTarget, override val origin: ShelfCardOrigin) : Placement
+        class Window(override val target: LauncherTarget, override val origin: ShelfCardOrigin, val snapshot: LauncherUi) : Placement
     }
     private val placement = mutableStateOf<Placement?>(null)
     private data class Shortcut(val entity: Entity, val target: LauncherTarget)
@@ -259,7 +266,7 @@ internal class SpatialLauncher(
                     }
                 } }
             },
-            settingsCreator = { settings(2.4f, APP_SHELF_HEIGHT, 540f) },
+            settingsCreator = { settings(APP_SHELF_WIDTH, APP_SHELF_HEIGHT, SHELF_DP_PER_METER) },
             panelSetupWithComposeView = { view, object3d, _ ->
                 val owner = object3d.entity?.id
                 view.post {
@@ -329,12 +336,51 @@ internal class SpatialLauncher(
                     Column(Modifier.fillMaxSize().background(color), verticalArrangement = Arrangement.Center,
                         horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(stage.caption, color = Color.White, style = MaterialTheme.typography.labelLarge)
-                        Text(placement.value?.let { NativeSessionHost.resolveLauncherApp(it.target).title } ?: "棚を引く",
-                            color = Color.White, maxLines = 2)
+                        Text("棚を引く", color = Color.White, maxLines = 2)
                     }
                 }
             } } },
-            settingsCreator = { settings(.46f, PLACEMENT_HANDLE_HEIGHT, 720f) },
+            settingsCreator = { settings(.46f, .13f, 720f) },
+        ),
+        ComposeViewPanelRegistration(
+            R.id.spatial_launcher_card_copy,
+            composeViewCreator = { _, context -> ComposeView(context).apply { setContent {
+                val selection = placement.value
+                if (selection != null) MaterialTheme(colorScheme = launcherColors) {
+                    val stage = handleFeedback.value
+                    val outline = when (stage) {
+                        HandleFeedback.IDLE -> Color(0xFFE5C5FA)
+                        HandleFeedback.AIMED -> Color(0xFFFFD055)
+                        HandleFeedback.HELD -> Color(0xFF83C7FF)
+                        HandleFeedback.READY -> Color(0xFF73EEAF)
+                        HandleFeedback.OUT_OF_RANGE -> Color(0xFFFF9583)
+                    }
+                    OutlinedCard(modifier = Modifier.fillMaxSize(),
+                        colors = CardDefaults.outlinedCardColors(containerColor = shelfCardColor),
+                        border = BorderStroke(3.dp, outline)) {
+                        ShelfAppFace(NativeSessionHost.resolveLauncherApp(selection.target), selection.origin.showDesktopId,
+                            Modifier.fillMaxSize()) {
+                            Text(when (stage) {
+                                HandleFeedback.IDLE -> "つかんで移動"
+                                HandleFeedback.AIMED -> "照準が合いました"
+                                HandleFeedback.HELD -> "移動中"
+                                HandleFeedback.READY -> "離すと配置"
+                                HandleFeedback.OUT_OF_RANGE -> "範囲外"
+                            }, modifier = Modifier.widthIn(max = 76.dp), color = outline,
+                                style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            } } },
+            settingsCreator = {
+                val bounds = placement.value?.origin?.bounds
+                // A registration callback can arrive after its panel has been cancelled.
+                settings(bounds?.let { it.width * APP_SHELF_WIDTH } ?: .46f,
+                    bounds?.let { it.height * APP_SHELF_HEIGHT } ?: .13f, SHELF_DP_PER_METER)
+            },
+            panelSetupWithComposeView = { _, _, entity ->
+                handler.post { logCopyVisibility(entity) }
+            },
         ),
         ComposeViewPanelRegistration(
             R.id.spatial_launcher_preview,
@@ -850,7 +896,9 @@ internal class SpatialLauncher(
                 cancelAppPlacement()
             }
         }
-        val shelfHome = if (placement.value != null) shelf?.let { appPlacementHandlePose(getAbsoluteTransform(it)) } else null
+        val shelfHome = placement.value?.origin?.bounds?.let { bounds ->
+            shelf?.let { shelfCardCopyPose(getAbsoluteTransform(it), bounds) }
+        }
         if (next == null || view == null) {
             if (next != null) resetWrist()
             if (shelfHome != null) updateHandle(sdk, shelfHome, view, null)
@@ -902,7 +950,10 @@ internal class SpatialLauncher(
     }
 
     private fun updateHandle(sdk: Scene, home: Pose, view: Pose?, pointer: LauncherHandleDrag.Pointer?): Boolean {
-        val item = handle ?: Entity.create(listOf(Panel(R.id.spatial_launcher_handle), Transform(home))).also { handle = it }
+        val item = handle ?: run {
+            val panel = if (placement.value == null) R.id.spatial_launcher_handle else R.id.spatial_launcher_card_copy
+            Entity.create(listOf(Panel(panel), Transform(home))).also { handle = it }
+        }
         val before = handleDrag.owner
         val available = pointer?.takeIf { !press.held && !movingShelf.value &&
             (WristInputOwnership.controller == null || WristInputOwnership.controller == it.source) }
@@ -945,8 +996,8 @@ internal class SpatialLauncher(
         handleFeedback.value = frame.feedback
         if (placement.value != null && frame.releasedAt != null && frame.drop == null) {
             NativeSessionHost.launcherPlacementMessage.value = if (frame.releasedAt == HandleFeedback.HELD)
-                "移動が 20 cm 未満でした。取っ手をもう一度つかみ、緑色になったら離してください。"
-            else "配置範囲の外です。取っ手をもう一度つかみ、頭から 0.6〜4 m の範囲に置いてください。"
+                "移動が 20 cm 未満でした。アプリカードをもう一度つかみ、緑色になったら離してください。"
+            else "配置範囲の外です。アプリカードをもう一度つかみ、頭から 0.6〜4 m の範囲に置いてください。"
         }
         item.setComponent(Transform(frame.pose))
         // The button preview is the moving, viewer-facing app label itself.
@@ -995,19 +1046,34 @@ internal class SpatialLauncher(
         clearPreview()
     }
 
-    private fun beginAppPlacement(target: LauncherTarget, state: LauncherUi, shortcut: Boolean) {
+    private fun logCopyVisibility(entity: Entity) {
+        if (!InputDebugLog.enabled || handle?.id != entity.id) return
+        val bounds = placement.value?.origin?.bounds ?: return
+        val eye = viewer()?.t ?: return
+        val point = getAbsoluteTransform(entity).t
+        // Record whether the shelf occludes this copy. This is a sight-line probe, independent of hand input.
+        val hit = scene?.lineSegmentIntersect(eye, point + (point - eye) * .05f)?.entity?.id
+        val visibility = when (hit) { entity.id -> "copy"; null -> "miss"; shelf?.id -> "shelf"; else -> "other" }
+        InputDebugLog.record { "card_copy center=${bounds.center.x},${bounds.center.y} sight=$visibility" }
+    }
+
+    private fun beginAppPlacement(target: LauncherTarget, state: LauncherUi, shortcut: Boolean, origin: ShelfCardOrigin) {
         if (!active || !live() || shelf == null) return
         if (shortcut && shortcuts.size >= 4) {
             NativeSessionHost.launcherPlacementMessage.value = "起動ボタンは4個まで置けます。"
             return
         }
-        cancelAppPlacement()
+        if (origin.bounds == null) {
+            NativeSessionHost.launcherPlacementMessage.value = "カードを表示してから、もう一度選んでください。"
+            return
+        }
+        clearHandle()
         val hand = side.value.opposite.title + "手"
         val destination = if (shortcut) "起動ボタンを置く場所" else "窓を開く場所"
         NativeSessionHost.launcherPlacementMessage.value =
-            "棚の上の取っ手を${hand}で指し、人差し指トリガーか中指グリップ（素手は親指と人差し指のピンチ）でつかみ、20 cm 以上動かして${destination}で離してください。"
+            "手前に浮いたアプリカードを${hand}のトリガーかグリップ（素手はピンチ）でつかみ、20 cm 以上動かして${destination}で離してください。"
         InputDebugLog.record { "placement_selected kind=${if (shortcut) "button" else "window"} side=${side.value.opposite} mode=${input.value}" }
-        placement.value = if (shortcut) Placement.Button(target) else Placement.Window(target, state)
+        placement.value = if (shortcut) Placement.Button(target, origin) else Placement.Window(target, origin, state)
     }
 
     private fun cancelAppPlacement() {

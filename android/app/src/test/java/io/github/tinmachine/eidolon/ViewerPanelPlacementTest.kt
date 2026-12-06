@@ -1,5 +1,6 @@
 package io.github.tinmachine.eidolon
 
+import androidx.compose.ui.geometry.Rect
 import com.meta.spatial.core.Pose
 import com.meta.spatial.core.Vector3
 import org.junit.Assert.*
@@ -7,11 +8,17 @@ import org.junit.Test
 import kotlin.math.sqrt
 
 class ViewerPanelPlacementTest {
-    @Test fun entireAppHandleIsOutsideTheShelfAndInFrontOfIt() {
+    @Test fun copyFollowsTheSelectedShelfCardOnATiltedShelf() {
         val shelf = requireNotNull(ViewerPanelPlacement.facing(Vector3(1f, 1.7f, 0f), Vector3(2f, 1.3f, 2f)))
-        val local = shelf.inverse() * appPlacementHandlePose(shelf)
-        assertTrue(local.t.y - PLACEMENT_HANDLE_HEIGHT / 2f > APP_SHELF_HEIGHT / 2f)
-        assertTrue(local.t.z < 0f)
+        for ((x, y) in listOf(.12f to .20f, .78f to .20f, .78f to .84f)) {
+            val bounds = Rect(x - .1f, y - .04f, x + .1f, y + .04f)
+            val pose = shelfCardCopyPose(shelf, bounds)
+            val local = shelf.inverse() * pose
+            assertEquals(x, local.t.x / APP_SHELF_WIDTH + .5f, .0001f)
+            assertEquals(y, .5f - local.t.y / APP_SHELF_HEIGHT, .0001f)
+            assertEquals(-.06f, local.t.z, .0001f)
+            assertEquals(1f, kotlin.math.abs(local.q.w), .0001f)
+        }
     }
 
     private fun faces(eye: Vector3, panel: Pose) {
