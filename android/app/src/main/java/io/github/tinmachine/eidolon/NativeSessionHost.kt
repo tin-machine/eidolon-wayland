@@ -168,7 +168,11 @@ object NativeSessionHost {
 
     private fun publishLauncherConnections() {
         val rows = launcherConnections
-        ui.post { launcherConnectionsUi.value = rows }
+        ui.post {
+            val removed = launcherConnectionsUi.value.map { it.id }.toSet() - rows.map { it.id }.toSet()
+            removed.forEach(shelfCatalogs::remove)
+            launcherConnectionsUi.value = rows
+        }
     }
 
     internal fun saveLinuxLauncherConnection(draft: LinuxConnectionDraft, path: String, sha256: String, confirmed: Boolean,
@@ -281,19 +285,25 @@ object NativeSessionHost {
                 session.occupiesApp -> shelf.copy(busy = true, canStop = true,
                     message = if (session.recovering) "終了処理中" else "アプリを実行中")
                 session.handle == 0L -> LauncherUi(linux = true, firstFailure = shelf.firstFailure,
-                    message = session.message ?: "${target.name} は未接続です")
+                    menuRefreshFailed = shelf.menuRefreshFailed, message = session.message ?: "${target.name} は未接続です")
                 else -> shelf.copy(canStop = true)
             }
             target.id to value
         }.toMap()
-        if (values != additionalShelf.value) ui.post { additionalShelf.value = values }
+        if (values != additionalShelf.value) ui.post {
+            additionalShelf.value = values
+            values.forEach { (id, shelf) -> rememberShelfCatalog(id, shelf) }
+        }
     }
 
     private var companionRecoveryChecked = 0L
     private val secondaryUbuntu = mutableStateOf(LauncherUi(linux = true, message = "Ubuntu は未接続です"))
     private val termuxShelfView = mutableStateOf(LauncherUi(message = "Termux は未接続です"))
     private fun termuxSession(slot: Int) = TermuxShelfSession(slot, { requests.incrementAndGet().toString() },
-        { value -> if (slot == 0) ui.post { termuxShelfView.value = value }
+        { value -> if (slot == 0) ui.post {
+                termuxShelfView.value = value
+                rememberShelfCatalog(LauncherSource.TERMUX.profile, value)
+            }
             else if (value.firstFailure != null) ui.post { termuxShelfView.value = termuxShelfView.value.copy(message = value.message) } },
         { action -> worker.execute(action) })
     private val termuxShelf = termuxSession(0)
@@ -343,10 +353,13 @@ object NativeSessionHost {
         additionalTermux.map { it.handle } + termuxRuntime()).filter { it > 0 }
     private fun secondarySnapshot(runtime: Long): JSONObject? = linuxSessions.firstOrNull { it.handle == runtime }?.snapshot ?:
         additionalTermux.firstOrNull { it.handle == runtime }?.snapshot ?: termuxShelf.snapshot?.takeIf { runtime == termuxShelf.handle }
+    private val builtInShelf by lazy {
+        LauncherUi(connected = true, catalogComplete = true, entries = SettingsRoute.entries.map(SettingsRoute::entry))
+    }
+
     internal fun shelfState(source: LauncherSource): LauncherUi = when {
         source == LauncherSource.TERMUX -> termuxShelfView.value
-        source == LauncherSource.EIDOLON -> LauncherUi(connected = true, catalogComplete = true,
-            entries = SettingsRoute.entries.map(SettingsRoute::entry))
+        source == LauncherSource.EIDOLON -> builtInShelf
         source == LauncherSource.UBUNTU -> if (launcherUi.value.linux) launcherUi.value else secondaryUbuntu.value
         source.linux -> additionalShelf.value[source.profile] ?: LauncherUi(linux = true, message = "${source.title} は未接続です")
         else -> {
@@ -448,15 +461,35 @@ object NativeSessionHost {
         }
     }
 
-    internal fun launchShelfApp(source: LauncherSource, state: LauncherUi, entry: LauncherEntry, onShelf: Boolean = false) =
-        guardAppLaunch(source, state, entry, onShelf) {
-            // Refreshes can change the opaque launch ID while the dialog is open.
-            val latest = shelfState(source)
-            val key = launcherAppKey(source, state, entry)
-            val current = latest.entries.firstOrNull { it.available && launcherAppKey(source, latest, it) == key }
-            if (current != null && latest.connected && !latest.menuRefreshFailed && !latest.busy)
-                dispatchShelfApp(source, latest, current)
+    internal fun resolveLauncherApp(target: LauncherTarget): ResolvedLauncherApp {
+        val source = when (target.source) {
+            LauncherSource.EIDOLON, LauncherSource.TERMUX, LauncherSource.UBUNTU -> target.source
+            else -> launcherConnectionsUi.value.firstOrNull { it.id == target.source.profile }?.source
         }
+        val state = source?.let(::shelfState) ?: LauncherUi()
+        val connection = source?.let(::launcherSourceKey)
+        val current = source?.takeUnless {
+            it == LauncherSource.UBUNTU && state.capture.isNotEmpty() && state.capture != linuxConnectionUi.value.settingsCapture
+        }
+        return target.resolve(current, connection, current?.let(::hostName), state,
+            connection?.let { shelfCatalogs[it]?.entries }.orEmpty(), connectionUi.value.savedToken, launcherCapacity.value)
+    }
+
+    internal fun openLauncherApp(target: LauncherTarget, onShelf: Boolean = false): String? {
+        fun refused(app: ResolvedLauncherApp, reason: String) {
+            if (onShelf) appDialog.value = ShelfAppDialog(app.source, app.entry, app.key, app.host, AppFailure(reason, ""), null)
+            else launcherPlacementMessage.value = reason
+        }
+        val selected = resolveLauncherApp(target)
+        if (appDialog.value != null) return "起動の確認画面が開いています"
+        selected.refusal?.let { reason -> refused(selected, reason); return reason }
+        guardAppLaunch(selected.source, selected.state, selected.entry, onShelf) {
+            openResolvedLauncherApp(target, ::resolveLauncherApp) { current ->
+                dispatchShelfApp(current.source, current.state, current.entry)
+            }?.let { refused(selected, it) }
+        }
+        return null
+    }
 
     private fun dispatchShelfApp(source: LauncherSource, state: LauncherUi, entry: LauncherEntry) {
         if (source == LauncherSource.EIDOLON) {
@@ -703,6 +736,10 @@ object NativeSessionHost {
     private val termuxCatalogPages = TermuxCatalogPages()
     private val termuxReloadRequested = java.util.concurrent.atomic.AtomicBoolean()
     internal val shelfCatalogs = androidx.compose.runtime.mutableStateMapOf<String, ShelfCatalog>()
+    private fun rememberShelfCatalog(host: String, shelf: LauncherUi) {
+        if (shelf.connected && shelf.catalogComplete && !shelf.menuRefreshFailed && shelfCatalogs[host]?.entries != shelf.entries)
+            shelfCatalogs[host] = ShelfCatalog(shelf.entries, System.currentTimeMillis(), null)
+    }
     private val panelTextInputs = ConcurrentHashMap.newKeySet<String>()
     fun panelTextInput(key: String, active: Boolean) {
         if (active) {
@@ -3977,7 +4014,13 @@ object NativeSessionHost {
             )
             else -> shelf
         }
-        if (secondaryUbuntu.value != value) ui.post { secondaryUbuntu.value = value }
+        if (secondaryUbuntu.value != value) {
+            val binding = linuxProfile?.binding()
+            ui.post {
+                secondaryUbuntu.value = value
+                if (binding != null && binding == linuxConnectionUi.value.savedBinding) rememberShelfCatalog("ubuntu:$binding", value)
+            }
+        }
     }
 
     // Allocation returns before the secondary runtime is Ready. SceneReady can be

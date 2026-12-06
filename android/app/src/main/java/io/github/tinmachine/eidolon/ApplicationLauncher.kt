@@ -61,7 +61,7 @@ internal fun launcherIcon(name: String): String = when(name) {
     else -> "▶"
 }
 
-private fun launchUnavailableReason(code: String?): String? = when (code) {
+internal fun launchUnavailableReason(code: String?): String? = when (code) {
     "GUI_NOT_VERIFIED" -> "Termux にあるアプリですが、Eidolon から起動するための GUI 設定がまだ確認できていません。"
     "terminal_required" -> "端末が必要"
     "dbus_activation_required" -> "D-Bus による起動が必要"
@@ -75,7 +75,7 @@ private fun launchUnavailableReason(code: String?): String? = when (code) {
 /** The visible snapshot's immutable identity travels with the click, including across delayed UI dispatch. */
 private fun launch(state: LauncherUi, id: String) {
     if (state.systemd) state.entries.firstOrNull { it.id == id }?.let {
-        NativeSessionHost.launchShelfApp(LauncherSource.UBUNTU, state, it)
+        NativeSessionHost.openLauncherApp(LauncherTarget.from(LauncherSource.UBUNTU, state, it))
     }
     else if (state.v3) NativeSessionHost.launchRegistered(state.runtime, state.capture, state.session, state.revision, id)
     else NativeSessionHost.launchRegistered(state.session, state.revision, id)
@@ -129,7 +129,7 @@ internal fun LauncherSettings(
     toggleFix: (() -> Unit)? = null,
     fixed: Boolean = false,
     anchorStatus: String = "",
-    placeApp: ((LauncherUi, LauncherEntry, Boolean) -> Unit)? = null,
+    placeApp: ((LauncherTarget, LauncherUi, Boolean) -> Unit)? = null,
     launcherControls: (@Composable () -> Unit)? = null,
     openConnectionSettings: (() -> Unit)? = null,
     youtube: (YouTubeLink, Boolean) -> Unit,
@@ -415,30 +415,20 @@ internal fun hostName(source: LauncherSource) = if (source == LauncherSource.UBU
 
 @Composable
 private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: LauncherUi,
-    showDesktopId: Boolean, place: ((LauncherUi, LauncherEntry, Boolean) -> Unit)?) {
+    showDesktopId: Boolean, place: ((LauncherTarget, LauncherUi, Boolean) -> Unit)?) {
     var menu by remember { mutableStateOf(false) }
-    val host = launcherSourceKey(source)
-    val key = remember(host, state.path, entry.id, entry.desktopId) { launcherAppKey(source, state, entry) }
-    val failure = NativeSessionHost.appFailures.reason(key)
-    val runState = NativeSessionHost.appFailures.runState(key)
-    val favorite = launcherFavoriteKey(source, entry)
-    val refusal = NativeSessionHost.launcherCapacity.value.refusal(source)
-    val live = refusal == null && state.connected && !state.menuRefreshFailed && !state.busy && entry.available &&
-        state.entries.any { it.id == entry.id && it.available }
-    OutlinedCard(onClick = {
-        if (failure != null || live) NativeSessionHost.launchShelfApp(source, state, entry, onShelf = true)
-        else {
-            val reason = refusal ?: launchUnavailableReason(entry.error) ?: entry.error?.let(LauncherMessages::error) ?: state.message
-            NativeSessionHost.appDialog.value = ShelfAppDialog(source, entry, key, hostName(source), AppFailure(reason, ""), null)
-        }
-    }, colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFF402E48)), border = BorderStroke(1.dp, Color(0xFFA987A5))) {
+    val target = LauncherTarget.from(source, state, entry)
+    val app = NativeSessionHost.resolveLauncherApp(target)
+    val failure = NativeSessionHost.appFailures.reason(app.key)
+    val favorite = target.ref.key()
+    OutlinedCard(onClick = { NativeSessionHost.openLauncherApp(target, onShelf = true) }, colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFF402E48)), border = BorderStroke(1.dp, Color(0xFFA987A5))) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            LauncherAppIcon(source, state, entry)
+            LauncherAppIcon(app.source, app.state, app.entry, app.connection)
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
-                Text(entry.label, color = Color.White, style = MaterialTheme.typography.titleMedium)
-                Text(hostName(source), color = Color(0xFFBBF2DC))
-                val status = if (source == LauncherSource.EIDOLON && NativeSessionHost.settingIsVisible(entry.id))
-                    "表示中" else runState?.label
+                Text(app.entry.label, color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text(app.host, color = Color(0xFFBBF2DC))
+                val status = app.runState()?.label
+                app.refusal?.let { Text(it, color = candy, style = MaterialTheme.typography.bodySmall) }
                 if (status != null) Text(status, color = Color(0xFFBBF2DC), style = MaterialTheme.typography.bodySmall)
                 if (showDesktopId) entry.desktopId?.let {
                     Text(it, color = Color.White, style = MaterialTheme.typography.bodySmall)
@@ -457,10 +447,11 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
             TextButton(onClick = { NativeSessionHost.toggleLauncherFavorite(favorite); menu = false }) {
                 Text(if (favorite in NativeSessionHost.launcherFavorites) "お気に入りを解除" else "お気に入りに追加")
             }
-            if (place != null && (source == LauncherSource.UBUNTU || source == LauncherSource.TERMUX)) {
-                if (state.v3 && state.runtime == NativeSessionHost.launcherUi.value.runtime)
-                    TextButton(enabled = live, onClick = { place(state, entry, false); menu = false }) { Text("引き出して起動") }
-                TextButton(onClick = { place(state, entry, true); menu = false }) { Text("起動ボタンを置く") }
+            if (place != null && (source.linux || source == LauncherSource.TERMUX || source == LauncherSource.EIDOLON)) {
+                if ((source == LauncherSource.UBUNTU || source == LauncherSource.TERMUX) &&
+                    state.v3 && state.runtime == NativeSessionHost.launcherUi.value.runtime)
+                    TextButton(enabled = app.refusal == null, onClick = { place(target, state, false); menu = false }) { Text("引き出して起動") }
+                TextButton(onClick = { place(target, state, true); menu = false }) { Text("起動ボタンを置く") }
             }
         }
     }

@@ -14,13 +14,9 @@ internal class HandTapAssignment(
     val hostLabel: String,
 ) {
     private val ref: AppRef = if (source == LauncherSource.EIDOLON) AppRef.BuiltIn(app) else AppRef.Hosted(host, app)
-    fun matches(entry: LauncherEntry) = app == (if (desktop) entry.desktopId else entry.id) &&
-        ref == AppRef.forEntry(source, entry, host)
-
-    fun catalogEntries(state: LauncherUi): List<LauncherEntry> {
-        if (host != launcherSourceKey(source)) return emptyList()
-        return state.entries.ifEmpty { NativeSessionHost.shelfCatalogs[host]?.entries.orEmpty() }
-    }
+    val target = LauncherTarget(ref, source, hostLabel,
+        LauncherEntry(app, label, icon, false, null, desktopId = app.takeIf { desktop }))
+    fun matches(entry: LauncherEntry) = target.matches(entry)
 
     fun encode() = JSONObject().put("source", source.profile).put("host", host)
         .put("kind", if (ref is AppRef.BuiltIn) "builtin" else "hosted")
@@ -259,13 +255,4 @@ internal class HandTapLauncher(
         }
         return selected != null
     }
-}
-
-internal fun HandTapAssignment.launchRefusal(state: LauncherUi, entry: LauncherEntry?): String? = when {
-    host != launcherSourceKey(source) -> "割り当てた接続先が現在の接続設定と異なります"
-    !state.connected || state.menuRefreshFailed -> "接続してアプリ一覧を更新してください"
-    state.busy -> "接続先で別の操作を実行中です"
-    entry == null -> "割り当てたアプリが一覧にありません"
-    !entry.available -> entry.error?.let(LauncherMessages::error) ?: "このアプリは起動できません"
-    else -> NativeSessionHost.launcherCapacity.value.refusal(source)
 }

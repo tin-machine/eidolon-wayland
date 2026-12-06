@@ -43,6 +43,7 @@ internal data class HandTapIconSource(
     val fallback: String,
     val hash: String?,
     val png: String?,
+    val hostStatus: String? = null,
 )
 
 private const val ICON_TILE_SIZE = 128
@@ -148,10 +149,16 @@ internal class HandTapIconAtlas : AutoCloseable {
         }
         paint.color = 0xff20303f.toInt()
         canvas.drawRoundRect(1f, 92f, ICON_TILE_SIZE - 1f, 126f, 8f, 8f, paint)
-        val singleLine = source.label.replace('\n', ' ').replace('\r', ' ')
-        val clipped = TextUtils.ellipsize(singleLine, captionPaint, ICON_TILE_SIZE - 12f, TextUtils.TruncateAt.END)
-        val baseline = 109f - (captionPaint.ascent() + captionPaint.descent()) / 2f
-        canvas.drawText(clipped, 0, clipped.length, center, baseline, captionPaint)
+        fun caption(text: String, y: Float, size: Float) {
+            captionPaint.textSize = size
+            val singleLine = text.replace('\n', ' ').replace('\r', ' ')
+            val clipped = TextUtils.ellipsize(singleLine, captionPaint, ICON_TILE_SIZE - 10f, TextUtils.TruncateAt.END)
+            val baseline = y - (captionPaint.ascent() + captionPaint.descent()) / 2f
+            canvas.drawText(clipped, 0, clipped.length, center, baseline, captionPaint)
+        }
+        val status = source.hostStatus
+        caption(source.label, if (status == null) 109f else 100f, if (status == null) 20f else 17f)
+        if (status != null) caption(status, 118f, 14f)
     }
 
     fun flush() {

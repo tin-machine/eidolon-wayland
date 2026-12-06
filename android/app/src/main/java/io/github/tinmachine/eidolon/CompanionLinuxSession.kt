@@ -200,7 +200,8 @@ internal class CompanionLinuxSession(
             if (NativeBridge.nativeDestroy(current) == NativeBridge.ACCEPTED) {
                 NativeSessionHost.clearImeForRetiredRuntime(current)
                 shownCatalog = null
-                shelf = LauncherUi(linux = true, message = message ?: "$hostLabel は未接続です")
+                shelf = LauncherUi(linux = true, menuRefreshFailed = shelf.menuRefreshFailed,
+                    firstFailure = shelf.firstFailure, message = message ?: "$hostLabel は未接続です")
                 connection = null
                 handle = 0
                 occupiesApp = false

@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -93,11 +94,7 @@ internal class SpatialLauncher(
     private val handTapControllers = Query.where { has(Controller.id, AvatarAttachment.id, Transform.id) }
     private val appContext = context.applicationContext
     private val handTapGuide = HandTapGuide(appContext)
-    private data class HandTapCatalogApp(
-        val assignment: HandTapAssignment, val entries: List<LauncherEntry>, val path: String,
-        val icon: HandTapIconSource, val key: String?,
-    )
-    private val handTapCatalogApps = mutableMapOf<HandTapSlot, HandTapCatalogApp>()
+    private val handTapCatalogApps = mutableMapOf<HandTapSlot, Pair<HandTapAssignment, androidx.compose.runtime.State<HandTapGuide.App>>>()
     private var handTapPanel: Entity? = null
     private var handTapKeyboard: PanelKeyboardBridge? = null
     private var input = mutableStateOf(readSetting("wristInput", WristInput.AUTO))
@@ -155,9 +152,13 @@ internal class SpatialLauncher(
     private var controllerDrag: Entity? = null
     private var controllerOffset: Pose? = null
     private var handleListener: Pair<SceneObject, Long>? = null
-    private data class Placement(val source: LauncherSource, val binding: String, val snapshot: LauncherUi, val entry: LauncherEntry, val shortcut: Boolean)
+    private sealed interface Placement {
+        val target: LauncherTarget
+        class Button(override val target: LauncherTarget) : Placement
+        class Window(override val target: LauncherTarget, val snapshot: LauncherUi) : Placement
+    }
     private val placement = mutableStateOf<Placement?>(null)
-    private data class Shortcut(val entity: Entity, val selection: Placement)
+    private data class Shortcut(val entity: Entity, val target: LauncherTarget)
     private val shortcuts = androidx.compose.runtime.mutableStateMapOf<Long, Shortcut>()
     private var active = false
     private var reportedInputError = false
@@ -309,7 +310,8 @@ internal class SpatialLauncher(
                 MaterialTheme {
                     Box(Modifier.fillMaxSize().background(Color(0xFF394B68)), contentAlignment = Alignment.Center) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(placement.value?.entry?.label ?: "棚を引く", color = Color.White, maxLines = 1)
+                            Text(placement.value?.let { NativeSessionHost.resolveLauncherApp(it.target).title } ?: "棚を引く",
+                                Modifier.weight(1f, fill = false), color = Color.White, maxLines = 2)
                             if (placement.value != null) TextButton(onClick = ::cancelAppPlacement) { Text("取消") }
                         }
                     }
@@ -329,7 +331,7 @@ internal class SpatialLauncher(
             R.id.spatial_launcher_preview,
             composeViewCreator = { _, context -> ComposeView(context).apply { setContent {
                 Box(Modifier.fillMaxSize().padding(3.dp).border(2.dp, Color(0xFFD6B2E7)), contentAlignment = Alignment.TopCenter) {
-                    Text(placement.value?.let { "${it.entry.label} · Ubuntu" } ?: "棚をここに置く", color = Color.White)
+                    Text(placement.value?.let { NativeSessionHost.resolveLauncherApp(it.target).title } ?: "棚をここに置く", color = Color.White)
                 }
             } } },
             settingsCreator = { settings(2.4f, 1.5f, 540f) },
@@ -342,13 +344,25 @@ internal class SpatialLauncher(
                     if (shortcut != null) {
                         Row(Modifier.fillMaxSize().background(Color(0xFF182B38)),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                            Button(onClick = { launchShortcut(shortcut.selection) }) { Text("${shortcut.selection.entry.label} · Ubuntu", maxLines = 1) }
+                            val app = NativeSessionHost.resolveLauncherApp(shortcut.target)
+                            Button(modifier = Modifier.weight(1f), onClick = {
+                                if (active && live()) NativeSessionHost.openLauncherApp(shortcut.target)?.let {
+                                    android.widget.Toast.makeText(appContext, it, android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            }) {
+                                LauncherAppIcon(app.source, app.state, app.entry, app.connection)
+                                Column {
+                                    Text(app.entry.label, maxLines = 1)
+                                    Text(app.host, maxLines = 1)
+                                    (app.refusal ?: app.runState()?.label)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                                }
+                            }
                             TextButton(onClick = { shortcuts.remove(entity.id)?.entity?.destroy() }) { Text("削除") }
                         }
                     }
                 }
             } } },
-            settingsCreator = { settings(.28f, .094f) },
+            settingsCreator = { settings(.42f, .14f) },
         ),
     )
 
@@ -622,34 +636,24 @@ internal class SpatialLauncher(
 
     private fun handTapApp(slot: HandTapSlot): HandTapGuide.App? {
         val assigned = handTap.assignments[slot] ?: return null
-        val state = NativeSessionHost.shelfState(assigned.source)
-        val entries = assigned.catalogEntries(state)
-        val catalog = handTapCatalogApps[slot]?.takeIf {
-            it.assignment === assigned && it.entries === entries && it.path == state.path
-        } ?: run {
-            val entry = entries.singleOrNull(assigned::matches)
-            val icon = HandTapIconSource(
-                assigned.host, assigned.app, entry?.label ?: assigned.label, entry?.icon ?: assigned.icon,
-                entry?.iconHash, entry?.iconPng,
-            )
-            val key = entry?.let { launcherAppKey(assigned.source, state, it) }
-            HandTapCatalogApp(assigned, entries, state.path, icon, key).also { handTapCatalogApps[slot] = it }
+        // Resolve catalog metadata only when the assignment or observed Compose state changes.
+        val cached = handTapCatalogApps[slot]
+        if (cached != null && cached.first === assigned) return cached.second.value
+        val view = androidx.compose.runtime.derivedStateOf {
+            val app = NativeSessionHost.resolveLauncherApp(assigned.target)
+            val icon = HandTapIconSource(assigned.host, assigned.app, app.entry.label, app.entry.icon,
+                app.entry.iconHash, app.entry.iconPng, app.refusal ?: app.host)
+            HandTapGuide.App(icon, app.runState())
         }
-        val status = if (assigned.source == LauncherSource.EIDOLON && NativeSessionHost.settingIsVisible(assigned.app))
-            LauncherRunState.Running else catalog.key?.let(NativeSessionHost.appFailures::runState)
-        return HandTapGuide.App(catalog.icon, status)
+        handTapCatalogApps[slot] = assigned to view
+        return view.value
     }
 
     private fun launchHandTap(slot: HandTapSlot) {
         if (!active || !live() || handTap.editing) return
         val app = handTap.assignments[slot] ?: return
-        val state = NativeSessionHost.shelfState(app.source)
-        val entry = state.entries.singleOrNull(app::matches)
-        val refusal = app.launchRefusal(state, entry)
-        val message = if (refusal != null) "${app.label} · $refusal" else {
-            NativeSessionHost.launchShelfApp(app.source, state, checkNotNull(entry))
-            "${app.label} · 起動をリクエストしました"
-        }
+        val refusal = NativeSessionHost.openLauncherApp(app.target)
+        val message = refusal ?: "${app.label} · 起動をリクエストしました"
         android.widget.Toast.makeText(appContext, message, android.widget.Toast.LENGTH_SHORT).show()
     }
 
@@ -835,11 +839,11 @@ internal class SpatialLauncher(
         } else if (wrist != null) dropWrist(keepAppHandle = true)
 
         val app = placement.value
-        if (app != null) {
+        if (app is Placement.Window) {
             val latest = NativeSessionHost.launcherUi.value
             if (latest.runtime != app.snapshot.runtime || latest.capture != app.snapshot.capture ||
                 latest.session != app.snapshot.session || latest.revision != app.snapshot.revision ||
-                latest.entries.none { it.id == app.entry.id }) {
+                latest.entries.none { it.id == app.target.fallback.id }) {
                 cancelAppPlacement()
             }
         }
@@ -1014,7 +1018,7 @@ internal class SpatialLauncher(
         clearPreview()
     }
 
-    private fun beginAppPlacement(state: LauncherUi, entry: LauncherEntry, shortcut: Boolean) {
+    private fun beginAppPlacement(target: LauncherTarget, state: LauncherUi, shortcut: Boolean) {
         if (!active || !live() || shelf == null) return
         if (shortcut && shortcuts.size >= 4) {
             NativeSessionHost.launcherPlacementMessage.value = "起動ボタンは4個まで置けます。"
@@ -1023,8 +1027,7 @@ internal class SpatialLauncher(
         cancelAppPlacement()
         NativeSessionHost.launcherPlacementMessage.value = if (shortcut) "取っ手をつかみ、起動ボタンを置く場所で離してください。"
             else "取っ手をつかみ、窓を開く場所で離してください。"
-        val source = if (state.linux) LauncherSource.UBUNTU else LauncherSource.TERMUX
-        placement.value = Placement(source, shortcutBinding(source), state, entry, shortcut)
+        placement.value = if (shortcut) Placement.Button(target) else Placement.Window(target, state)
     }
 
     private fun cancelAppPlacement() {
@@ -1036,41 +1039,25 @@ internal class SpatialLauncher(
 
     private fun commitAppPlacement(selection: Placement, pose: Pose) {
         cancelAppPlacement()
-        if (selection.shortcut) {
-            val entity = Entity.create(listOf(Panel(R.id.spatial_launcher_shortcut), Transform(pose)))
-            shortcuts[entity.id] = Shortcut(entity, selection)
-        } else {
-            val latest = NativeSessionHost.shelfState(selection.source)
-            val snapshot = selection.snapshot
-            if (latest.runtime != snapshot.runtime || latest.capture != snapshot.capture ||
-                latest.session != snapshot.session || latest.revision != snapshot.revision || latest.busy) return
-            val wire = PanelPoseCodec.fromSdk(pose) ?: return
-            val scene = NativeSessionHost.currentSceneEpoch()
-            NativeSessionHost.guardAppLaunch(selection.source, snapshot, selection.entry, onShelf = true) {
-                NativeSessionHost.launchInPlace(snapshot, selection.entry.id, wire, scene)
+        when (selection) {
+            is Placement.Button -> {
+                val entity = Entity.create(listOf(Panel(R.id.spatial_launcher_shortcut), Transform(pose)))
+                shortcuts[entity.id] = Shortcut(entity, selection.target)
+            }
+            is Placement.Window -> {
+                val source = selection.target.source
+                val entry = selection.target.fallback
+                val latest = NativeSessionHost.shelfState(source)
+                val snapshot = selection.snapshot
+                if (latest.runtime != snapshot.runtime || latest.capture != snapshot.capture ||
+                    latest.session != snapshot.session || latest.revision != snapshot.revision || latest.busy) return
+                val wire = PanelPoseCodec.fromSdk(pose) ?: return
+                val scene = NativeSessionHost.currentSceneEpoch()
+                NativeSessionHost.guardAppLaunch(source, snapshot, entry, onShelf = true) {
+                    NativeSessionHost.launchInPlace(snapshot, entry.id, wire, scene)
+                }
             }
         }
-    }
-
-    private fun shortcutBinding(source: LauncherSource): String = when (source) {
-        LauncherSource.UBUNTU -> NativeSessionHost.linuxConnectionUi.value.savedBinding
-        LauncherSource.TERMUX -> NativeSessionHost.connectionUi.value.savedToken
-        else -> source.profile
-    }
-
-    private fun launchShortcut(selection: Placement) {
-        if (!active || !live()) return
-        val latest = NativeSessionHost.shelfState(selection.source)
-        val entry = latest.entries.firstOrNull {
-            val desktopId = selection.entry.desktopId
-            if (desktopId == null) it.id == selection.entry.id else it.desktopId == desktopId
-        }
-        if (selection.binding.isBlank() || shortcutBinding(selection.source) != selection.binding || !latest.connected ||
-            latest.menuRefreshFailed || entry?.available != true || latest.busy) {
-            NativeSessionHost.launcherPlacementMessage.value = "接続先と一覧を更新し、対象のアプリを確認してください。"
-            return
-        }
-        NativeSessionHost.launchShelfApp(selection.source, latest, entry)
     }
 
     private fun validDrop(pose: Pose): Boolean {
