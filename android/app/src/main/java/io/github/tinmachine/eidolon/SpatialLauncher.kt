@@ -168,7 +168,7 @@ internal class SpatialLauncher(
         class Window(override val target: LauncherTarget, override val origin: ShelfCardOrigin, val snapshot: LauncherUi) : Placement
     }
     private val placement = mutableStateOf<Placement?>(null)
-    private data class Shortcut(val entity: Entity, val target: LauncherTarget)
+    private data class Shortcut(val entity: Entity, val target: LauncherTarget, val bounds: Rect, val showDesktopId: Boolean)
     private val shortcuts = androidx.compose.runtime.mutableStateMapOf<Long, Shortcut>()
     private var active = false
     private var reportedInputError = false
@@ -372,12 +372,7 @@ internal class SpatialLauncher(
                     }
                 }
             } } },
-            settingsCreator = {
-                val bounds = placement.value?.origin?.bounds
-                // A registration callback can arrive after its panel has been cancelled.
-                settings(bounds?.let { it.width * APP_SHELF_WIDTH } ?: .46f,
-                    bounds?.let { it.height * APP_SHELF_HEIGHT } ?: .13f, SHELF_DP_PER_METER)
-            },
+            settingsCreator = { cardSettings(placement.value?.origin?.bounds) },
             panelSetupWithComposeView = { _, _, entity ->
                 handler.post { logCopyVisibility(entity) }
             },
@@ -394,32 +389,30 @@ internal class SpatialLauncher(
         ComposeViewPanelRegistration(
             R.id.spatial_launcher_shortcut,
             composeViewCreator = { entity, context -> ComposeView(context).apply { setContent {
-                MaterialTheme {
+                MaterialTheme(colorScheme = launcherColors) {
                     val shortcut = shortcuts[entity.id]
                     if (shortcut != null) {
-                        Row(Modifier.fillMaxSize().background(Color(0xFF182B38)),
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                            val app = NativeSessionHost.resolveLauncherApp(shortcut.target)
-                            Button(modifier = Modifier.weight(1f), onClick = {
-                                if (active && live()) NativeSessionHost.openLauncherApp(shortcut.target)?.let {
-                                    android.widget.Toast.makeText(appContext, it, android.widget.Toast.LENGTH_SHORT).show()
-                                }
-                            }) {
-                                LauncherAppIcon(app.source, app.state, app.entry, app.connection)
-                                Column {
-                                    Text(app.entry.label, maxLines = 1)
-                                    Text(app.host, maxLines = 1)
-                                    (app.refusal ?: app.runState()?.label)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                                }
+                        OutlinedCard(onClick = {
+                            if (active && live()) NativeSessionHost.openLauncherApp(shortcut.target)?.let {
+                                android.widget.Toast.makeText(appContext, it, android.widget.Toast.LENGTH_SHORT).show()
                             }
-                            TextButton(onClick = { shortcuts.remove(entity.id)?.entity?.destroy() }) { Text("削除") }
+                        }, modifier = Modifier.fillMaxSize(), colors = CardDefaults.outlinedCardColors(containerColor = shelfCardColor),
+                            border = BorderStroke(1.dp, shelfCardOutline)) {
+                            ShelfAppFace(NativeSessionHost.resolveLauncherApp(shortcut.target), shortcut.showDesktopId,
+                                Modifier.fillMaxSize()) {
+                                TextButton(onClick = { shortcuts.remove(entity.id)?.entity?.destroy() }) { Text("削除") }
+                            }
                         }
                     }
                 }
             } } },
-            settingsCreator = { settings(.42f, .14f) },
+            settingsCreator = { entity -> cardSettings(shortcuts[entity.id]?.bounds) },
         ),
     )
+
+    // A queued registration can still arrive after cancellation or deletion.
+    private fun cardSettings(bounds: Rect?) = settings(bounds?.let { it.width * APP_SHELF_WIDTH } ?: .46f,
+        bounds?.let { it.height * APP_SHELF_HEIGHT } ?: .13f, SHELF_DP_PER_METER)
 
     private fun settings(width: Float, height: Float, dpPerMeter: Float? = null) = UIPanelSettings(
         shape = QuadShapeOptions(width = width, height = height),
@@ -1087,8 +1080,17 @@ internal class SpatialLauncher(
         cancelAppPlacement()
         when (selection) {
             is Placement.Button -> {
-                val entity = Entity.create(listOf(Panel(R.id.spatial_launcher_shortcut), Transform(pose)))
-                shortcuts[entity.id] = Shortcut(entity, selection.target)
+                val bounds = selection.origin.bounds ?: return
+                val entity = Entity.create(listOf(Transform(pose)))
+                shortcuts[entity.id] = Shortcut(entity, selection.target, bounds, selection.origin.showDesktopId)
+                try {
+                    entity.setComponent(Panel(R.id.spatial_launcher_shortcut))
+                } catch (error: RuntimeException) {
+                    shortcuts.remove(entity.id)
+                    entity.destroy()
+                    throw error
+                }
+                InputDebugLog.record { "shortcut_created" }
             }
             is Placement.Window -> {
                 val source = selection.target.source
