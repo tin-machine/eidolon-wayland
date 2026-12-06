@@ -7,6 +7,13 @@ import org.junit.Test
 import kotlin.math.sqrt
 
 class ViewerPanelPlacementTest {
+    @Test fun entireAppHandleIsOutsideTheShelfAndInFrontOfIt() {
+        val shelf = requireNotNull(ViewerPanelPlacement.facing(Vector3(1f, 1.7f, 0f), Vector3(2f, 1.3f, 2f)))
+        val local = shelf.inverse() * appPlacementHandlePose(shelf)
+        assertTrue(local.t.y - PLACEMENT_HANDLE_HEIGHT / 2f > APP_SHELF_HEIGHT / 2f)
+        assertTrue(local.t.z < 0f)
+    }
+
     private fun faces(eye: Vector3, panel: Pose) {
         val delta = panel.t - eye
         val distance = sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z)

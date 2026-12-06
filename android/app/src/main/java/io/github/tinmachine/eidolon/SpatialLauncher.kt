@@ -48,6 +48,7 @@ import com.meta.spatial.toolkit.Controller
 import com.meta.spatial.toolkit.ControllerType
 import com.meta.spatial.runtime.Scene
 import com.meta.spatial.toolkit.DpPerMeterDisplayOptions
+import com.meta.spatial.toolkit.MeshCollision
 import com.meta.spatial.toolkit.Panel
 import com.meta.spatial.toolkit.PanelStyleOptions
 import com.meta.spatial.toolkit.QuadShapeOptions
@@ -58,6 +59,12 @@ import com.meta.spatial.toolkit.Visible
 import com.meta.spatial.toolkit.getAbsoluteTransform
 
 private const val HAND_SOURCE = -1L
+internal const val APP_SHELF_HEIGHT = 1.5f
+internal const val PLACEMENT_HANDLE_HEIGHT = .10f
+
+/** Keep the entire grab surface above the shelf and on its viewer-facing (-Z) side. */
+internal fun appPlacementHandlePose(shelf: Pose) =
+    shelf * Pose(Vector3(0f, (APP_SHELF_HEIGHT + PLACEMENT_HANDLE_HEIGHT) / 2f + .035f, -.06f))
 
 internal enum class LauncherPreset(val title: String) {
     STANDARD("標準"), SUMMON("前方に呼ぶ"), PULL("手元から引き出す"), PINNED("棚を置いておく")
@@ -169,7 +176,7 @@ internal class SpatialLauncher(
             try {
                 val now = SystemClock.elapsedRealtime()
                 if (lastInputFrameMs != 0L && now - lastInputFrameMs > 150L) {
-                    cancelAppPlacement()
+                    // Drop stale grip samples, but keep the selected app available for another grab.
                     cancelResizeHands()
                     resetWrist()
                     handTapGuide.close()
@@ -242,6 +249,7 @@ internal class SpatialLauncher(
                                 }
                             },
                             placeApp = ::beginAppPlacement,
+                            cancelPlacement = if (placement.value != null) ::cancelAppPlacement else null,
                             youtube = youtube,
                             launcherControls = { this@SpatialLauncher.Presets() },
                             openConnectionSettings = { NativeSessionHost.openSettings(SettingsRoute.CONNECTIONS) },
@@ -249,7 +257,7 @@ internal class SpatialLauncher(
                     }
                 } }
             },
-            settingsCreator = { settings(2.4f, 1.5f, 540f) },
+            settingsCreator = { settings(2.4f, APP_SHELF_HEIGHT, 540f) },
             panelSetupWithComposeView = { view, object3d, _ ->
                 val owner = object3d.entity?.id
                 view.post {
@@ -309,15 +317,12 @@ internal class SpatialLauncher(
             composeViewCreator = { _, context -> ComposeView(context).apply { setContent {
                 MaterialTheme {
                     Box(Modifier.fillMaxSize().background(Color(0xFF394B68)), contentAlignment = Alignment.Center) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(placement.value?.let { NativeSessionHost.resolveLauncherApp(it.target).title } ?: "棚を引く",
-                                Modifier.weight(1f, fill = false), color = Color.White, maxLines = 2)
-                            if (placement.value != null) TextButton(onClick = ::cancelAppPlacement) { Text("取消") }
-                        }
+                        Text(placement.value?.let { "取っ手 · " + NativeSessionHost.resolveLauncherApp(it.target).title }
+                            ?: "棚を引く", color = Color.White, maxLines = 2)
                     }
                 }
             } } },
-            settingsCreator = { settings(.22f, .075f) },
+            settingsCreator = { settings(.40f, PLACEMENT_HANDLE_HEIGHT) },
             panelSetupWithComposeView = { _, obj, _ ->
                 val id = obj.entity?.id
                 handler.post {
@@ -774,6 +779,7 @@ internal class SpatialLauncher(
         val canSampleHands = "XR_FB_hand_tracking_aim" in extensions && "XR_EXT_hand_tracking" in extensions
         // With the wrist off, the shelf can still provide a controller placement handle.
         val mode = if (selectedInput == WristInput.OFF && placement.value != null) WristInput.CONTROLLERS else selectedInput
+        val app = placement.value
         val unobstructed = "XR_EXT_hand_tracking_data_source" in extensions
         var handPair = if (canSampleHands && handTap.needsTracking) hands.sample(sdk, unobstructed, contacts = true) else null
         var supportController: Pose? = null
@@ -784,17 +790,16 @@ internal class SpatialLauncher(
             if (source == WristInput.CONTROLLERS) {
                 traceWrist("Eidolon.wrist.controllers") {
                     supportController = controller(menuSide.left)
-                    supportController != null && controller(menuSide.opposite.left) != null
+                    (app != null || supportController != null) && controller(menuSide.opposite.left) != null
                 }
             } else {
                 canSampleHands && sampleHands().let { pair ->
-                    pair.get(menuSide) != null && pair.get(menuSide.opposite)?.aim != null
+                    (app != null || pair.get(menuSide) != null) && pair.get(menuSide.opposite)?.aim != null
                 }
             }
         }
         if (wantsResizeHands() && canSampleHands) resizeHands(sdk, sampleHands())
         if (next != actualInput) {
-            if (handleOrigin != null || handDragOrigin != null) cancelAppPlacement()
             resetWrist()
             actualInput = next
         }
@@ -821,24 +826,8 @@ internal class SpatialLauncher(
         )
         handTapGuide.flushIcons()
         if (handTapOwns) WristInputOwnership.handTailUntil = now + 100L
-        if (next == null) return
-        if (view == null) { resetWrist(); return }
         val handMode = next == WristInput.HANDS
-        val support = if (handMode) checkNotNull(handPair?.get(menuSide)).palm else checkNotNull(supportController)
-        val relativeUp = if (handMode) Vector3(0f, -1f, 0f) else configuredUp() ?: Vector3(0f, 1f, 0f)
-        val trackedPosition = support.t + Vector3(0f, .14f, .025f)
-        val menuPose = Pose(trackedPosition, view.q)
-        val holding = press.held || handleOrigin != null || handDragOrigin != null
-        val shown = !(handMode && handTap.previewing.value) && selectedInput != WristInput.OFF && visibility.update((support.q * relativeUp).y, now, holding)
-        if (shown) {
-            if (!holding || wristPose == null) wristPose = menuPose
-            val pose = checkNotNull(wristPose)
-            val menu = wrist
-            if (menu == null) wrist = Entity.create(listOf(Panel(R.id.spatial_launcher_wrist), Transform(pose)))
-            else menu.setComponent(Transform(pose))
-        } else if (wrist != null) dropWrist(keepAppHandle = true)
-
-        val app = placement.value
+        val support = if (handMode) handPair?.get(menuSide)?.palm else supportController
         if (app is Placement.Window) {
             val latest = NativeSessionHost.launcherUi.value
             if (latest.runtime != app.snapshot.runtime || latest.capture != app.snapshot.capture ||
@@ -847,10 +836,28 @@ internal class SpatialLauncher(
                 cancelAppPlacement()
             }
         }
-        val shelfPose = if (placement.value == null) null else shelf?.let(::getAbsoluteTransform)
+        val shelfHome = if (placement.value != null) shelf?.let { appPlacementHandlePose(getAbsoluteTransform(it)) } else null
+        if (next == null || view == null) {
+            if (next != null) resetWrist()
+            if (shelfHome != null) updateHandle(shelfHome, handMode)
+            return
+        }
+        val relativeUp = if (handMode) Vector3(0f, -1f, 0f) else configuredUp() ?: Vector3(0f, 1f, 0f)
+        val menuPose = support?.let { Pose(it.t + Vector3(0f, .14f, .025f), view.q) }
+        val holding = press.held || handleOrigin != null || handDragOrigin != null
+        val shown = support != null && !(handMode && handTap.previewing.value) && selectedInput != WristInput.OFF &&
+            visibility.update((support.q * relativeUp).y, now, holding)
+        if (shown && menuPose != null) {
+            if (!holding || wristPose == null) wristPose = menuPose
+            val pose = checkNotNull(wristPose)
+            val menu = wrist
+            if (menu == null) wrist = Entity.create(listOf(Panel(R.id.spatial_launcher_wrist), Transform(pose)))
+            else menu.setComponent(Transform(pose))
+        } else if (wrist != null) dropWrist(keepAppHandle = true)
+
         val home = when {
-            shelfPose != null -> shelfPose * Pose(Vector3(.65f, .10f, 0f))
-            shown && preset.value == LauncherPreset.PULL -> menuPose * Pose(Vector3(0f, -.26f, 0f))
+            shelfHome != null -> shelfHome
+            shown && menuPose != null && preset.value == LauncherPreset.PULL -> menuPose * Pose(Vector3(0f, -.26f, 0f))
             else -> null
         }
         if (home != null) updateHandle(home, handMode)
@@ -990,7 +997,7 @@ internal class SpatialLauncher(
         if (!valid(candidate)) { clearPreview(); return }
         val pose = dropPose(candidate) ?: run { clearPreview(); return }
         val entity = preview
-        if (entity == null) preview = Entity.create(listOf(Panel(R.id.spatial_launcher_preview), Transform(pose)))
+        if (entity == null) preview = Entity.create(listOf(Panel(R.id.spatial_launcher_preview, MeshCollision.NoCollision), Transform(pose)))
         else entity.setComponent(Transform(pose))
     }
 
@@ -1025,8 +1032,10 @@ internal class SpatialLauncher(
             return
         }
         cancelAppPlacement()
-        NativeSessionHost.launcherPlacementMessage.value = if (shortcut) "取っ手をつかみ、起動ボタンを置く場所で離してください。"
-            else "取っ手をつかみ、窓を開く場所で離してください。"
+        val hand = side.value.opposite.title + "手"
+        val destination = if (shortcut) "起動ボタンを置く場所" else "窓を開く場所"
+        NativeSessionHost.launcherPlacementMessage.value =
+            "棚の上の取っ手を${hand}で指し、人差し指トリガー（素手は親指と人差し指のピンチ）でつかみ、20 cm 以上動かして${destination}で離してください。"
         placement.value = if (shortcut) Placement.Button(target) else Placement.Window(target, state)
     }
 
