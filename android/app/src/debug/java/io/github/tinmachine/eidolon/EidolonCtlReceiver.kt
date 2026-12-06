@@ -99,7 +99,8 @@ class EidolonCtlReceiver : BroadcastReceiver() {
                         val shelf = NativeSessionHost.shelfState(source)
                         val app = shelf.entries.singleOrNull { it.desktopId == intent.getStringExtra("desktop") && it.available }
                             ?: return@runCatching "not_found"
-                        NativeSessionHost.launchShelfApp(source, shelf, app)
+                        if (NativeSessionHost.openLauncherApp(LauncherTarget.from(source, shelf, app)) != null)
+                            return@runCatching "unavailable"
                     } else if (intent.action?.endsWith("_DISCONNECT") == true) {
                         NativeSessionHost.stopShelfHost(source)
                     } else NativeSessionHost.refreshShelfHost(source)
@@ -110,7 +111,8 @@ class EidolonCtlReceiver : BroadcastReceiver() {
                     val shelf = NativeSessionHost.shelfState(LauncherSource.EIDOLON)
                     val entry = shelf.entries.singleOrNull { it.id == intent.getStringExtra("route") }
                         ?: return@runCatching "not_found"
-                    NativeSessionHost.launchShelfApp(LauncherSource.EIDOLON, shelf, entry)
+                    if (NativeSessionHost.openLauncherApp(LauncherTarget.from(LauncherSource.EIDOLON, shelf, entry)) != null)
+                        return@runCatching "unavailable"
                     "ok"
                 }
                 "${context.packageName}.CTL_SETTINGS_STATE" -> {

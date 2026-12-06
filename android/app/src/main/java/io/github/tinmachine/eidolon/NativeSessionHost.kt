@@ -484,7 +484,7 @@ object NativeSessionHost {
         if (appDialog.value != null) return "起動の確認画面が開いています"
         selected.refusal?.let { reason -> refused(selected, reason); return reason }
         guardAppLaunch(selected.source, selected.state, selected.entry, onShelf) {
-            openResolvedLauncherApp(target, ::resolveLauncherApp) { current ->
+            openResolvedLauncherApp(target, ::resolveLauncherApp, selected.key) { current ->
                 dispatchShelfApp(current.source, current.state, current.entry)
             }?.let { refused(selected, it) }
         }

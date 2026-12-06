@@ -63,9 +63,13 @@ internal fun LauncherTarget.resolve(
 }
 
 /** Re-read the same target on every press, including a retry from a failure dialog. */
-internal fun openResolvedLauncherApp(target: LauncherTarget, resolve: (LauncherTarget) -> ResolvedLauncherApp,
-                                    dispatch: (ResolvedLauncherApp) -> Unit): String? {
+internal fun openResolvedLauncherApp(
+    target: LauncherTarget, resolve: (LauncherTarget) -> ResolvedLauncherApp,
+    expectedKey: String? = null, dispatch: (ResolvedLauncherApp) -> Unit,
+): String? {
     val app = resolve(target)
-    if (app.refusal == null) dispatch(app)
-    return app.refusal
+    app.refusal?.let { return it }
+    if (expectedKey != null && app.key != expectedKey) return "${app.host} の起動対象が変更されています"
+    dispatch(app)
+    return null
 }

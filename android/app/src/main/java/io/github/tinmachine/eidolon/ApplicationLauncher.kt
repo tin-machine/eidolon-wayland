@@ -74,10 +74,7 @@ internal fun launchUnavailableReason(code: String?): String? = when (code) {
 
 /** The visible snapshot's immutable identity travels with the click, including across delayed UI dispatch. */
 private fun launch(state: LauncherUi, id: String) {
-    if (state.systemd) state.entries.firstOrNull { it.id == id }?.let {
-        NativeSessionHost.openLauncherApp(LauncherTarget.from(LauncherSource.UBUNTU, state, it))
-    }
-    else if (state.v3) NativeSessionHost.launchRegistered(state.runtime, state.capture, state.session, state.revision, id)
+    if (state.v3) NativeSessionHost.launchRegistered(state.runtime, state.capture, state.session, state.revision, id)
     else NativeSessionHost.launchRegistered(state.session, state.revision, id)
 }
 
@@ -97,10 +94,12 @@ fun LauncherStrip(open: () -> Unit = NativeSessionHost::showLauncher) {
                 state.canStop -> NativeSessionHost.disconnect()
             }}) {Text(when {state.canRecover -> "前回の回収";state.canInspect -> "アプリを確認";state.canConnect -> "Linuxへ接続";else -> "停止・切断"})}
         for(entry in state.entries.filter {it.id!="terminal"}.take(2)) {
+            val source = if (state.linux) LauncherSource.UBUNTU else LauncherSource.TERMUX
+            val target = LauncherTarget.from(source, state, entry)
             Button(modifier=Modifier.weight(1f),enabled=state.connected && entry.available && !state.busy && !NativeSessionHost.terminalBusy.value,
                 onClick={
-                    val source = if (state.linux) LauncherSource.UBUNTU else LauncherSource.TERMUX
-                    NativeSessionHost.guardAppLaunch(source, state, entry) { launch(state, entry.id) }
+                    if (state.systemd) NativeSessionHost.openLauncherApp(target)
+                    else NativeSessionHost.guardAppLaunch(source, state, entry) { launch(state, entry.id) }
                 },
                 colors=ButtonDefaults.buttonColors(containerColor=Color(0xFFD6C6FF),contentColor=Color(0xFF28203D))) {
                 Text("${launcherIcon(entry.icon)} ${entry.label}",maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)

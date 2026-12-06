@@ -82,6 +82,16 @@ class LauncherAppTest {
         assertNotNull(target.at(state.copy(path = "other.toml"), binding = "pair-a").refusal)
     }
 
+    @Test fun delayedRetryKeepsOriginalTermuxFileForLegacyHandAssignment() {
+        val source = LauncherSource.TERMUX
+        val entry = firefox.copy(id = "custom-script", desktopId = null)
+        val target = HandTapAssignment(source, source.profile, entry.id, false, entry.label, entry.icon, source.title).target
+        val original = catalog.copy(entries = listOf(entry), path = "original.toml")
+        val key = target.at(original).key
+        val changed = original.copy(path = "other.toml")
+        assertNotNull(openResolvedLauncherApp(target, { it.at(changed) }, key) { fail("changed catalog") })
+    }
+
     @Test fun builtInRouteWorksWithNoRemoteAndFullAppCapacity() {
         val source = LauncherSource.EIDOLON
         val entry = SettingsRoute.HAND_TAP.entry()
