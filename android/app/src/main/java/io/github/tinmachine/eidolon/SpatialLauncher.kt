@@ -1090,7 +1090,8 @@ internal class SpatialLauncher(
     private fun resetWrist() {
         actualInput = null
         visibility.reset()
-        dropWrist()
+        // Reacquiring an input source must not replace the panel under a stationary pointer.
+        dropWrist(keepAppHandle = handleOrigin == null && handDragOrigin == null)
         handNeutral = false
         handPinching = false
     }
