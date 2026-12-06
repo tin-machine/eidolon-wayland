@@ -46,12 +46,12 @@ internal fun LauncherTarget.resolve(
     val host = if (sameHost) hostName ?: hostLabel else hostLabel
     val reason = when {
         !sameHost -> "$host 未接続"
-        !sameCatalog -> "$host の登録ファイルが変更されています"
         state.recoveryWait != null -> state.recoveryWait
         current != null && !current.linux && current != LauncherSource.TERMUX && current != LauncherSource.EIDOLON ->
             launchUnavailableReason(entry.error) ?: state.message
         state.menuRefreshFailed -> "$host のアプリ一覧を確認できません"
         !state.connected -> "$host 未接続"
+        !sameCatalog -> "$host の登録ファイルが変更されています"
         state.menuRefreshing -> "$host のアプリ一覧を更新しています"
         live == null && !state.catalogComplete -> "$host のアプリ一覧を確認できません"
         live == null -> "$host で対象のアプリが見つかりません"

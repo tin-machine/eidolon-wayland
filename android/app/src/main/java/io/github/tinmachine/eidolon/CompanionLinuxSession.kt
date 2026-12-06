@@ -190,7 +190,7 @@ internal class CompanionLinuxSession(
                             "linux_desktop_v3_inspect" -> "追加アプリ一覧の取得を開始できませんでした。"
                             "linux_desktop_v3_launch", UbuntuSystemdLauncher.Launch -> "追加アプリの起動を受け付けられませんでした。"
                             else -> "追加アプリの回収を確認できませんでした。"
-                        })
+                        }, catalogFailed = queued.type == "linux_desktop_v3_inspect")
                     }
                 }
             }
@@ -382,7 +382,7 @@ internal class CompanionLinuxSession(
             val fixed = catalog["desktop_v3"] ?: return null
             LinuxDesktopV3Catalog.decode(runtime, session, capture, LinuxStorageJson.canonical(fixed),
                 catalog["desktop_v3_installed"] as List<*>?, catalog["desktop_v3_editor_available"] == true)
-        }.getOrElse { fail(); null }
+        }.getOrElse { fail(catalogFailed = true); null }
     }
 
     private fun launch(runtime: Long, session: String) {
@@ -403,11 +403,13 @@ internal class CompanionLinuxSession(
         }
     }
 
-    private fun fail(reason: String = "追加アプリの起動または回収を確認できません。") {
+    private fun fail(reason: String = "追加アプリの起動または回収を確認できません。",
+                     catalogFailed: Boolean = shelf.menuRefreshing || shelf.menuRefreshFailed) {
         if (!stopping) message = reason
         if (pending && !wasRunning && !stopping && snapshot?.optJSONObject("transport")?.optBoolean("desktop_pending") != true)
             attempt?.let { failures.record(it, AppFailure(reason, "$hostLabel · 追加アプリの起動要求")) }
-        if (browsing) shelf = shelf.copy(busy = false, firstFailure = "NOT_READY", message = reason, menuRefreshFailed = true)
+        if (browsing) shelf = shelf.copy(busy = false, connected = false, firstFailure = "NOT_READY", message = reason,
+            menuRefreshing = false, menuRefreshFailed = catalogFailed)
         pending = false
         stop()
     }
