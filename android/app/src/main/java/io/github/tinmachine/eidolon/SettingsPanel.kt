@@ -124,6 +124,7 @@ internal fun SettingsSection(
             InputShortcutSettings()
         }
         SettingsRoute.LAYOUT -> {
+            WindowDragControls()
             WorkingSetControls()
             val summon = NativeSessionHost.summonPreferences.value
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp), verticalAlignment=Alignment.CenterVertically) {
@@ -256,4 +257,20 @@ internal fun SettingsSection(
         }
         SettingsRoute.TOP, SettingsRoute.HAND_TAP -> error("No inline controls for ${section.id}")
     }
+}
+
+@Composable
+private fun WindowDragControls() {
+    val gain by WindowDragSettings.multiplier.collectAsState()
+    Text("ウィンドウ・起動ボタンの前後移動倍率", style = MaterialTheme.typography.titleMedium)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedButton(enabled = gain > WindowDragSettings.range.first,
+            onClick = { WindowDragSettings.setMultiplier(gain - 1) }) { Text("−1 倍") }
+        Text("${gain} 倍")
+        OutlinedButton(enabled = gain < WindowDragSettings.range.last,
+            onClick = { WindowDragSettings.setMultiplier(gain + 1) }) { Text("＋1 倍") }
+        TextButton(enabled = gain != WindowDragSettings.DEFAULT,
+            onClick = { WindowDragSettings.setMultiplier(WindowDragSettings.DEFAULT) }) { Text("初期値に戻す") }
+    }
+    Text("手を前後に 10 cm 動かすと、窓や起動ボタンが約 ${gain * 10} cm 動きます。")
 }

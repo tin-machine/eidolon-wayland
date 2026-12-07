@@ -59,7 +59,8 @@ class MainActivity : AppSystemActivity() {
         val entity = obj.entity ?: return
         fixedPanelGrips.remove(id)?.close()
         val grip = PanelGrip(entity, { runCatching { scene.getViewerPose().t }.getOrNull() },
-            { ownsScene() && resumed && observedXr == "FOCUSED" && fixedPanelGrips[id]?.obj === obj })
+            { ownsScene() && resumed && observedXr == "FOCUSED" && fixedPanelGrips[id]?.obj === obj },
+            depthScale = if (id == R.id.settings_panel) ViewerPanelPlacement.DepthScale.WINDOW else ViewerPanelPlacement.DepthScale.CONTROLS)
         fixedPanelGrips[id] = GripBinding(obj, grip)
     }
     private var panel: Entity? = null
@@ -255,6 +256,7 @@ class MainActivity : AppSystemActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         InputDebugLog.initialize(applicationContext)
+        WindowDragSettings.initialize(applicationContext)
         themePickerToken = savedInstanceState?.getString("theme_picker_token")
         Log.i(TAG, "activity_created version=${BuildConfig.VERSION_CODE} api=${Build.VERSION.SDK_INT}")
         val native = NativeBridge.status
