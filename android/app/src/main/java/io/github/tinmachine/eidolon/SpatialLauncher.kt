@@ -966,7 +966,7 @@ internal class SpatialLauncher(
             if (lastHandleSample != sample) InputDebugLog.record { sample }
             lastHandleSample = sample
         } else lastHandleSample = null
-        val frame = if (view != null) handleDrag.sample(home, view.t, available, aimed) else {
+        val frame = if (view != null) handleDrag.sample(home, view.t, available, aimed, placingShortcut = placement.value is Placement.Button) else {
             handleDrag.reset()
             LauncherHandleDrag.Frame(HandleFeedback.IDLE, home)
         }
@@ -1062,9 +1062,10 @@ internal class SpatialLauncher(
         }
         clearHandle()
         val hand = side.value.opposite.title + "手"
-        val destination = if (shortcut) "起動ボタンを置く場所" else "窓を開く場所"
+        val dropHint = if (shortcut) "カードが 20 cm 以上動いて緑色になったら、置きたい場所で離してください。"
+            else "20 cm 以上動かして窓を開く場所で離してください。"
         NativeSessionHost.launcherPlacementMessage.value =
-            "手前に浮いたアプリカードを${hand}のトリガーかグリップ（素手はピンチ）でつかみ、20 cm 以上動かして${destination}で離してください。"
+            "手前に浮いたアプリカードを${hand}のトリガーかグリップ（素手はピンチ）でつかみ、$dropHint"
         InputDebugLog.record { "placement_selected kind=${if (shortcut) "button" else "window"} side=${side.value.opposite} mode=${input.value}" }
         placement.value = if (shortcut) Placement.Button(target, origin) else Placement.Window(target, origin, state)
     }

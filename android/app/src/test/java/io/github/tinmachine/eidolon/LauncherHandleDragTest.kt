@@ -10,7 +10,7 @@ class LauncherHandleDragTest {
     private val home = Pose(Vector3(0f, 0f, 1f))
     private val drag = LauncherHandleDrag()
     private fun sample(mask: Int, x: Float = 0f, z: Float = 0f, hit: Boolean = true, source: Long = 7) =
-        drag.sample(home, eye, LauncherHandleDrag.Pointer(source, Pose(Vector3(x, 0f, z)), mask), hit)
+        drag.sample(home, eye, LauncherHandleDrag.Pointer(source, Pose(Vector3(x, 0f, z)), mask), hit, placingShortcut = false)
 
     @Test fun bothControllerButtonsAndPinchMoveTheLabelAndCommitExactlyThePreviewPose() {
         for (button in listOf(1, 2, 4)) {
@@ -38,9 +38,35 @@ class LauncherHandleDragTest {
         assertEquals(HandleFeedback.OUT_OF_RANGE, sample(1, z = 1f).feedback)
         assertNull(sample(0, z = 1f).drop)
         sample(1)
-        assertNull(drag.sample(home, eye, null, false).drop)
+        assertNull(drag.sample(home, eye, null, false, placingShortcut = false).drop)
         assertNull(sample(1, x = 1f).drop)
         assertNull(drag.owner)
+    }
+
+    @Test fun shortcutUsesWindowDepthAndTestsTheDisplayedCardTravelOnRelease() {
+        val start = Pose(Vector3(0f, 0f, 2f))
+        fun at(button: Int, z: Float, x: Float = 0f) = drag.sample(start, eye,
+            LauncherHandleDrag.Pointer(7, Pose(Vector3(x, 0f, z)), button), aimed = z == 0f, placingShortcut = true)
+
+        for (direction in listOf(-1f, 1f)) {
+            at(0, 0f)
+            at(1, 0f)
+            val small = at(1, direction * .01f)
+            assertEquals(HandleFeedback.HELD, small.feedback)
+            assertEquals(2f + direction * .1f, small.pose.t.z, .0001f)
+            assertEquals(HandleFeedback.READY, at(1, direction * .021f).feedback)
+            val moved = at(1, direction * .1f, x = .05f)
+            assertEquals(2f + direction, moved.pose.t.z, .0001f)
+            assertEquals(.05f, moved.pose.t.x, .0001f)
+            val drop = requireNotNull(at(0, direction * .1f, x = .05f).drop)
+            assertEquals(0f, drop.t.distanceTo(moved.pose.t), .0001f)
+        }
+        for (outside in listOf(-.15f, .21f)) {
+            at(0, 0f)
+            at(1, 0f)
+            assertEquals(HandleFeedback.OUT_OF_RANGE, at(1, outside).feedback)
+            assertNull(at(0, outside).drop)
+        }
     }
 
     @Test fun pressingElsewhereThenEnteringHandleCannotStartADragOrTransferIt() {
