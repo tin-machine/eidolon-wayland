@@ -41,15 +41,15 @@ internal class TwoHandWindowResize {
     val target: InputWindowKey? get() = window?.key
     fun holds(source: Source): Boolean = source in rays
 
-    fun press(source: Source, ray: Ray, hit: Window): Change.Preview? {
+    fun press(source: Source, ray: Ray, hit: Window, capturedByGrip: Boolean = false): Change.Preview? {
         if (source.id <= 0 || rays.size == 2 || rays.keys.any { it.side == source.side || it.input != source.input }) {
             return null
         }
         val captured = window ?: hit
         if (captured.key != hit.key || !captured.size.valid()) return null
         val point = intersect(captured.pose, ray) ?: return null
-        if (abs(point.x) > captured.size.physical.width / 2 ||
-            abs(point.y) > captured.size.physical.height / 2) return null
+        if (!capturedByGrip && (abs(point.x) > captured.size.physical.width / 2 ||
+            abs(point.y) > captured.size.physical.height / 2)) return null
         if (rays.isEmpty()) {
             window = captured
             rays[source] = ray

@@ -23,6 +23,40 @@ class WindowMotionTest {
         assertEquals(.5,c.preview(owner,WindowMotionPose.at(.2,1.0,.2),3)!!.p[2],.00001)
         assertTrue(c.initial.near(c.preview(owner,WindowMotionPose.at(.2,1.0,.3),4)!!))
     }
+    @Test fun tiltedGripEasesIntoFacingWithoutScalingTheRotationByTheDepthGain() {
+        val eye = Vector3(0f, 1f, 0f)
+        val sideways = WindowMotionPose.at(y = 1.0, z = 2.0).copy(q = listOf(0.0, sqrt(.5), 0.0, sqrt(.5)))
+        val hand = WindowMotionPose.at(y = 1.0)
+        val grab = WindowMoveCapture(owner, hand, sideways, 0, eye, easeGrabFacing = true)
+        assertTrue(sideways.near(grab.preview(owner, hand, 1, Vector3(.1f, 1f, 0f))!!))
+        val jitter = grab.preview(owner, WindowMotionPose.at(y = 1.0, z = -.002), 2)!!
+        assertEquals(sideways.q, jitter.q)
+
+        val halfway = grab.preview(owner, WindowMotionPose.at(y = 1.0, z = -.0215), 3)!!
+        assertEquals(1.785, halfway.p[2], .00001)
+        assertEquals(kotlin.math.sin(Math.PI / 8), halfway.q[1], .00001)
+        val back = grab.preview(owner, hand, 4)!!
+        assertTrue(halfway.copy(p = sideways.p).near(back))
+
+        val movedEye = Vector3(.3f, 1.2f, 0f)
+        val pulled = grab.preview(owner, WindowMotionPose.at(y = 1.0, z = -.05), 5, movedEye)!!
+        val facing = ViewerPanelPlacement.facing(movedEye, Vector3(0f, 1f, 1.5f))!!
+        assertTrue(WindowMotionPose.fromSdk(facing)!!.near(pulled))
+        assertTrue(WindowMotionPose.at(y = 1.0, z = 2.0).near(grab.preview(owner, hand, 6, eye)!!))
+    }
+
+    @Test fun releasingMidTurnKeepsThePreviewAngleThroughCommit() {
+        val eye = Vector3(0f, 1f, 0f)
+        val tilted = WindowMotionPose.at(y = 1.0, z = 2.0).copy(q = listOf(sqrt(.5), 0.0, 0.0, sqrt(.5)))
+        val grab = WindowMoveCapture(owner, WindowMotionPose.at(), tilted, 0, eye, easeGrabFacing = true)
+        val last = grab.preview(owner, WindowMotionPose.at(x = .02), 1)!!
+        assertFalse(last.near(tilted.copy(p = last.p)))
+        assertTrue(grab.release(owner, 2))
+        assertNull(grab.preview(owner, WindowMotionPose.at(x = .5), 3, Vector3(1f, 2f, 0f)))
+        assertTrue(grab.submitted("12", 4))
+        assertTrue(grab.observe(owner, 5, "ACCEPTED", "12", last, true))
+        assertEquals(last, grab.pose)
+    }
     @Test fun rotationMovesTheWholeWindowAboutTheCapturedSourceOffset() {
         // The displacement from the rotation is perpendicular to the captured depth axis.
         val c=WindowMoveCapture(owner,WindowMotionPose.at(),WindowMotionPose.at(0.0,1.0,2.0),0,Vector3(-2f,1f,0f))

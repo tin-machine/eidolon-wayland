@@ -492,6 +492,30 @@ impl Session {
         }
         Ok(())
     }
+    pub fn foot_scroll(
+        &mut self,
+        window: WindowId,
+        focus_token: eidolon_model::ids::CommandSeq,
+        backward: bool,
+    ) -> Result<(), &'static str> {
+        if self.closing
+            || !self.owns_window(window)
+            || !self.report.windows.iter().any(|row| {
+                row.window == window
+                    && row
+                        .app_id
+                        .as_deref()
+                        .is_some_and(|id| matches!(id.trim(), "foot" | "foot.desktop"))
+            })
+        {
+            return Err("STALE");
+        }
+        self.protocol
+            .as_mut()
+            .ok_or("NOT_READY")?
+            .foot_scroll(window, focus_token, backward)
+    }
+
     pub fn set_ime_backend(&mut self, enabled: bool) -> Result<(), &'static str> {
         if self.closing {
             return Err("STALE");

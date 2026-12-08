@@ -82,6 +82,10 @@ class SpatialPanelAdapter internal constructor(
     private var resizeCurrentKey: InputWindowKey? = null
     private data class ResizeGrip(val source: TwoHandWindowResize.Source, val entity: Entity, val button: Int)
     private val resizeGrips = mutableListOf<ResizeGrip>()
+    private data class GrabHand(val source: TwoHandWindowResize.Source, var aim: Pose)
+    private data class WindowGrab(val binding: Binding, val move: WindowMoveController, val first: GrabHand,
+                                  var second: GrabHand? = null)
+    private var windowGrab: WindowGrab? = null
     private val neutralResizeHands = mutableSetOf<TwoHandWindowResize.Side>()
     private data class ResizeSelection(val key: InputWindowKey, val revision: Long, val deadline: Long)
     private var resizeSelection: ResizeSelection? = null
@@ -542,6 +546,7 @@ class SpatialPanelAdapter internal constructor(
         }
     }
     private fun beginRetirement(current: Binding) {
+        if (windowGrab?.binding === current) cancelWindowGrab()
         if (resizeBinding === current || current.role == "windows" && resizeSelection?.key == current.resizeKey()) {
             if (resizeCommit == null) endTwoHandResize("target_retired")
             else clearResizeFrame()
@@ -614,8 +619,8 @@ class SpatialPanelAdapter internal constructor(
     }
 
     internal fun resizeGesture(key: InputWindowKey, source: TwoHandWindowResize.Source, action: String,
-                               ray: TwoHandWindowResize.Ray?, localRay: Boolean): String {
-        val outcome = applyResizeGesture(key, source, action, ray, localRay)
+                               ray: TwoHandWindowResize.Ray?, localRay: Boolean, capturedByGrip: Boolean = false): String {
+        val outcome = applyResizeGesture(key, source, action, ray, localRay, capturedByGrip)
         if (action != "status" && action != "move") {
             val binding = bindings.values.firstOrNull { it.role == "windows" && it.resizeKey() == key }
             resizeTrace("resize_$action", binding, source, details = JSONObject().put("outcome", outcome))
@@ -624,7 +629,7 @@ class SpatialPanelAdapter internal constructor(
     }
 
     private fun applyResizeGesture(key: InputWindowKey, source: TwoHandWindowResize.Source, action: String,
-                               ray: TwoHandWindowResize.Ray?, localRay: Boolean): String {
+                               ray: TwoHandWindowResize.Ray?, localRay: Boolean, capturedByGrip: Boolean): String {
         check(Looper.myLooper() == Looper.getMainLooper())
         if (action == "status") {
             return if (resizeInitialKey == null || key == resizeInitialKey || key == resizeCurrentKey) resizeStatus else "stale"
@@ -650,7 +655,7 @@ class SpatialPanelAdapter internal constructor(
                 val window = TwoHandWindowResize.Window(key, pose,
                     TwoHandWindowResize.Size(logical.getInt("width"), logical.getInt("height"), size),
                     TwoHandWindowResize.Limit(limit.getInt("width"), limit.getInt("height")))
-                val press = twoHandResize.press(source, resizeRay(ray ?: return "invalid", pose, localRay), window)
+                val press = twoHandResize.press(source, resizeRay(ray ?: return "invalid", pose, localRay), window, capturedByGrip)
                 if (!twoHandResize.holds(source)) {
                     resizeTrace("resize_press_rejected", binding, source, "grab_not_accepted")
                     return "invalid"
@@ -720,15 +725,13 @@ class SpatialPanelAdapter internal constructor(
                 if (sample == null) "tracking_unavailable" else "grip_released")
             return
         }
-        val ray = sample.second
-        val status = resizeGesture(binding.resizeKey(), grip.source, "press", ray, localRay = false)
-        if (status != "armed" && status != "preview") return
+        if (!pressWindowGrip(binding, grip.source, sample.second)) return
         resizeGrips += grip
         if (resizeGrips.size == 1) ui.post(resizeGripFrame)
     }
 
     @OptIn(SpatialSDKExperimentalAPI::class)
-    private fun sampleResizeGrip(sdkScene: Scene, grip: ResizeGrip): Pair<Controller, TwoHandWindowResize.Ray>? {
+    private fun sampleResizeGrip(sdkScene: Scene, grip: ResizeGrip): Pair<Controller, Pose>? {
         val controller = runCatching { grip.entity.getComponent<Controller>() }.getOrNull()
         if (controller?.isActive != true || controller.type != ControllerType.CONTROLLER) return null
         val tracked = runCatching {
@@ -736,11 +739,95 @@ class SpatialPanelAdapter internal constructor(
         }.getOrNull() ?: return null
         if (tracked.flags and ControllerPose.TrackedBits != ControllerPose.TrackedBits) return null
         val aim = runCatching { getAbsoluteTransform(grip.entity) }.getOrNull() ?: return null
-        return controller to resizeAim(aim)
+        return controller to aim
     }
 
     private fun resizeAim(pose: Pose): TwoHandWindowResize.Ray =
         TwoHandWindowResize.Ray(pose.t, pose * Vector3(0f, 0f, 1f) - pose.t)
+
+    private fun pressWindowGrip(binding: Binding, source: TwoHandWindowResize.Source, aim: Pose): Boolean {
+        val grab = windowGrab
+        if (grab != null) {
+            if (grab.binding !== binding || grab.second != null || grab.first.source.side == source.side ||
+                grab.first.source.input != source.input || grab.move.phase != WindowMoveCapture.Phase.DRAGGING) return false
+            grab.second = GrabHand(source, aim)
+            grab.move.releaseGrab(grab.first.aim)
+            wake()
+            return true
+        }
+        if (resizeSelection != null || resizeBinding != null) {
+            return resizeGesture(binding.resizeKey(), source, "press", resizeAim(aim), localRay = false) in setOf("armed", "preview")
+        }
+        if (!liveSummonBinding(binding) || binding.group != WindowGroupPresentation.Unowned ||
+            binding.input?.hasPressedButtons() != false) return false
+        val move = binding.move ?: return false
+        if (!move.beginGrab(-source.id, aim)) return false
+        windowGrab = WindowGrab(binding, move, GrabHand(source, aim))
+        event("window_grab_started", binding.entity.id)
+        wake()
+        return true
+    }
+
+    private fun cancelWindowGrab() {
+        val grab = windowGrab ?: return
+        windowGrab = null
+        grab.move.sampleGrab(null)
+        resizeGrips.clear()
+        wake()
+    }
+
+    private fun sampleWindowGrip(source: TwoHandWindowResize.Source, aim: Pose?, down: Boolean) {
+        val grab = windowGrab
+        if (grab != null) {
+            val side = when (source) {
+                grab.first.source -> grab.first
+                grab.second?.source -> grab.second
+                else -> null
+            } ?: return
+            if (aim == null) {
+                cancelWindowGrab()
+                return
+            }
+            if (!down) {
+                if (grab.second == null) grab.move.releaseGrab(aim)
+                windowGrab = null
+                resizeGrips.clear()
+                wake()
+                return
+            }
+            side.aim = aim
+            if (grab.second == null) grab.move.sampleGrab(aim)
+            return
+        }
+        val binding = resizeBinding ?: return
+        if (!twoHandResize.holds(source)) return
+        val action = when {
+            aim == null -> "lost"
+            !down -> "release"
+            else -> "move"
+        }
+        resizeGesture(binding.resizeKey(), source, action, aim?.let(::resizeAim), localRay = false)
+        if (action == "release") resizeGrips.clear()
+    }
+
+    private fun continueWindowGrab() {
+        val grab = windowGrab ?: return
+        if (grab.move.phase != null) return
+        windowGrab = null
+        val second = grab.second
+        if (second == null || !grab.move.grabAccepted()) {
+            resizeGrips.clear()
+            return
+        }
+        val key = grab.binding.resizeKey()
+        val first = resizeGesture(key, grab.first.source, "press", resizeAim(grab.first.aim),
+            localRay = false, capturedByGrip = true)
+        val paired = first == "armed" &&
+            resizeGesture(key, second.source, "press", resizeAim(second.aim),
+                localRay = false, capturedByGrip = true) == "preview"
+        if (paired) event("window_grab_resizing", grab.binding.entity.id)
+        else endTwoHandResize("cancelled", "grab_handoff")
+    }
 
     internal fun wantsResizeHands(): Boolean = bindings.values.any {
         it.role == "windows" && it.attached && it.groupVisible && !it.retire && !it.destroy
@@ -763,19 +850,15 @@ class SpatialPanelAdapter internal constructor(
                     .put("gripping", sample.grip).put("primary_pinch", sample.pinch))
             }
         }
-        val lost = tracked.keys.firstOrNull { twoHandResize.holds(it) && tracked[it]?.aim == null }
-        if (lost != null) {
-            resizeBinding?.let { resizeGesture(it.resizeKey(), lost, "lost", null, localRay = false) }
+        for ((source, hand) in tracked.entries.sortedBy { it.value?.aim != null }) {
+            sampleWindowGrip(source, hand?.aim, hand?.gripping == true)
         }
+        continueWindowGrab()
         for ((source, hand) in tracked) {
             val aim = hand?.aim
             if (hand == null || aim == null) {
                 neutralResizeHands.remove(source.side)
                 continue
-            }
-            val ray = resizeAim(aim)
-            if (twoHandResize.holds(source)) {
-                resizeBinding?.let { resizeGesture(it.resizeKey(), source, "move", ray, localRay = false) }
             }
             if (!hand.gripping) {
                 neutralResizeHands.add(source.side)
@@ -788,19 +871,16 @@ class SpatialPanelAdapter internal constructor(
             }
             val hit = sdkScene.lineSegmentIntersect(aim.t, aim * Vector3(0f, 0f, 8f))?.entity?.id
             val binding = hit?.let { entity -> bindings.values.singleOrNull {
-                it.entity.id == entity && it.role == "windows" && canUseSdk(it)
+                it.hitsWindow(entity) && liveSummonBinding(it)
             } }
             resizeTrace("resize_hand_ray", binding, source, if (hit == null) "ray_miss" else if (binding == null) "hit_other_surface" else "window_hit")
             if (binding == null) continue
-            resizeGesture(binding.resizeKey(), source, "press", ray, localRay = false)
-        }
-        val released = tracked.keys.firstOrNull { twoHandResize.holds(it) && tracked[it]?.gripping == false }
-        if (released != null) {
-            resizeBinding?.let { resizeGesture(it.resizeKey(), released, "release", null, localRay = false) }
+            pressWindowGrip(binding, source, aim)
         }
     }
 
     internal fun cancelPhysicalResize() {
+        cancelWindowGrab()
         neutralResizeHands.clear()
         if (resizeHandStates.isNotEmpty()) {
             resizeTrace("resize_hand_sampling_stopped")
@@ -814,27 +894,17 @@ class SpatialPanelAdapter internal constructor(
 
     private val resizeGripFrame = object : Runnable {
         override fun run() {
-            val binding = resizeBinding ?: return
+            val binding = windowGrab?.binding ?: resizeBinding ?: return
             if (!canUseSdk(binding) || NativeSessionHost.isLayoutEditing() || !binding.groupVisible) {
+                cancelWindowGrab()
                 endTwoHandResize("cancelled", "target_unavailable")
                 return
             }
-            val samples = resizeGrips.toList().map { grip -> grip to sampleResizeGrip(binding.sdkScene, grip) }
-            val lost = samples.firstOrNull { (_, sample) -> sample == null }
-            if (lost != null) {
-                resizeGesture(binding.resizeKey(), lost.first.source, "lost", null, localRay = false)
-                return
+            val samples = resizeGrips.map { grip -> grip to sampleResizeGrip(binding.sdkScene, grip) }
+            for ((grip, sample) in samples.sortedBy { it.second != null }) {
+                sampleWindowGrip(grip.source, sample?.second, sample?.first?.isDown(grip.button) == true)
             }
-            for ((grip, sample) in samples) {
-                val (_, ray) = checkNotNull(sample)
-                if (!twoHandResize.holds(grip.source)) return
-                resizeGesture(binding.resizeKey(), grip.source, "move", ray, localRay = false)
-            }
-            val released = samples.firstOrNull { (grip, sample) -> !checkNotNull(sample).first.isDown(grip.button) }
-            if (released != null && twoHandResize.holds(released.first.source)) {
-                resizeGesture(binding.resizeKey(), released.first.source, "release", null, localRay = false)
-                resizeGrips.clear()
-            }
+            continueWindowGrab()
             if (resizeGrips.isNotEmpty()) ui.postDelayed(this, 16L)
         }
     }
@@ -1003,8 +1073,8 @@ class SpatialPanelAdapter internal constructor(
                 resizeGrip = { source, button -> beginResizeGrip(current, source, button) },
                 resizeTrackingLost = { source ->
                     val hold = resizeGrips.singleOrNull { it.entity.id == source.id }
-                    if (resizeBinding === current && hold != null)
-                        resizeGesture(current.resizeKey(), hold.source, "lost", null, localRay = false)
+                    if (hold != null && (resizeBinding === current || windowGrab?.binding === current))
+                        sampleWindowGrip(hold.source, null, false)
                 },
             ) { source,changed,state ->
                 if(current.editing && !current.retire && bindings[current.allocation]===current) {
@@ -1491,6 +1561,40 @@ class SpatialPanelAdapter internal constructor(
         binding.role == "windows" && !binding.retire && !binding.destroy && !binding.hidden &&
             !binding.anchorDeferred && binding.groupVisible && binding.attached && canUseSdk(binding)
 
+    private fun Binding.hitsWindow(id: Long): Boolean = entity.id == id || controls?.hasHitEntity(id) == true
+
+    internal fun shortcutsBusy(): Boolean =
+        closed || windowGrab != null || resizeBinding != null || summonOperation != null ||
+            bindings.values.any { it.move?.blocksPose() == true || it.input?.hasPressedButtons() == true }
+
+    internal fun shortcutTarget(aim: Pose): NativeSessionHost.InputTarget? {
+        val sdk = runtimeScene ?: return null
+        val entity = sdk.lineSegmentIntersect(aim.t, aim * Vector3(0f, 0f, 8f))?.entity?.id ?: return null
+        val target = bindings.values.singleOrNull { it.hitsWindow(entity) && liveSummonBinding(it) } ?: return null
+        return NativeSessionHost.inputTarget(target.key.toString(), target.handle)
+    }
+
+    internal fun shortcutFocusWindow(focus: NativeSessionHost.ShortcutFocus?, next: Boolean): Boolean {
+        val windows = bindings.values.filter(::liveSummonBinding)
+            .mapNotNull { NativeSessionHost.inputTarget(it.key.toString(), it.handle) }
+            .sortedWith(compareBy({ it.runtime }, { it.identity }))
+        if (windows.isEmpty()) return false
+        val current = windows.indexOf(focus?.target)
+        val index = if (current == -1) {
+            if (next) 0 else windows.lastIndex
+        } else Math.floorMod(current + if (next) 1 else -1, windows.size)
+        val target = windows[index]
+        return target != focus?.target && NativeSessionHost.focusShortcutWindow(target, focus)
+    }
+
+    internal fun shortcutSummon(target: NativeSessionHost.InputTarget?, returning: Boolean): String {
+        val intent = NativeSessionHost.summonInputIntent(preserveFocus = true) ?: return "操作中"
+        val action = if (returning) SummonChord.Action.Return else
+            SummonChord.Action.Summon(captureSummon(target ?: return "窓を指してください", intent))
+        dispatchSummon(action, intent, preserveFocus = true)
+        return "配置変更要求"
+    }
+
     private fun summonBinding(input: NativeSessionHost.InputTarget): Binding? {
         val key = JSONObject(input.target)
         return bindings.values.singleOrNull { it.handle == input.runtime && sameKey(it.key, key) && liveSummonBinding(it) }
@@ -1582,8 +1686,9 @@ class SpatialPanelAdapter internal constructor(
         action: SummonChord.Action<SummonTarget>,
         intent: Long,
         completed: ((String) -> Unit)? = null,
+        preserveFocus: Boolean = false,
     ) {
-        if (closed || NativeSessionHost.summonInputIntent() != intent) {
+        if (closed || NativeSessionHost.summonInputIntent(preserveFocus) != intent) {
             completed?.invoke("not_ready")
             return
         }
@@ -1619,10 +1724,10 @@ class SpatialPanelAdapter internal constructor(
             return
         }
         if (previous != null) {
-            startSummon(previous.input, previous.group, returning = true, next = next, completed = completed)
+            startSummon(previous.input, previous.group, returning = true, next = next, completed = completed, preserveFocus = preserveFocus)
                 ?.let { reportSummonResult(it, completed) }
         } else if (next != null) {
-            startSummon(next.input, next.group, returning = false, completed = completed)
+            startSummon(next.input, next.group, returning = false, completed = completed, preserveFocus = preserveFocus)
                 ?.let { reportSummonResult(it, completed) }
         } else {
             completed?.invoke("nothing_to_return")
@@ -1635,8 +1740,15 @@ class SpatialPanelAdapter internal constructor(
         returning: Boolean,
         next: SummonTarget? = null,
         completed: ((String) -> Unit)? = null,
+        preserveFocus: Boolean = false,
     ): String? {
         val current = summonBinding(input) ?: return "stale"
+        if (preserveFocus && group != null) {
+            val focused = NativeSessionHost.shortcutFocus()?.target
+            if (focused?.runtime == input.runtime && summonGroups[focused.runtime to focused.identity]?.id == group.id) {
+                return "busy"
+            }
+        }
         val state = summonSnapshots[input.runtime] ?: return "stale"
         val actual = WindowMotionPose.fromSdk(getAbsoluteTransform(current.entity)) ?: return "stale"
         val members = if (group != null) {
@@ -1662,7 +1774,7 @@ class SpatialPanelAdapter internal constructor(
             action.put("pose", summonPoseJson(desired))
         }
         val revision = state.getJSONObject("render").getLong("theme_revision")
-        val ticket = NativeSessionHost.beginSummonPose(current.key, input.runtime, revision) ?: return "busy"
+        val ticket = NativeSessionHost.beginSummonPose(current.key, input.runtime, revision, preserveFocus) ?: return "busy"
         val request = NativeSessionHost.submitSummonPose(ticket, action, group?.json())
         if (request == null) {
             NativeSessionHost.finishWindowOperation(ticket)
@@ -1781,10 +1893,11 @@ class SpatialPanelAdapter internal constructor(
         finishSummon()
         val next = operation.next
         if (next == null) {
-            NativeSessionHost.focusAfterSummon(operation.ticket.control)
+            if (!operation.ticket.preserveFocus) NativeSessionHost.focusAfterSummon(operation.ticket.control)
             reportSummonResult(if (operation.returning) "returned" else "summoned", operation.completed)
-        } else if (NativeSessionHost.summonInputIntent() == operation.ticket.control.intent) {
-            startSummon(next.input, next.group, returning = false, completed = operation.completed)
+        } else if (NativeSessionHost.summonInputIntent(operation.ticket.preserveFocus) == operation.ticket.control.intent) {
+            startSummon(next.input, next.group, returning = false, completed = operation.completed,
+                preserveFocus = operation.ticket.preserveFocus)
                 ?.let { reportSummonResult(it, operation.completed) }
         } else {
             operation.completed?.invoke("stale")
@@ -1841,7 +1954,8 @@ class SpatialPanelAdapter internal constructor(
                 } else null
                 val createControls={WindowControls(current.entity,controlTarget,current.handle,checkNotNull(runtimeScene),checkNotNull(objects),
                     live,config,width,height,revision,move,current.scope,pin,initiallyPinned = pinned == true, hoverChanged = wake,
-                    resize = { ticket -> toggleResizeSelection(current, ticket) }) {ticket -> current.menu?.open(ticket)==true}}
+                    resize = { ticket -> toggleResizeSelection(current, ticket) },
+                    grip = { source, button -> beginResizeGrip(current, source, button) }) {ticket -> current.menu?.open(ticket)==true}}
                 current.controls=current.scope?.produce(createControls) ?: createControls()
                 val createBadge={WindowModeBadge(current.entity,config,width,height,checkNotNull(runtimeScene),checkNotNull(objects),live,current.scope,hasPin)}
                 current.modeBadge=current.scope?.produce(createBadge) ?: createBadge()
