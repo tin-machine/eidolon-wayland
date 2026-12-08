@@ -22,7 +22,6 @@ pub struct Value {
     pub reduced_motion: bool,
     pub imported: Option<Arc<[u8]>>,
     pub imported_hud: Option<hud::Profile>,
-    pub window_controls: WindowControls,
     pub hud_preferences: HudPreferences,
 }
 
@@ -37,8 +36,9 @@ struct Preferences {
     selection: ThemeSelection,
     reduced_motion: bool,
     imported_package: Option<String>,
-    #[serde(default)]
-    window_controls: WindowControls,
+    // Read schema 1 without ever writing a second copy of the theme layout.
+    #[serde(default, rename = "window_controls", skip_serializing)]
+    legacy_controls: Option<WindowControls>,
     #[serde(default)]
     hud: HudPreferences,
 }
@@ -187,8 +187,11 @@ fn preferences(root: &Path) -> Result<Option<Preferences>, &'static str> {
     }
     let settings: Preferences =
         serde_json::from_slice(&bytes).map_err(|_| "THEME_STORAGE_INVALID")?;
-    if settings.schema != 1
-        || !settings.window_controls.valid()
+    if !matches!(settings.schema, 1 | 2)
+        || settings
+            .legacy_controls
+            .as_ref()
+            .is_some_and(|layout| !layout.valid())
         || !settings
             .hud
             .with_appearance(hud::Profile::default())
@@ -227,7 +230,6 @@ fn load(root: &Path) -> Result<Load, &'static str> {
         let mut value = Value {
             selection: prefs.selection,
             reduced_motion: prefs.reduced_motion,
-            window_controls: prefs.window_controls,
             hud_preferences: prefs.hud,
             ..Value::default()
         };
@@ -247,7 +249,8 @@ fn load(root: &Path) -> Result<Load, &'static str> {
                 }
             }
         }
-        return Ok((value, true, false, error));
+        let migrate = error.is_none() && (prefs.schema == 1 || prefs.legacy_controls.is_some());
+        return Ok((value, true, migrate, error));
     }
     let legacy = root.join(LEGACY);
     if !legacy.try_exists().map_err(|_| "THEME_STORAGE_IO")? {
@@ -281,10 +284,6 @@ fn decode_legacy(bytes: &[u8]) -> Result<Value, &'static str> {
     if selection == ThemeSelection::Imported && imported.is_none() {
         return Err("THEME_STORAGE_INVALID");
     }
-    let window_controls = (selection == ThemeSelection::Imported)
-        .then(|| manifest.as_ref().and_then(|theme| theme.controls.clone()))
-        .flatten()
-        .unwrap_or_default();
     let imported_hud = manifest.and_then(|theme| theme.hud);
     let hud_preferences = imported_hud
         .as_ref()
@@ -295,7 +294,6 @@ fn decode_legacy(bytes: &[u8]) -> Result<Value, &'static str> {
         reduced_motion: bytes[9] == 1,
         imported,
         imported_hud,
-        window_controls,
         hud_preferences,
     })
 }
@@ -334,11 +332,11 @@ fn save(root: &Path, value: &Value) -> Result<(), &'static str> {
         None
     };
     let prefs = Preferences {
-        schema: 1,
+        schema: 2,
         selection: value.selection,
         reduced_motion: value.reduced_motion,
         imported_package,
-        window_controls: value.window_controls.clone(),
+        legacy_controls: None,
         hud: value.hud_preferences.clone(),
     };
     let bytes = serde_json::to_vec(&prefs).map_err(|_| "THEME_STORAGE_INVALID")?;
@@ -455,8 +453,7 @@ impl Drop for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn record_is_atomic_complete_and_corrupt_contents_can_be_replaced() {
+    fn private_parent() -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "eidolon-theme-store-{}-{}",
             std::process::id(),
@@ -469,6 +466,36 @@ mod tests {
             .mode(0o700)
             .create(&root)
             .unwrap();
+        root
+    }
+
+    #[test]
+    fn upgrades_old_settings_without_copying_window_controls() {
+        let parent = private_parent();
+        let root = open(&parent).unwrap();
+        for diameter in [0.08, 0.10] {
+            let legacy = serde_json::json!({
+                "schema": 1, "selection": "builtin", "reduced_motion": true,
+                "imported_package": null, "hud": {},
+                "window_controls": {"anchor": "bottom-left", "diameter_m": diameter}
+            });
+            publish(&root, SETTINGS, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let (store, loaded) = Store::start(Some(&parent)).unwrap();
+            assert_eq!(loaded.selection, ThemeSelection::Builtin);
+            assert!(loaded.reduced_motion);
+            drop(store);
+            let stored: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(root.join(SETTINGS)).unwrap()).unwrap();
+            assert_eq!(stored["schema"], 2);
+            assert!(stored.get("window_controls").is_none());
+            assert!(!load(&root).unwrap().2);
+        }
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn record_is_atomic_complete_and_corrupt_contents_can_be_replaced() {
+        let root = private_parent();
         let (store, _) = Store::start(Some(&root)).unwrap();
         let value = Value {
             selection: ThemeSelection::Imported,

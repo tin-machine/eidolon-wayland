@@ -439,7 +439,7 @@ mod nine_grid_tests {
         ] {
             let controls = WindowControls {
                 anchor,
-                diameter_m: 0.12,
+                diameter_m: 0.16,
                 gap_m: 0.08,
                 offset_m: [0.2, 0.2],
             };

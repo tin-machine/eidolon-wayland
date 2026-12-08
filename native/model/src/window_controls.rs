@@ -23,7 +23,7 @@ impl Default for WindowControls {
         Self {
             anchor: ControlAnchor::TopRight,
             offset_m: [0., 0.],
-            diameter_m: 0.08,
+            diameter_m: 0.16,
             gap_m: 0.025,
         }
     }
@@ -34,7 +34,7 @@ impl WindowControls {
             .iter()
             .all(|n| n.is_finite() && (0. ..=0.2).contains(n))
             && self.diameter_m.is_finite()
-            && (0.06..=0.12).contains(&self.diameter_m)
+            && (0.06..=0.16).contains(&self.diameter_m)
             && self.gap_m.is_finite()
             && (0.02..=0.08).contains(&self.gap_m)
     }
@@ -45,6 +45,7 @@ mod tests {
     #[test]
     fn defaults_remain_accessible_and_configuration_cannot_carry_actions() {
         assert!(WindowControls::default().valid());
+        assert_eq!(WindowControls::default().diameter_m, 0.16);
         let value: WindowControls = serde_json::from_str(
             r#"{"anchor":"bottom-left","diameter_m":0.1,"offset_m":[0.1,0.2]}"#,
         )
@@ -60,7 +61,7 @@ mod tests {
     }
     #[test]
     fn dimensions_and_offsets_are_bounded_not_clamped() {
-        for diameter in [f64::NAN, f64::INFINITY, 0., 0.059, 0.121] {
+        for diameter in [f64::NAN, f64::INFINITY, 0., 0.059, 0.161] {
             assert!(
                 !WindowControls {
                     diameter_m: diameter,

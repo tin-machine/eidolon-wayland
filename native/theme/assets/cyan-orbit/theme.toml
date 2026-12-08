@@ -55,3 +55,6 @@ part = "ring-inner"
 metric = "workload.io.bytes_per_second"
 input_max = 1048576.0
 degrees_per_second = 30.0
+
+[controls]
+diameter_m = 0.16

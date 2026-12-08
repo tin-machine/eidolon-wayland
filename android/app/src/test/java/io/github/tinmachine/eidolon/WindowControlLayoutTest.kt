@@ -10,8 +10,11 @@ class WindowControlLayoutTest {
             val spec=WindowControlLayout(anchor)
             val positions=spec.positions(size,size)
             assertEquals(listOf("resize","menu","move","close"),positions.map {it.action})
-            for(p in positions) {assertTrue(abs(p.y)-p.diameter/2>size/2);assertEquals(.08,p.diameter,0.0)}
-            for((a,b) in positions.zipWithNext()) assertTrue(abs(a.x-b.x)>=spec.diameter+spec.gap-.000001)
+            for(p in positions) {
+                assertEquals(.16,p.diameter,0.0)
+                assertEquals(spec.gap,abs(p.y)-p.diameter/2-size/2,.000001)
+            }
+            for((a,b) in positions.zipWithNext()) assertEquals(spec.gap,abs(a.x-b.x)-(a.diameter+b.diameter)/2,.000001)
         }
     }
     @Test fun pinAddsOneButtonWithoutMovingExistingButtons() {
