@@ -895,7 +895,7 @@ internal class SpatialLauncher(
         if (handTapOwns) WristInputOwnership.handTailUntil = now + 100L
         if (shortcuts.isNotEmpty()) {
             val blocked = handTapOwns || app != null || movingShelf.value || press.held || handleDrag.owner != null ||
-                NativeSessionHost.isLayoutEditing() || NativeSessionHost.windowOperationActive() ||
+                NativeSessionHost.isLayoutEditing() ||
                 TerminalImeController.activeState.value || NativeSessionHost.appDialog.value != null ||
                 WristInputOwnership.controller?.let { it != shortcutMove.source } == true
             if (blocked || view == null) cancelShortcutMove()
