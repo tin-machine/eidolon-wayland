@@ -4,9 +4,9 @@ import kotlin.math.sqrt
 
 /** Metres in the body's plane; controls never inherit the ring canvas or animation transform. */
 data class WindowControlLayout(val anchor: String="top-right", val offsetX: Double=0.0, val offsetY: Double=0.0,
-    val diameter: Double=0.08, val gap: Double=0.025) {
+    val diameter: Double=0.16, val gap: Double=0.025) {
     fun valid()=anchor in setOf("top-left","top-right","bottom-left","bottom-right") &&
-        listOf(offsetX,offsetY).all {it.isFinite() && it in 0.0..0.2} && diameter.isFinite() && diameter in 0.06..0.12 && gap.isFinite() && gap in 0.02..0.08
+        listOf(offsetX,offsetY).all {it.isFinite() && it in 0.0..0.2} && diameter.isFinite() && diameter in 0.06..0.16 && gap.isFinite() && gap in 0.02..0.08
     data class Placement(val action: String,val x: Double,val y: Double,val diameter: Double)
     fun positions(width: Double,height: Double,anchorControl: Boolean = false): List<Placement> {
         require(valid() && listOf(width,height).all {it.isFinite() && it in 0.25..WindowPhysicalSize.MAX_METERS.toDouble()})

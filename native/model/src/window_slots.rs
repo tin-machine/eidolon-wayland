@@ -403,10 +403,12 @@ impl Envelope {
         let d = controls.diameter_m;
         let gap = controls.gap_m;
         let end = width / 2. + controls.offset_m[0];
-        let min = (end - 2. * (d + gap) - d / 2.)
-            .min(end - (d + gap) - 0.21)
+        // Four controls, or five with pin. The badge is centered over the active row.
+        let step = d + gap;
+        let min = (end - 4. * step - d / 2.)
+            .min(end - 2. * step - 0.21)
             .min(-width / 2.);
-        let max = (end + d / 2.).max(end - (d + gap) + 0.21).max(width / 2.);
+        let max = (end + d / 2.).max(end - 1.5 * step + 0.21).max(width / 2.);
         let outer = height / 2. + gap + d + controls.offset_m[1] + 0.079;
         Some(Self {
             left: if right { min } else { -max },
@@ -640,7 +642,7 @@ mod tests {
         assert!(e.offset(Position::Up, 0.08).unwrap()[1] > 1.1);
     }
     #[test]
-    fn body_three_buttons_and_mode_envelopes_do_not_overlap_for_all_corners_and_sizes() {
+    fn body_controls_and_mode_envelopes_do_not_overlap_for_all_corners_and_sizes() {
         use crate::window_controls::{ControlAnchor, WindowControls};
         for anchor in [
             ControlAnchor::TopLeft,
@@ -658,6 +660,18 @@ mod tests {
                     },
                 )
                 .unwrap();
+                let default_controls = WindowControls::default();
+                let pin_edge = size / 2.
+                    - 4. * (default_controls.diameter_m + default_controls.gap_m)
+                    - default_controls.diameter_m / 2.;
+                match anchor {
+                    ControlAnchor::TopRight | ControlAnchor::BottomRight => {
+                        assert!(e.left <= pin_edge)
+                    }
+                    ControlAnchor::TopLeft | ControlAnchor::BottomLeft => {
+                        assert!(e.right >= -pin_edge)
+                    }
+                }
                 let points = Position::ORDER.map(|p| e.offset(p, 0.08).unwrap());
                 for (i, a) in points.iter().enumerate() {
                     for b in points.iter().skip(i + 1) {

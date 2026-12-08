@@ -29,7 +29,8 @@ Android/Questでのビルド・描画・ray routingの受入れは統合後に�
 - ミント色の照準アイコン: その窓をキーボードの入力先にする。本文クリックと別に見つけられる入口。
 - ピンク色の×: その窓へ`xdg_toplevel.close`を送る。アプリの終了確認や応答を待ち、Termux/SSH全体をkillしない。
 
-直径は実空間で8cm。濃い輪郭・厚み・パステル色で、kawaii / sweet / popの既定を小さなSDK meshから作る。
+二ボタン版の直径は実空間で8cmだった。現在の既定は16cmで、アイコンと入力判定が一緒に大きくなる。隣り合うボタンの縁には既定で2.5cmの隙間がある。
+濃い輪郭・厚み・パステル色で、kawaii / sweet / popの既定を小さなSDK meshから作る。
 押下時は色面を少し縮め、hit sphereは動かさない。「動きを抑える」ではこの縮小を止める。
 リングの線幅・直線の端・回転・CPU/RSS/I/Oへの対応は変更しない。
 
@@ -45,7 +46,7 @@ format_version=2の`theme.toml`に次の任意tableを追加できる。既存�
 [controls]
 anchor = "top-right"
 offset_m = [0.0, 0.0]
-diameter_m = 0.08
+diameter_m = 0.16
 gap_m = 0.025
 ```
 
@@ -53,7 +54,7 @@ gap_m = 0.025
 | --- | --- |
 | anchor | `top-left` / `top-right` / `bottom-left` / `bottom-right`。本文の四隅 |
 | offset_m | 選んだ隅から外向きのx/y距離。各0〜0.2m |
-| diameter_m | ボタンの物理直径。0.06〜0.12m |
+| diameter_m | ボタンの物理直径。0.06〜0.16m、既定0.16m。明示した値はそのまま適用する |
 | gap_m | 本文との上下の隙間、およびボタン同士の隙間。0.02〜0.08m |
 
 閉じるボタンを外側、focusをその内側へ並べる。両方とも本文の上下外側へ出し、最小窓サイズでも本文や互いのhit sphereに重ならない。

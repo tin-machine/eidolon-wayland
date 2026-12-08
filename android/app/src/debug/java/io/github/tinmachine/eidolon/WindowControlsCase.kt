@@ -147,8 +147,8 @@ object WindowControlsCase {
                 check(body.entity?.id==adapter.windowEntity(window)?.id) {"BODY_CONTROL_COLLISION"}
                 val a=hit(window,"move");val b=hit(window,"close")
                 val diameter=checkNotNull(WindowControls.parse(s.getJSONObject("render").optJSONObject("window_controls"))).diameter
-                for(action in listOf("menu","move","close")) {
-                    val entity=Entity(button(window,action).getString("entity").toLong())
+                for(control in items(controls(window).getJSONArray("buttons"))) {
+                    val entity=Entity(control.getString("entity").toLong())
                     val local=p.inverse()*getAbsoluteTransform(entity).t
                     for(axis in 0..1) for((factor,inside) in listOf(.8 to true,1.3 to false)) {
                         val offset=diameter*.5*factor
