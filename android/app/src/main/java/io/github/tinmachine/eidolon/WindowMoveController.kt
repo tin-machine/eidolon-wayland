@@ -73,7 +73,7 @@ class WindowMoveController(private val parent:Entity,private val target:String,p
         val now = SystemClock.elapsedRealtime()
         ticket = owner
         capture = WindowMoveCapture(WindowMoveIdentity(runtime, target, revision, owner.control.intent, id, now),
-            from, body, now, eye, faceViewer = false)
+            from, body, now, eye, easeGrabFacing = true)
         startedBy = "grip"
         started++
         releaseRoute = null

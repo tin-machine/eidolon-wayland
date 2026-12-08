@@ -75,7 +75,7 @@ class WindowMoveStarts {
 
 /** Preview is never persisted. One release can submit once; ACK/model/SDK geometry are separate observations. */
 class WindowMoveCapture(val identity:WindowMoveIdentity,sourcePose:WindowMotionPose,val initial:WindowMotionPose,now:Long,
-                        private val eyeAtGrab:Vector3, private val faceViewer:Boolean=true) {
+                        private val eyeAtGrab:Vector3, easeGrabFacing:Boolean=false) {
     enum class Phase { DRAGGING, NEEDS_SUBMIT, COMMITTING, GEOMETRY, COMPLETE, CANCELLED }
     var phase=Phase.DRAGGING;private set
     var reason="dragging";private set
@@ -85,6 +85,8 @@ class WindowMoveCapture(val identity:WindowMoveIdentity,sourcePose:WindowMotionP
         ViewerPanelPlacement.Drag.start(initial.position(), eyeAtGrab, ViewerPanelPlacement.DepthScale.WINDOW)
     )
     private val relative:WindowMotionPose
+    // A grip can start anywhere on a tilted window. Ease in once per grab, independent of depth gain.
+    private var facingProgress = if (easeGrabFacing) 0.0 else 1.0
     private var deadline=now+60000
     private var acknowledged=false
     init {require(identity.runtime>0 && identity.source!=0L && identity.downTime>=0 && now>=0 && sourcePose.valid() && initial.valid(true));relative=sourcePose.inverse()*initial}
@@ -97,11 +99,21 @@ class WindowMoveCapture(val identity:WindowMoveIdentity,sourcePose:WindowMotionP
     fun preview(owner:WindowMoveIdentity,sourcePose:WindowMotionPose,now:Long,eye:Vector3 = eyeAtGrab):WindowMotionPose? {
         if(!current(owner,now) || phase!=Phase.DRAGGING) return null
         if(!sourcePose.valid()) {cancel("source_pose_unavailable");return null}
-        val candidate=drag.pose((sourcePose*relative).position(),eye)
+        val rawCenter = (sourcePose * relative).position()
+        val candidate=drag.pose(rawCenter,eye)
         val next=candidate?.let(WindowMotionPose::fromSdk)
             ?: run { cancel("viewer_pose_unavailable");return null }
         if(!next.valid(true)) {cancel("invalid_window_pose");return null}
-        pose=if(faceViewer) next else next.copy(q=initial.q)
+        if (facingProgress < 1.0) {
+            val delta = rawCenter - initial.position()
+            val distance = sqrt((delta.x * delta.x + delta.y * delta.y + delta.z * delta.z).toDouble())
+            val progress = ((distance - GRIP_JITTER_M) / (GRIP_FULL_FACING_M - GRIP_JITTER_M)).coerceIn(0.0, 1.0)
+            facingProgress = maxOf(facingProgress, progress)
+        }
+        pose = if (facingProgress == 1.0) next else {
+            val smooth = facingProgress * facingProgress * (3.0 - 2.0 * facingProgress)
+            next.copy(q = initial.q).interpolate(next, smooth)
+        }
         return pose
     }
     fun release(owner:WindowMoveIdentity,now:Long):Boolean {
@@ -122,6 +134,10 @@ class WindowMoveCapture(val identity:WindowMoveIdentity,sourcePose:WindowMotionP
         if(acknowledged && modelCommand==request && pose.near(modelPose)) {phase=Phase.GEOMETRY;reason="geometry_pending"}
         if(phase==Phase.GEOMETRY && modelCommand==request && pose.near(modelPose) && geometryApplied) {phase=Phase.COMPLETE;reason="pose_applied";return true}
         return false
+    }
+    private companion object {
+        const val GRIP_JITTER_M = .003
+        const val GRIP_FULL_FACING_M = .04
     }
 }
 
