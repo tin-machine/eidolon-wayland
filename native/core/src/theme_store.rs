@@ -187,7 +187,7 @@ fn preferences(root: &Path) -> Result<Option<Preferences>, &'static str> {
     }
     let settings: Preferences =
         serde_json::from_slice(&bytes).map_err(|_| "THEME_STORAGE_INVALID")?;
-    if settings.schema != 1
+    if !matches!(settings.schema, 1 | 2)
         || !settings.window_controls.valid()
         || !settings
             .hud
@@ -209,7 +209,7 @@ type Load = (Value, bool, bool, Option<&'static str>);
 fn read_package(
     root: &Path,
     digest: &str,
-) -> Result<(Arc<[u8]>, Option<hud::Profile>), &'static str> {
+) -> Result<(Arc<[u8]>, eidolon_theme::manifest::Manifest), &'static str> {
     let bytes = eidolon_theme::package::read_file(&root.join(package_name(digest)), unsafe {
         libc::getuid()
     })
@@ -219,7 +219,7 @@ fn read_package(
     }
     let bundle = eidolon_theme::package::decode(&bytes).map_err(|_| "THEME_PACKAGE_INVALID")?;
     let manifest = bundle.manifest().map_err(|_| "THEME_PACKAGE_INVALID")?;
-    Ok((Arc::from(bytes), manifest.hud))
+    Ok((Arc::from(bytes), manifest))
 }
 
 fn load(root: &Path) -> Result<Load, &'static str> {
@@ -231,15 +231,26 @@ fn load(root: &Path) -> Result<Load, &'static str> {
             hud_preferences: prefs.hud,
             ..Value::default()
         };
+        // Schema 1 serialized the effective 8 cm factory layout even without a user override.
+        let old_default = WindowControls {
+            diameter_m: 0.08,
+            ..Default::default()
+        };
+        let mut upgrade_controls = prefs.schema == 1 && value.window_controls == old_default;
         let mut error = None;
         if let Some(digest) = prefs.imported_package {
             match read_package(root, &digest) {
-                Ok((bytes, appearance)) => {
+                Ok((bytes, manifest)) => {
+                    if manifest.controls.as_ref() == Some(&old_default) {
+                        upgrade_controls = false;
+                    }
                     value.imported = Some(bytes);
-                    value.imported_hud =
-                        appearance.map(|profile| value.hud_preferences.with_appearance(profile));
+                    value.imported_hud = manifest
+                        .hud
+                        .map(|profile| value.hud_preferences.with_appearance(profile));
                 }
                 Err(reason) => {
+                    upgrade_controls = false;
                     error = Some(reason);
                     if value.selection == ThemeSelection::Imported {
                         value.selection = ThemeSelection::Off;
@@ -247,7 +258,10 @@ fn load(root: &Path) -> Result<Load, &'static str> {
                 }
             }
         }
-        return Ok((value, true, false, error));
+        if upgrade_controls {
+            value.window_controls = WindowControls::default();
+        }
+        return Ok((value, true, upgrade_controls, error));
     }
     let legacy = root.join(LEGACY);
     if !legacy.try_exists().map_err(|_| "THEME_STORAGE_IO")? {
@@ -334,7 +348,7 @@ fn save(root: &Path, value: &Value) -> Result<(), &'static str> {
         None
     };
     let prefs = Preferences {
-        schema: 1,
+        schema: 2,
         selection: value.selection,
         reduced_motion: value.reduced_motion,
         imported_package,
@@ -455,8 +469,7 @@ impl Drop for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn record_is_atomic_complete_and_corrupt_contents_can_be_replaced() {
+    fn private_parent() -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "eidolon-theme-store-{}-{}",
             std::process::id(),
@@ -469,6 +482,64 @@ mod tests {
             .mode(0o700)
             .create(&root)
             .unwrap();
+        root
+    }
+
+    #[test]
+    fn old_implicit_diameter_upgrades_once_and_explicit_layouts_survive() {
+        let parent = private_parent();
+        let root = open(&parent).unwrap();
+        let saved = WindowControls {
+            diameter_m: 0.08,
+            ..Default::default()
+        };
+        let mut prefs = Preferences {
+            schema: 1,
+            selection: ThemeSelection::Builtin,
+            imported_package: None,
+            reduced_motion: true,
+            window_controls: saved.clone(),
+            hud: Default::default(),
+        };
+        let seed = |prefs: &Preferences| {
+            publish(&root, SETTINGS, &serde_json::to_vec(prefs).unwrap()).unwrap()
+        };
+        seed(&prefs);
+        let (store, loaded) = Store::start(Some(&parent)).unwrap();
+        assert_eq!(loaded.window_controls.diameter_m, 0.16);
+        assert!(loaded.reduced_motion);
+        drop(store);
+        assert_eq!(preferences(&root).unwrap().unwrap().schema, 2);
+        assert!(!load(&root).unwrap().2);
+
+        prefs.window_controls.diameter_m = 0.10;
+        seed(&prefs);
+        assert_eq!(load(&root).unwrap().0.window_controls.diameter_m, 0.10);
+        prefs.window_controls = saved.clone();
+        prefs.schema = 2;
+        seed(&prefs);
+        assert_eq!(load(&root).unwrap().0.window_controls, saved);
+
+        let source = include_str!("../../theme/assets/cyan-orbit/theme.toml");
+        let manifest = format!("{source}\n[controls]\ndiameter_m=0.08\n");
+        let bundle =
+            eidolon_theme::raster::Bundle::new([("theme.toml".into(), manifest.into_bytes())])
+                .unwrap();
+        let bytes = eidolon_theme::package::encode(&bundle);
+        let digest = package_digest(&bytes);
+        publish(&root, &package_name(&digest), &bytes).unwrap();
+        prefs.schema = 1;
+        prefs.imported_package = Some(digest);
+        seed(&prefs);
+        let (loaded, _, migrate, error) = load(&root).unwrap();
+        assert!(error.is_none() && !migrate);
+        assert_eq!(loaded.window_controls, saved);
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn record_is_atomic_complete_and_corrupt_contents_can_be_replaced() {
+        let root = private_parent();
         let (store, _) = Store::start(Some(&root)).unwrap();
         let value = Value {
             selection: ThemeSelection::Imported,
