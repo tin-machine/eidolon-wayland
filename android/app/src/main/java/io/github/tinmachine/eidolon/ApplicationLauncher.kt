@@ -35,6 +35,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import java.util.UUID
 
@@ -141,6 +142,7 @@ internal fun LauncherSettings(
     youtube: (YouTubeLink, Boolean) -> Unit,
 ) {
     val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
     var query by remember { mutableStateOf("") }
     var favoritesOnly by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
@@ -238,6 +240,11 @@ internal fun LauncherSettings(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 LauncherField("アプリ名・ホスト名で検索", query, { query = it }, Modifier.weight(1f))
                                 Text("起動枠 ${NativeSessionHost.launcherCapacity.value.used}/${LauncherCapacity.MAX_APPS}", color = candy)
+                                TextButton(enabled = query.isNotEmpty(), onClick = {
+                                    query = ""
+                                    focus.clearFocus(force = true)
+                                    keyboard?.hide()
+                                }) { Text("クリア") }
                                 TextButton(onClick = NativeSessionHost::refreshLauncherMenu) { Text("更新") }
                             }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
