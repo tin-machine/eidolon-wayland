@@ -115,6 +115,12 @@ pub fn hand_extensions(advertised: &[String]) -> Vec<&'static str> {
     {
         required.push("XR_EXT_hand_tracking_data_source");
     }
+    if advertised
+        .iter()
+        .any(|item| item == "XR_META_hand_tracking_microgestures")
+    {
+        required.push("XR_META_hand_tracking_microgestures");
+    }
     required
 }
 
@@ -164,6 +170,8 @@ mod tests {
         assert_eq!(hand_extensions(&advertised).len(), 3);
         advertised.push("XR_EXT_hand_tracking_data_source".into());
         assert_eq!(hand_extensions(&advertised).len(), 4);
+        advertised.push("XR_META_hand_tracking_microgestures".into());
+        assert!(hand_extensions(&advertised).contains(&"XR_META_hand_tracking_microgestures"));
     }
 
     #[test]

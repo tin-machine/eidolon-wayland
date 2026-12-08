@@ -21,6 +21,7 @@ class WindowControls(private val parent: Entity, private val target: String, pri
     initiallyPinned: Boolean = false,
     private val hoverChanged: () -> Unit,
     private val resize: (NativeSessionHost.WindowControlTicket) -> Boolean,
+    private val grip: ((Entity, Int) -> Unit)? = null,
     private val menu:(NativeSessionHost.WindowControlTicket)->Boolean) : AutoCloseable {
     private val ui=Handler(Looper.getMainLooper())
     private var closed=false
@@ -83,10 +84,17 @@ class WindowControls(private val parent: Entity, private val target: String, pri
             }
         } catch(error: Exception) {close();throw error}
     }
+    internal fun hasHitEntity(id: Long): Boolean = visible && buttons.any { it.entity.id == id }
+
     private fun point(hit: HitInfo)=listOf(hit.point.x.toDouble(),hit.point.y.toDouble(),hit.point.z.toDouble())
     private fun listener(button: Button)=object: InputListener {
         override fun onInput(receiver: SceneObject,hitInfo: HitInfo,sourceOfInput: Entity,changed: Int,state: Int,downTime: Long): Boolean {
-            if(closed || !enabled || menuOnly && button.action!="menu" || !live() || changed and PRIMARY==0) return false
+            if(closed || !enabled || menuOnly && button.action!="menu" || !live()) return false
+            val squeeze = changed and state and PanelGrip.SQUEEZE
+            if (grip != null && !menuOnly && Integer.bitCount(squeeze) == 1 && receiver.entity?.id == hitInfo.entity?.id) {
+                post { if (!closed && enabled && live() && !WristInputOwnership.owns(sourceOfInput)) grip.invoke(sourceOfInput, squeeze) }
+            }
+            if (changed and PRIMARY == 0) return false
             val source=sourceOfInput.id;val at=point(hitInfo)
             if(button.action!="move" && NativeSessionHost.windowMoveSourceOwned(source)) return true
             post {

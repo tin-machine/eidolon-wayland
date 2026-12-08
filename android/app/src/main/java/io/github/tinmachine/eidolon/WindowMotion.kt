@@ -74,7 +74,8 @@ class WindowMoveStarts {
 }
 
 /** Preview is never persisted. One release can submit once; ACK/model/SDK geometry are separate observations. */
-class WindowMoveCapture(val identity:WindowMoveIdentity,sourcePose:WindowMotionPose,val initial:WindowMotionPose,now:Long, private val eyeAtGrab:Vector3) {
+class WindowMoveCapture(val identity:WindowMoveIdentity,sourcePose:WindowMotionPose,val initial:WindowMotionPose,now:Long,
+                        private val eyeAtGrab:Vector3, private val faceViewer:Boolean=true) {
     enum class Phase { DRAGGING, NEEDS_SUBMIT, COMMITTING, GEOMETRY, COMPLETE, CANCELLED }
     var phase=Phase.DRAGGING;private set
     var reason="dragging";private set
@@ -100,7 +101,8 @@ class WindowMoveCapture(val identity:WindowMoveIdentity,sourcePose:WindowMotionP
         val next=candidate?.let(WindowMotionPose::fromSdk)
             ?: run { cancel("viewer_pose_unavailable");return null }
         if(!next.valid(true)) {cancel("invalid_window_pose");return null}
-        pose=next;return pose
+        pose=if(faceViewer) next else next.copy(q=initial.q)
+        return pose
     }
     fun release(owner:WindowMoveIdentity,now:Long):Boolean {
         if(!current(owner,now) || phase!=Phase.DRAGGING) return false

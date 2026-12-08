@@ -1969,6 +1969,7 @@ impl Runtime {
                                 | Command::FocusWindow { target, .. }
                                 | Command::FocusWindowControl { target, .. }
                                 | Command::Key { target, .. }
+                                | Command::FootScroll { target, .. }
                                 | Command::WindowGroup { target, .. } => Some(*target),
                                 _ => None,
                             };
@@ -2540,6 +2541,12 @@ impl Runtime {
                                         .filter(|a| a.session() == target.session && !a.closed())
                                     {
                                         let outcome = match &command {
+                                            Command::SetPoseControl { preserve_input: true, .. }
+                                                if current.snapshot().input.pointer.pressed != 0
+                                                    || current.snapshot().input.pointer.popup_grab =>
+                                            {
+                                                Err("BUSY")
+                                            }
                                             Command::SetPose {
                                                 request_id, pose, ..
                                             }
@@ -2644,6 +2651,11 @@ impl Runtime {
                                     target,
                                     input_epoch,
                                     ..
+                                }
+                                | Command::FootScroll {
+                                    target,
+                                    input_epoch,
+                                    ..
                                 } => {
                                     let current = app
                                         .as_mut()
@@ -2686,6 +2698,8 @@ impl Runtime {
                                             Command::Key {
                                                 key, focus_token, ..
                                             } => current.key(target.window, *focus_token, *key),
+                                            Command::FootScroll { focus_token, backward, .. } =>
+                                                current.foot_scroll(target.window, *focus_token, *backward),
                                             Command::Pointer { pointer, request_id, .. } => {
                                                 let render = gl.snapshot();
                                                 let size = render

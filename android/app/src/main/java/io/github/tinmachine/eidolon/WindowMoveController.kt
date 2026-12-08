@@ -61,6 +61,48 @@ class WindowMoveController(private val parent:Entity,private val target:String,p
         startedBy=if(titleBar) "client_titlebar" else "window_control"
         started++;releaseRoute=null;lastReason="dragging";return true
     }
+
+    fun beginGrab(id: Long, aim: Pose): Boolean {
+        if (closed || !live() || capture != null) return false
+        val from = motion(aim) ?: return false
+        val body = motion(getAbsoluteTransform(parent)) ?: return false
+        val eye = runCatching { sdk.getViewerPose().t }.getOrNull() ?: return false
+        if (ViewerPanelPlacement.Drag.start(body.position(), eye, ViewerPanelPlacement.DepthScale.WINDOW) == null) return false
+        val owner = NativeSessionHost.beginWindowMove(JSONObject(target), runtime, revision, id, preserveFocus = true)
+            ?: return false
+        val now = SystemClock.elapsedRealtime()
+        ticket = owner
+        capture = WindowMoveCapture(WindowMoveIdentity(runtime, target, revision, owner.control.intent, id, now),
+            from, body, now, eye, faceViewer = false)
+        startedBy = "grip"
+        started++
+        releaseRoute = null
+        lastReason = "dragging"
+        return true
+    }
+
+    fun sampleGrab(aim: Pose?) {
+        val c = capture ?: return
+        val from = aim?.let(::motion)
+        if (from == null) {
+            if (c.phase == WindowMoveCapture.Phase.DRAGGING || c.phase == WindowMoveCapture.Phase.NEEDS_SUBMIT) {
+                c.cancel("tracking_lost")
+            }
+        } else {
+            if (c.phase == WindowMoveCapture.Phase.DRAGGING) {
+                preview(c, from, SystemClock.elapsedRealtime())?.let { setAbsoluteTransform(parent, sdkPose(it)) }
+            }
+        }
+    }
+
+    fun releaseGrab(aim: Pose) {
+        val c = capture ?: return
+        if (c.phase != WindowMoveCapture.Phase.DRAGGING) return
+        sampleGrab(aim)
+        if (c.release(c.identity, SystemClock.elapsedRealtime())) releaseRoute = "grip_release"
+    }
+
+    fun grabAccepted(): Boolean = phase == null && lastPhase == WindowMoveCapture.Phase.COMPLETE.name
     fun release(sourceId:Long,downTime:Long,route:String="sdk_up") {
         val c=capture ?: return
         if(!owns(sourceId,downTime) || c.phase!=WindowMoveCapture.Phase.DRAGGING) return
@@ -100,7 +142,7 @@ class WindowMoveController(private val parent:Entity,private val target:String,p
         if(!currentOwner(owner,runtimeState)) c.cancel("owner_changed")
         c.current(c.identity,now)
         val entity=source
-        if(c.phase==WindowMoveCapture.Phase.DRAGGING) {
+        if(c.phase==WindowMoveCapture.Phase.DRAGGING && startedBy!="grip") {
             val state=entity?.let(::controller)
             val from=entity?.let(::sourcePose)
             when {

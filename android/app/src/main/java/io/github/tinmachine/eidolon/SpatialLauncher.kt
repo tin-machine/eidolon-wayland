@@ -822,6 +822,20 @@ internal class SpatialLauncher(
         return try { block() } finally { Trace.endSection() }
     }
 
+    internal fun sampleShortcutHands(): WristHandTracking.Pair {
+        val sdk = scene ?: return WristHandTracking.Pair(null, null)
+        val extensions = handsExtensions()
+        if ("XR_FB_hand_tracking_aim" !in extensions || "XR_EXT_hand_tracking" !in extensions) {
+            return WristHandTracking.Pair(null, null)
+        }
+        return hands.sample(sdk, "XR_EXT_hand_tracking_data_source" in extensions)
+    }
+
+    internal fun shortcutsBusy(): Boolean =
+        handTapGrip.drag != null || movingShelf.value || placement.value != null ||
+            press.held || handleDrag.owner != null || shortcutMove.source != null || handPinching ||
+            WristInputOwnership.controller != null || SystemClock.elapsedRealtime() < WristInputOwnership.handTailUntil
+
     private fun updateWrist() {
         if (handTapGrip.drag != null) {
             cancelShortcutMove()
@@ -863,7 +877,6 @@ internal class SpatialLauncher(
                 }
             }
         }
-        if (wantsResizeHands() && canSampleHands) resizeHands(sdk, sampleHands())
         if (next != actualInput) {
             if (app != null) InputDebugLog.record { "handle_source side=${menuSide.opposite} input=${next ?: "untracked"}" }
             resetWrist()
@@ -884,7 +897,8 @@ internal class SpatialLauncher(
         val handTapOwns = handTap.update(handPair, eye, now,
             busy = movingShelf.value || placement.value != null || press.held || handleDrag.owner != null ||
                 shortcutMove.source != null ||
-                handPinching || NativeSessionHost.isLayoutEditing() || TerminalImeController.activeState.value ||
+                handPinching || NativeSessionHost.isLayoutEditing() || NativeSessionHost.windowOperationActive() ||
+                TerminalImeController.activeState.value ||
                 NativeSessionHost.appDialog.value != null,
             guide = { side, reading, stage, selectedIndex ->
                 handTapGuide.draw(side, reading, stage, now, selectedIndex, view, ::handTapApp)
@@ -895,7 +909,7 @@ internal class SpatialLauncher(
         if (handTapOwns) WristInputOwnership.handTailUntil = now + 100L
         if (shortcuts.isNotEmpty()) {
             val blocked = handTapOwns || app != null || movingShelf.value || press.held || handleDrag.owner != null ||
-                NativeSessionHost.isLayoutEditing() ||
+                NativeSessionHost.isLayoutEditing() || NativeSessionHost.windowOperationActive() ||
                 TerminalImeController.activeState.value || NativeSessionHost.appDialog.value != null ||
                 WristInputOwnership.controller?.let { it != shortcutMove.source } == true
             if (blocked || view == null) cancelShortcutMove()
@@ -903,6 +917,9 @@ internal class SpatialLauncher(
                 cancelResizeHands()
                 return
             }
+        }
+        if (wantsResizeHands() && canSampleHands) {
+            if (shortcutsBusy()) cancelResizeHands() else resizeHands(sdk, sampleHands())
         }
         val handMode = next == WristInput.HANDS
         val support = if (handMode) handPair?.get(menuSide)?.palm else supportController

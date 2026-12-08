@@ -2,6 +2,10 @@ package io.github.tinmachine.eidolon
 
 import android.os.Build
 import android.util.Log
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -9,7 +13,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 internal enum class SettingsPage(val title: String, vararg val sections: SettingsRoute) {
@@ -42,8 +51,7 @@ internal fun SettingsPanel(
             }
             HorizontalDivider(Modifier.padding(vertical = 10.dp))
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                Column(Modifier.width(205.dp).fillMaxHeight().verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                SettingsScrollColumn(Modifier.width(205.dp), 5.dp) {
                     for (item in SettingsPage.entries) {
                         val select = { onPage(item.sections.first()) }
                         if (item == page) {
@@ -54,8 +62,7 @@ internal fun SettingsPanel(
                     }
                 }
                 key(route) {
-                    Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SettingsScrollColumn(Modifier.weight(1f), 12.dp) {
                         Text(page.title, style = MaterialTheme.typography.titleLarge)
                         // A direct launcher shortcut puts its own section at the top of the page.
                         for (section in page.sections.sortedBy { it != route }) {
@@ -66,6 +73,60 @@ internal fun SettingsPanel(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsScrollColumn(
+    modifier: Modifier,
+    spacing: Dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val scroll = rememberScrollState()
+    Box(modifier.fillMaxHeight()) {
+        Column(Modifier.fillMaxSize().padding(end = 24.dp).verticalScroll(scroll),
+            verticalArrangement = Arrangement.spacedBy(spacing), content = content)
+        if (scroll.maxValue in 1 until Int.MAX_VALUE) {
+            SettingsScrollBar(scroll, Modifier.align(Alignment.CenterEnd))
+        }
+    }
+}
+
+@Composable
+private fun SettingsScrollBar(scroll: ScrollState, modifier: Modifier) {
+    val track = MaterialTheme.colorScheme.onSurface.copy(alpha = .20f)
+    val thumb = MaterialTheme.colorScheme.primary
+    fun thumbHeight(height: Float, minimum: Float): Float =
+        (height * (height / (height + scroll.maxValue))).coerceIn(minOf(minimum, height), height)
+    Canvas(modifier.fillMaxHeight().width(24.dp).pointerInput(scroll) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            val height = size.height.toFloat()
+            val handle = thumbHeight(height, 28.dp.toPx())
+            val travel = height - handle
+            if (travel <= 0f || scroll.maxValue == 0) return@awaitEachGesture
+            val top = travel * (scroll.value.toFloat() / scroll.maxValue)
+            val offset = if (down.position.y in top..(top + handle)) down.position.y - top else handle / 2
+            fun move(y: Float) {
+                val target = ((y - offset) / travel).coerceIn(0f, 1f) * scroll.maxValue
+                scroll.dispatchRawDelta(target - scroll.value)
+            }
+            down.consume()
+            move(down.position.y)
+            do {
+                val drag = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                move(drag.position.y)
+                drag.consume()
+            } while (drag.pressed)
+        }
+    }) {
+        val width = 6.dp.toPx()
+        val left = (size.width - width) / 2
+        val handle = thumbHeight(size.height, 28.dp.toPx())
+        val top = (size.height - handle) * (scroll.value.toFloat() / scroll.maxValue.coerceAtLeast(1))
+        val radius = CornerRadius(width / 2)
+        drawRoundRect(track, Offset(left, 0f), Size(width, size.height), radius)
+        drawRoundRect(thumb, Offset(left, top), Size(width, handle), radius)
     }
 }
 
@@ -83,6 +144,7 @@ internal fun SettingsSection(
     closeSettings: () -> Unit,
     launcherControls: @Composable () -> Unit,
     anchorControls: @Composable (Boolean) -> Unit,
+    spatialInputControls: @Composable () -> Unit,
 ) {
     when (section) {
         SettingsRoute.CONNECTIONS -> {
@@ -122,6 +184,7 @@ internal fun SettingsSection(
         }
         SettingsRoute.SHORTCUTS -> {
             InputShortcutSettings()
+            spatialInputControls()
         }
         SettingsRoute.LAYOUT -> {
             WindowDragControls()

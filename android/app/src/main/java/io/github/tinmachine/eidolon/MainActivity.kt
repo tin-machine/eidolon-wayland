@@ -123,7 +123,8 @@ class MainActivity : AppSystemActivity() {
         }
     }
     private val keyboard: PhysicalKeyboard by lazy {
-        PhysicalKeyboard(this, onOpenLauncher = { spatialLauncher.open() }) { TerminalImeController.toggle() }
+        PhysicalKeyboard(this, onOpenLauncher = { spatialLauncher.open() },
+            onImeToggle = { TerminalImeController.toggle() }, onShortcut = { microgestures.prepareKey(it) })
     }
     private val mouse by lazy { PhysicalMouse(applicationContext, nativePanels) }
     private var settingsWindow: Entity? = null
@@ -131,6 +132,19 @@ class MainActivity : AppSystemActivity() {
     private val settingsRoute = mutableStateOf(SettingsRoute.TOP)
     private val settingsResumeCount = mutableIntStateOf(0)
     private val windowMotion by lazy { WindowMotionSettings(applicationContext) }
+    private val microgestures by lazy {
+        MicrogestureInput(SpatialInputStore(applicationContext),
+            focused = { ownsScene() && resumed && observedXr == "FOCUSED" },
+            hands = { spatialLauncher.sampleShortcutHands() },
+            inputBusy = {
+                spatialLauncher.shortcutsBusy() || nativePanels.shortcutsBusy() ||
+                    NativeSessionHost.isLayoutEditing() || NativeSessionHost.appDialog.value != null
+            },
+            shortcutSettingsOpen = {
+                NativeSessionHost.shownSettings.value.let { it == SettingsRoute.KEYBOARD || it == SettingsRoute.SHORTCUTS }
+            },
+            panels = nativePanels, toggleHud = hud::toggle, openLauncher = { spatialLauncher.open() })
+    }
     private var handExtensions = emptySet<String>()
     private val spatialLauncher: SpatialLauncher by lazy {
         SpatialLauncher(applicationContext, ::ownsScene, { view, window ->
@@ -234,7 +248,7 @@ class MainActivity : AppSystemActivity() {
     private var themePickerToken: String? = null
 
     override fun registerFeatures(): List<SpatialFeature> =
-        listOf(VRFeature(this), ComposeFeature())
+        listOf(VRFeature(this, handMicrogestureLocomotion = false), ComposeFeature())
 
     override fun registerRequiredOpenXRExtensions(): List<String> {
         val defaults = super.registerRequiredOpenXRExtensions()
@@ -302,6 +316,11 @@ class MainActivity : AppSystemActivity() {
         mousepadAnchor.bind(scene, epoch)
         nativePanels.sceneReady(epoch, scene)
         spatialLauncher.bind(scene, systemManager.findSystem<SceneObjectSystem>())
+        val microgestureSystem = runCatching {
+            systemManager.findSystem<com.meta.spatial.toolkit.MicrogesturesSystem>()
+        }.getOrNull()
+        microgestures.bind(microgestureSystem, "XR_META_hand_tracking_microgestures" in handExtensions)
+        Log.i(TAG, "microgestures_listener_available=${microgestures.available}")
         hud.bind(scene, epoch)
         hud.setActive(resumed && observedXr in setOf("VISIBLE", "FOCUSED"))
         refreshMouseScene()
@@ -362,13 +381,14 @@ class MainActivity : AppSystemActivity() {
                                 { TermuxServiceSettings(this@MainActivity, settingsResumeCount.intValue, ::openTermux) },
                                 hud, windowMotion, ::playMotionPreview, motionPreview::cancel,
                                 { MouseToggle(mouse.enabled.value) { if (ownsScene()) mouse.toggle() } }, close,
-                                { spatialLauncher.Presets() }, { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) })
+                                { spatialLauncher.Presets() }, { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) },
+                                { SpatialInputSettings(microgestures) })
                         }
                     }
                 }
             } },
             settingsCreator = { UIPanelSettings(
-                shape = QuadShapeOptions(width = 1.63f, height = 1.12f),
+                shape = QuadShapeOptions(width = 2.445f, height = 2.24f),
                 display = DpPerMeterDisplayOptions(),
                 style = PanelStyleOptions(themeResourceId = R.style.EidolonTheme),
             ) },
@@ -482,6 +502,7 @@ class MainActivity : AppSystemActivity() {
     }
 
     override fun onPause() {
+        microgestures.invalidate()
         motionPreview.cancel()
         windowTransition.cancel()
         videoPanel.cancelMove()
@@ -588,6 +609,7 @@ class MainActivity : AppSystemActivity() {
             }
         }
         if (!focused) {
+            microgestures.invalidate()
             motionPreview.cancel()
             windowTransition.cancel()
             videoPanel.cancelMove()
@@ -599,6 +621,7 @@ class MainActivity : AppSystemActivity() {
     }
 
     override fun onSpatialShutdown() {
+        microgestures.close()
         closeSettingsWindow()
         motionPreview.sceneClosing()
         windowTransition.sceneClosing()
