@@ -64,6 +64,8 @@ import com.meta.spatial.toolkit.Visible
 import com.meta.spatial.toolkit.getAbsoluteTransform
 
 private const val HAND_SOURCE = -1L
+private const val SHORTCUT_LEFT_HAND = -2L
+private const val SHORTCUT_RIGHT_HAND = -3L
 internal const val APP_SHELF_WIDTH = 2.4f
 internal const val APP_SHELF_HEIGHT = 1.5f
 private const val SHELF_DP_PER_METER = 540f
@@ -170,6 +172,9 @@ internal class SpatialLauncher(
     private val placement = mutableStateOf<Placement?>(null)
     private data class Shortcut(val entity: Entity, val target: LauncherTarget, val bounds: Rect, val showDesktopId: Boolean)
     private val shortcuts = androidx.compose.runtime.mutableStateMapOf<Long, Shortcut>()
+    private val shortcutMove = ShortcutButtonMove()
+    private val movingShortcut = mutableStateOf<Long?>(null)
+    private var shortcutClickBlockedUntil = 0L
     private var active = false
     private var reportedInputError = false
     private var lastInputFrameMs = 0L
@@ -181,6 +186,7 @@ internal class SpatialLauncher(
                 if (lastInputFrameMs != 0L && now - lastInputFrameMs > 150L) {
                     // Drop stale grip samples, but keep the selected app available for another grab.
                     if (handleDrag.owner != null) InputDebugLog.record { "handle_cancel reason=stale_frame" }
+                    cancelShortcutMove()
                     cancelResizeHands()
                     resetWrist()
                     handTapGuide.close()
@@ -207,10 +213,11 @@ internal class SpatialLauncher(
                 handTapGrip.cancel()
                 handTap.reset()
                 runCatching { handTapGuide.close() }
+                runCatching { cancelShortcutMove() }
                 runCatching { resetWrist() }
             }
             val searching = actualInput == null && placement.value == null && !movingShelf.value &&
-                !shelfAnchor.busy && !handTap.needsTracking && handTapPanel == null && !wantsResizeHands()
+                !shelfAnchor.busy && !handTap.needsTracking && handTapPanel == null && shortcuts.isEmpty() && !wantsResizeHands()
             handler.postDelayed(this, if (searching) 75L else 25L)
         }
     }
@@ -393,14 +400,18 @@ internal class SpatialLauncher(
                     val shortcut = shortcuts[entity.id]
                     if (shortcut != null) {
                         OutlinedCard(onClick = {
-                            if (active && live()) NativeSessionHost.openLauncherApp(shortcut.target)?.let {
+                            if (shortcutCanClick()) NativeSessionHost.openLauncherApp(shortcut.target)?.let {
                                 android.widget.Toast.makeText(appContext, it, android.widget.Toast.LENGTH_SHORT).show()
                             }
                         }, modifier = Modifier.fillMaxSize(), colors = CardDefaults.outlinedCardColors(containerColor = shelfCardColor),
-                            border = BorderStroke(1.dp, shelfCardOutline)) {
+                            border = if (movingShortcut.value == entity.id) BorderStroke(3.dp, Color(0xFF83C7FF))
+                                else BorderStroke(1.dp, shelfCardOutline)) {
                             ShelfAppFace(NativeSessionHost.resolveLauncherApp(shortcut.target), shortcut.showDesktopId,
                                 Modifier.fillMaxSize()) {
-                                TextButton(onClick = { shortcuts.remove(entity.id)?.entity?.destroy() }) { Text("削除") }
+                                if (movingShortcut.value == entity.id) Text("移動中", color = Color(0xFF83C7FF))
+                                else TextButton(onClick = {
+                                    if (shortcutCanClick()) shortcuts.remove(entity.id)?.entity?.destroy()
+                                }) { Text("削除") }
                             }
                         }
                     }
@@ -586,6 +597,7 @@ internal class SpatialLauncher(
             shortcuts.values.forEach { it.entity.setComponent(Visible(true)) }
             handler.post(frame)
         } else {
+            cancelShortcutMove()
             cancelResizeHands()
             shelfAnchor.cancel(scene)
             NativeSessionHost.cancelLauncherPlacement()
@@ -812,6 +824,7 @@ internal class SpatialLauncher(
 
     private fun updateWrist() {
         if (handTapGrip.drag != null) {
+            cancelShortcutMove()
             handTap.reset()
             handTapGuide.close()
             if (wrist != null) dropWrist()
@@ -866,10 +879,11 @@ internal class SpatialLauncher(
         }
         val now = SystemClock.elapsedRealtime()
         if (!handTap.needsTracking) handTapGuide.close()
-        val view = if (handTap.needsTracking || next != null) viewer() else null
+        val view = if (handTap.needsTracking || next != null || shortcuts.isNotEmpty()) viewer() else null
         val eye = view?.t?.let { HandTapPoint(it.x, it.y, it.z) }
         val handTapOwns = handTap.update(handPair, eye, now,
             busy = movingShelf.value || placement.value != null || press.held || handleDrag.owner != null ||
+                shortcutMove.source != null ||
                 handPinching || NativeSessionHost.isLayoutEditing() || TerminalImeController.activeState.value ||
                 NativeSessionHost.appDialog.value != null,
             guide = { side, reading, stage, selectedIndex ->
@@ -879,6 +893,17 @@ internal class SpatialLauncher(
         )
         handTapGuide.flushIcons()
         if (handTapOwns) WristInputOwnership.handTailUntil = now + 100L
+        if (shortcuts.isNotEmpty()) {
+            val blocked = handTapOwns || app != null || movingShelf.value || press.held || handleDrag.owner != null ||
+                NativeSessionHost.isLayoutEditing() || NativeSessionHost.windowOperationActive() ||
+                TerminalImeController.activeState.value || NativeSessionHost.appDialog.value != null ||
+                WristInputOwnership.controller?.let { it != shortcutMove.source } == true
+            if (blocked || view == null) cancelShortcutMove()
+            else if (updateShortcutMove(sdk, view, if (canSampleHands) sampleHands() else null)) {
+                cancelResizeHands()
+                return
+            }
+        }
         val handMode = next == WristInput.HANDS
         val support = if (handMode) handPair?.get(menuSide)?.palm else supportController
         if (app is Placement.Window) {
@@ -928,6 +953,60 @@ internal class SpatialLauncher(
             false
         }
         if (hand?.aim != null) updateHandInput(sdk, hand.aim, hand.pinching, captured)
+    }
+
+    private fun shortcutCanClick() = active && live() && shortcutMove.source == null &&
+        SystemClock.elapsedRealtime() >= shortcutClickBlockedUntil
+
+    private fun updateShortcutMove(sdk: Scene, view: Pose, handPair: WristHandTracking.Pair?): Boolean {
+        val inputs = buildList {
+            for (side in WristSide.entries) {
+                val hand = handPair?.get(side)
+                val squeeze = if (side.left) ButtonBits.ButtonSqueezeL else ButtonBits.ButtonSqueezeR
+                val trigger = if (side.left) ButtonBits.ButtonTriggerL else ButtonBits.ButtonTriggerR
+                val controller = if (controller(side.left) != null) controllerPointer(side) else null
+                // Treat a primary press as unavailable, so switching buttons while held cannot start a grab.
+                if (controller != null && (controller.source == shortcutMove.source || controller.buttons and trigger == 0)) {
+                    add(ShortcutButtonMove.Pointer(controller.source, controller.aim, controller.buttons and squeeze != 0))
+                }
+                val handSource = if (side.left) SHORTCUT_LEFT_HAND else SHORTCUT_RIGHT_HAND
+                if (hand?.aim != null && (handSource == shortcutMove.source || !hand.pinching)) {
+                    add(ShortcutButtonMove.Pointer(handSource, hand.aim, hand.gripping))
+                }
+            }
+        }
+        val update = shortcutMove.sample(view.t, inputs) { aim ->
+            val hit = sdk.lineSegmentIntersect(aim.t, aim * Vector3(0f, 0f, 8f))?.entity?.id
+            hit?.let(shortcuts::get)?.let { ShortcutButtonMove.Target(it.entity.id, getAbsoluteTransform(it.entity)) }
+        }
+        if (update == null) {
+            // An out-of-range preview keeps its owner and stays at the last valid position.
+            val source = shortcutMove.source ?: return false
+            if (source == SHORTCUT_LEFT_HAND || source == SHORTCUT_RIGHT_HAND) {
+                WristInputOwnership.handTailUntil = SystemClock.elapsedRealtime() + 100L
+            }
+            return true
+        }
+        applyShortcutMove(update)
+        return true
+    }
+
+    private fun cancelShortcutMove() {
+        shortcutMove.cancel()?.let(::applyShortcutMove)
+    }
+
+    private fun applyShortcutMove(update: ShortcutButtonMove.Update) {
+        val moving = update.phase == ShortcutButtonMove.Phase.GRABBED || update.phase == ShortcutButtonMove.Phase.MOVING
+        val hand = update.source == SHORTCUT_LEFT_HAND || update.source == SHORTCUT_RIGHT_HAND
+        if (hand) WristInputOwnership.handTailUntil = SystemClock.elapsedRealtime() + 100L
+        else if (moving) WristInputOwnership.controller = update.source
+        else if (WristInputOwnership.controller == update.source) WristInputOwnership.finishController(update.source)
+        movingShortcut.value = update.target.takeIf { moving }
+        if (!moving) shortcutClickBlockedUntil = SystemClock.elapsedRealtime() + 100L
+        shortcuts[update.target]?.entity?.setComponent(Transform(update.pose))
+        if (update.phase != ShortcutButtonMove.Phase.MOVING) InputDebugLog.record {
+            "shortcut_move state=${update.phase} input=${if (hand) "hand" else "controller"}"
+        }
     }
 
     private fun controllerPointer(side: WristSide): LauncherHandleDrag.Pointer? {
@@ -1123,7 +1202,7 @@ internal class SpatialLauncher(
         press.clear()
         pressed.value = null
         hover.value = null
-        if (handleDrag.owner == null && shelfSource == null && handTapGrip.drag == null)
+        if (handleDrag.owner == null && shortcutMove.source == null && shelfSource == null && handTapGrip.drag == null)
             WristInputOwnership.controller?.let(WristInputOwnership::finishController)
     }
 
