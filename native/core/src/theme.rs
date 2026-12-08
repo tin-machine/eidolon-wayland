@@ -103,10 +103,7 @@ impl Controller {
             .and_then(|bundle| bundle.manifest().ok())
             .as_ref()
             .and_then(MotionCatalog::from_manifest);
-        if selection != ThemeSelection::Off
-            || reduced
-            || controller.value.window_controls != Default::default()
-        {
+        if selection != ThemeSelection::Off || reduced {
             controller.select(selection, reduced, render);
             // Restoring display state must not rewrite valid settings on startup.
             if let Some(pending) = controller.pending.as_mut() {
@@ -203,8 +200,7 @@ impl Controller {
             persist: true,
         };
         if selection == ThemeSelection::Off {
-            match render.request_appearance(None, reduced, Some(self.value.window_controls.clone()))
-            {
+            match render.request_theme(None, reduced) {
                 Ok(revision) => pending.revision = Some(revision),
                 Err(status) => {
                     self.report.loading = false;
@@ -302,11 +298,7 @@ impl Controller {
             match completion.result {
                 Ok(theme) => {
                     let pending = self.pending.as_mut().unwrap();
-                    match render.request_appearance(
-                        Some(theme.clone()),
-                        pending.reduced_motion,
-                        Some(self.value.window_controls.clone()),
-                    ) {
+                    match render.request_theme(Some(theme.clone()), pending.reduced_motion) {
                         Ok(revision) => {
                             pending.theme = Some(theme);
                             pending.source = completion.source;
@@ -443,15 +435,19 @@ mod tests {
         );
         settle(&mut controller, &render);
         assert_eq!(controller.report.selection, ThemeSelection::Builtin);
+        assert_eq!(render.snapshot().window_controls.diameter_m, 0.16);
         let valid = "11111111111111111111111111111111";
         assert_eq!(controller.begin_import(valid, &render), Status::Accepted);
-        directory.bundle(
-            valid,
-            &eidolon_theme::package::encode(&eidolon_theme::cyan_orbit()),
-        );
+        let bundle = eidolon_theme::raster::Bundle::new([
+            ("theme.toml".into(), b"format_version=2\nid='compact'\nname='Compact'\nstyle='style.css'\n[controls]\ndiameter_m=0.10\n[parts.a]\nkind='svg'\nslot='titlebar-end'\nsrc='a.svg'\nsize=[16.0,16.0]".to_vec()),
+            ("style.css".into(), b"#a {opacity:1;}".to_vec()),
+            ("a.svg".into(), br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="cyan"/></svg>"#.to_vec()),
+        ]).unwrap();
+        directory.bundle(valid, &eidolon_theme::package::encode(&bundle));
         assert_eq!(controller.apply_import(valid), Status::Accepted);
         settle(&mut controller, &render);
         assert_eq!(controller.report.selection, ThemeSelection::Imported);
+        assert_eq!(render.snapshot().window_controls.diameter_m, 0.10);
         assert!(controller.report.imported_available);
         assert!(
             !directory
@@ -481,6 +477,7 @@ mod tests {
             Some("SDK_DECORATION_FAILED")
         );
         assert!(render.snapshot().theme_id.is_none());
+        assert_eq!(render.snapshot().window_controls.diameter_m, 0.16);
         assert!(controller.report.imported_available);
         controller.stop();
         drop(controller);
@@ -495,7 +492,8 @@ mod tests {
         restored.select(ThemeSelection::Imported, false, &render);
         settle(&mut restored, &render);
         assert_eq!(restored.report.selection, ThemeSelection::Imported);
-        assert_eq!(render.snapshot().theme_id.as_deref(), Some("cyan-orbit"));
+        assert_eq!(render.snapshot().theme_id.as_deref(), Some("compact"));
+        assert_eq!(render.snapshot().window_controls.diameter_m, 0.10);
         restored.stop();
         drop(restored);
         render.request_stop();

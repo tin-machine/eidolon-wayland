@@ -568,8 +568,17 @@ color = "#FFD75A"
     fn optional_controls_are_v2_only_and_old_themes_keep_defaults() {
         assert!(Manifest::parse(SOURCE).unwrap().controls.is_none());
         let source = include_str!("../assets/cyan-orbit/theme.toml");
-        let configured = format!(
-            "{source}\n[controls]\nanchor='bottom-left'\ndiameter_m=0.1\ngap_m=0.03\noffset_m=[0.1,0.0]\n"
+        assert_eq!(
+            Manifest::parse(source)
+                .unwrap()
+                .controls
+                .unwrap()
+                .diameter_m,
+            0.16
+        );
+        let configured = source.replace(
+            "diameter_m = 0.16",
+            "anchor='bottom-left'\ndiameter_m=0.1\ngap_m=0.03\noffset_m=[0.1,0.0]",
         );
         let controls = Manifest::parse(&configured).unwrap().controls.unwrap();
         assert_eq!(

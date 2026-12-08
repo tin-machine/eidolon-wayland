@@ -22,7 +22,6 @@ pub struct Value {
     pub reduced_motion: bool,
     pub imported: Option<Arc<[u8]>>,
     pub imported_hud: Option<hud::Profile>,
-    pub window_controls: WindowControls,
     pub hud_preferences: HudPreferences,
 }
 
@@ -37,8 +36,9 @@ struct Preferences {
     selection: ThemeSelection,
     reduced_motion: bool,
     imported_package: Option<String>,
-    #[serde(default)]
-    window_controls: WindowControls,
+    // Read schema 1 without ever writing a second copy of the theme layout.
+    #[serde(default, rename = "window_controls", skip_serializing)]
+    legacy_controls: Option<WindowControls>,
     #[serde(default)]
     hud: HudPreferences,
 }
@@ -188,7 +188,10 @@ fn preferences(root: &Path) -> Result<Option<Preferences>, &'static str> {
     let settings: Preferences =
         serde_json::from_slice(&bytes).map_err(|_| "THEME_STORAGE_INVALID")?;
     if !matches!(settings.schema, 1 | 2)
-        || !settings.window_controls.valid()
+        || settings
+            .legacy_controls
+            .as_ref()
+            .is_some_and(|layout| !layout.valid())
         || !settings
             .hud
             .with_appearance(hud::Profile::default())
@@ -209,7 +212,7 @@ type Load = (Value, bool, bool, Option<&'static str>);
 fn read_package(
     root: &Path,
     digest: &str,
-) -> Result<(Arc<[u8]>, eidolon_theme::manifest::Manifest), &'static str> {
+) -> Result<(Arc<[u8]>, Option<hud::Profile>), &'static str> {
     let bytes = eidolon_theme::package::read_file(&root.join(package_name(digest)), unsafe {
         libc::getuid()
     })
@@ -219,7 +222,7 @@ fn read_package(
     }
     let bundle = eidolon_theme::package::decode(&bytes).map_err(|_| "THEME_PACKAGE_INVALID")?;
     let manifest = bundle.manifest().map_err(|_| "THEME_PACKAGE_INVALID")?;
-    Ok((Arc::from(bytes), manifest))
+    Ok((Arc::from(bytes), manifest.hud))
 }
 
 fn load(root: &Path) -> Result<Load, &'static str> {
@@ -227,30 +230,18 @@ fn load(root: &Path) -> Result<Load, &'static str> {
         let mut value = Value {
             selection: prefs.selection,
             reduced_motion: prefs.reduced_motion,
-            window_controls: prefs.window_controls,
             hud_preferences: prefs.hud,
             ..Value::default()
         };
-        // Schema 1 serialized the effective 8 cm factory layout even without a user override.
-        let old_default = WindowControls {
-            diameter_m: 0.08,
-            ..Default::default()
-        };
-        let mut upgrade_controls = prefs.schema == 1 && value.window_controls == old_default;
         let mut error = None;
         if let Some(digest) = prefs.imported_package {
             match read_package(root, &digest) {
-                Ok((bytes, manifest)) => {
-                    if manifest.controls.as_ref() == Some(&old_default) {
-                        upgrade_controls = false;
-                    }
+                Ok((bytes, appearance)) => {
                     value.imported = Some(bytes);
-                    value.imported_hud = manifest
-                        .hud
-                        .map(|profile| value.hud_preferences.with_appearance(profile));
+                    value.imported_hud =
+                        appearance.map(|profile| value.hud_preferences.with_appearance(profile));
                 }
                 Err(reason) => {
-                    upgrade_controls = false;
                     error = Some(reason);
                     if value.selection == ThemeSelection::Imported {
                         value.selection = ThemeSelection::Off;
@@ -258,10 +249,8 @@ fn load(root: &Path) -> Result<Load, &'static str> {
                 }
             }
         }
-        if upgrade_controls {
-            value.window_controls = WindowControls::default();
-        }
-        return Ok((value, true, upgrade_controls, error));
+        let migrate = error.is_none() && (prefs.schema == 1 || prefs.legacy_controls.is_some());
+        return Ok((value, true, migrate, error));
     }
     let legacy = root.join(LEGACY);
     if !legacy.try_exists().map_err(|_| "THEME_STORAGE_IO")? {
@@ -295,10 +284,6 @@ fn decode_legacy(bytes: &[u8]) -> Result<Value, &'static str> {
     if selection == ThemeSelection::Imported && imported.is_none() {
         return Err("THEME_STORAGE_INVALID");
     }
-    let window_controls = (selection == ThemeSelection::Imported)
-        .then(|| manifest.as_ref().and_then(|theme| theme.controls.clone()))
-        .flatten()
-        .unwrap_or_default();
     let imported_hud = manifest.and_then(|theme| theme.hud);
     let hud_preferences = imported_hud
         .as_ref()
@@ -309,7 +294,6 @@ fn decode_legacy(bytes: &[u8]) -> Result<Value, &'static str> {
         reduced_motion: bytes[9] == 1,
         imported,
         imported_hud,
-        window_controls,
         hud_preferences,
     })
 }
@@ -352,7 +336,7 @@ fn save(root: &Path, value: &Value) -> Result<(), &'static str> {
         selection: value.selection,
         reduced_motion: value.reduced_motion,
         imported_package,
-        window_controls: value.window_controls.clone(),
+        legacy_controls: None,
         hud: value.hud_preferences.clone(),
     };
     let bytes = serde_json::to_vec(&prefs).map_err(|_| "THEME_STORAGE_INVALID")?;
@@ -486,54 +470,26 @@ mod tests {
     }
 
     #[test]
-    fn old_implicit_diameter_upgrades_once_and_explicit_layouts_survive() {
+    fn upgrades_old_settings_without_copying_window_controls() {
         let parent = private_parent();
         let root = open(&parent).unwrap();
-        let saved = WindowControls {
-            diameter_m: 0.08,
-            ..Default::default()
-        };
-        let mut prefs = Preferences {
-            schema: 1,
-            selection: ThemeSelection::Builtin,
-            imported_package: None,
-            reduced_motion: true,
-            window_controls: saved.clone(),
-            hud: Default::default(),
-        };
-        let seed = |prefs: &Preferences| {
-            publish(&root, SETTINGS, &serde_json::to_vec(prefs).unwrap()).unwrap()
-        };
-        seed(&prefs);
-        let (store, loaded) = Store::start(Some(&parent)).unwrap();
-        assert_eq!(loaded.window_controls.diameter_m, 0.16);
-        assert!(loaded.reduced_motion);
-        drop(store);
-        assert_eq!(preferences(&root).unwrap().unwrap().schema, 2);
-        assert!(!load(&root).unwrap().2);
-
-        prefs.window_controls.diameter_m = 0.10;
-        seed(&prefs);
-        assert_eq!(load(&root).unwrap().0.window_controls.diameter_m, 0.10);
-        prefs.window_controls = saved.clone();
-        prefs.schema = 2;
-        seed(&prefs);
-        assert_eq!(load(&root).unwrap().0.window_controls, saved);
-
-        let source = include_str!("../../theme/assets/cyan-orbit/theme.toml");
-        let manifest = format!("{source}\n[controls]\ndiameter_m=0.08\n");
-        let bundle =
-            eidolon_theme::raster::Bundle::new([("theme.toml".into(), manifest.into_bytes())])
-                .unwrap();
-        let bytes = eidolon_theme::package::encode(&bundle);
-        let digest = package_digest(&bytes);
-        publish(&root, &package_name(&digest), &bytes).unwrap();
-        prefs.schema = 1;
-        prefs.imported_package = Some(digest);
-        seed(&prefs);
-        let (loaded, _, migrate, error) = load(&root).unwrap();
-        assert!(error.is_none() && !migrate);
-        assert_eq!(loaded.window_controls, saved);
+        for diameter in [0.08, 0.10] {
+            let legacy = serde_json::json!({
+                "schema": 1, "selection": "builtin", "reduced_motion": true,
+                "imported_package": null, "hud": {},
+                "window_controls": {"anchor": "bottom-left", "diameter_m": diameter}
+            });
+            publish(&root, SETTINGS, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let (store, loaded) = Store::start(Some(&parent)).unwrap();
+            assert_eq!(loaded.selection, ThemeSelection::Builtin);
+            assert!(loaded.reduced_motion);
+            drop(store);
+            let stored: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(root.join(SETTINGS)).unwrap()).unwrap();
+            assert_eq!(stored["schema"], 2);
+            assert!(stored.get("window_controls").is_none());
+            assert!(!load(&root).unwrap().2);
+        }
         std::fs::remove_dir_all(parent).unwrap();
     }
 

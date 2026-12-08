@@ -3,6 +3,9 @@ id = "cyan-orbit"
 name = "Cyan Orbit"
 style = "style.css"
 
+[controls]
+diameter_m = 0.16
+
 [parts.ring-outer]
 kind = "svg-mask"
 src = "assets/outer.svg"
