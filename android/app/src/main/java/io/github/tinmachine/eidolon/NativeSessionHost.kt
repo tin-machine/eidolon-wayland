@@ -2340,18 +2340,23 @@ object NativeSessionHost {
     class WindowOperationTicket internal constructor(val control:WindowControlTicket,val source:Long,val kind:String) {
         @Volatile var phase:String=kind;internal set
         internal var resizeInput: InputIntentSerial.Trial? = null
+        internal var preserveFocus = false
     }
     data class WindowMoveTicket(val operation:WindowOperationTicket) {
         val control get()=operation.control
         val source get()=operation.source
     }
     private val windowOperation=AtomicReference<WindowOperationTicket?>(null)
+    internal fun windowOperationActive(): Boolean = windowOperation.get() != null
     private val windowOperationCompletions=ConcurrentHashMap<String,String>()
-    fun beginWindowMove(target:JSONObject,runtime:Long,revision:Long,source:Long):WindowMoveTicket? = inputIntents.serial {
+    fun beginWindowMove(target:JSONObject,runtime:Long,revision:Long,source:Long,
+                        preserveFocus:Boolean=false):WindowMoveTicket? = inputIntents.serial {
         check(Looper.myLooper()==Looper.getMainLooper())
         if(windowOperation.get()!=null || source==0L || panelTextInputs.isNotEmpty()) return@serial null
-        val control=beginWindowControl(target,runtime,revision) ?: return@serial null
-        val owner=WindowOperationTicket(control,source,"move")
+        val control = if (preserveFocus) placementWithoutFocus(target, runtime, revision)
+            else beginWindowControl(target,runtime,revision)
+        if (control == null) return@serial null
+        val owner=WindowOperationTicket(control,source,"move").also { it.preserveFocus = preserveFocus }
         if(windowOperation.compareAndSet(null,owner)) WindowMoveTicket(owner).also { RuntimeUiChanges.invalidate() } else null
     }
     fun windowOperationCurrent(ticket:WindowOperationTicket):Boolean = inputIntents.serial {
@@ -2370,15 +2375,18 @@ object NativeSessionHost {
             owner.optString(it) == candidate.optString(it)
         } else targetIdentity(owner) == targetIdentity(candidate)
     }
+    private fun movementBlocksKeyboard(target: String, runtime: Long = handle): Boolean =
+        windowOperation.get()?.preserveFocus != true && movingTarget(target, runtime)
     fun finishWindowMove(ticket:WindowMoveTicket,restore:Boolean) {
         if(!windowOperation.compareAndSet(ticket.operation,null)) return
-        if(restore && ticket.control.intent==inputIntents.get()) windowControl(ticket.control,"focus")
+        if(restore && !ticket.operation.preserveFocus && ticket.control.intent==inputIntents.get()) windowControl(ticket.control,"focus")
     }
     fun submitWindowMovePose(ticket:WindowMoveTicket,pose:JSONObject):String? = inputIntents.serial {
         if(!windowMoveCurrent(ticket) || !PanelPoseCodec.valid(pose) || poseCompletions.size>=16) return@serial null
         val request=requests.incrementAndGet().toString();poseCompletions.start(request, ticket.control.runtime)
         val code=NativeBridge.nativeCommand(ticket.control.runtime,JSONObject().put("schema",1).put("type","set_pose_control")
-            .put("request_id",request).put("target",JSONObject(ticket.control.target)).put("pose",pose).put("controls_revision",ticket.control.revision).toString())
+            .put("request_id",request).put("target",JSONObject(ticket.control.target)).put("pose",pose)
+            .put("controls_revision",ticket.control.revision).put("preserve_input",ticket.operation.preserveFocus).toString())
         BuildHooks.windowControlRequested("move",ticket.control.runtime,ticket.control.target,ticket.control.revision,request,code)
         if(code!=NativeBridge.ACCEPTED) {poseCompletions.remove(request);return@serial null}
         request
@@ -2702,9 +2710,22 @@ object NativeSessionHost {
     internal fun forgetWindowGroupGeometry(request:String) {groupGeometryCompletions.remove(request)}
     internal fun windowGroupGeometryPending()=groupGeometryCompletions.size
 
-    internal fun beginSummonPose(target: JSONObject, runtime: Long, revision: Long): WindowOperationTicket? =
+    private fun placementWithoutFocus(target: JSONObject, runtime: Long, revision: Long): WindowControlTicket? {
+        if (revision < 0 || summonInputIntent(preserveFocus = true) == null ||
+            inputTarget(target.toString(), runtime) == null) return null
+        val focused = keyboardFocus
+        val state = shortcutRuntime(runtime) ?: return null
+        val input = state.optJSONObject("app")?.optJSONObject("input") ?: return null
+        val pointer = input.optJSONObject("pointer") ?: return null
+        if (pointer.optInt("pressed", -1) != 0 || pointer.optBoolean("popup_grab", true)) return null
+        val sameWindow = focused?.runtime == runtime && targetIdentity(JSONObject(focused.target)) == targetIdentity(target)
+        if (imeRawBlocked.get() && (focused == null || sameWindow)) return null
+        return WindowControlTicket(runtime, target.toString(), inputIntents.get(), revision)
+    }
+
+    internal fun beginSummonPose(target: JSONObject, runtime: Long, revision: Long, preserveFocus: Boolean = false): WindowOperationTicket? =
         inputIntents.serial {
-            if (summonInputIntent() == null) return@serial null
+            if (summonInputIntent(preserveFocus) == null) return@serial null
             val body = runCatching { JSONObject(NativeBridge.nativeUiSnapshot(runtime, false)).getJSONObject("runtime") }.getOrNull()
                 ?: return@serial null
             val pointer = body.optJSONObject("app")?.optJSONObject("input")?.optJSONObject("pointer")
@@ -2712,19 +2733,75 @@ object NativeSessionHost {
                 body.getJSONObject("render").optLong("theme_revision", -1) != revision) {
                 return@serial null
             }
-            val control = beginWindowControl(target, runtime, revision) ?: return@serial null
-            val operation = WindowOperationTicket(control, 0L, "summon")
+            val control = (if (preserveFocus) placementWithoutFocus(target, runtime, revision)
+                else beginWindowControl(target, runtime, revision)) ?: return@serial null
+            val operation = WindowOperationTicket(control, 0L, "summon").also { it.preserveFocus = preserveFocus }
             if (!windowOperation.compareAndSet(null, operation)) return@serial null
             RuntimeUiChanges.invalidate()
             operation
         }
 
-    internal fun summonInputIntent(): Long? = inputIntents.serial {
+    internal fun summonInputIntent(preserveFocus: Boolean = false): Long? = inputIntents.serial {
         inputIntents.get().takeIf {
             runtimeAdmission.open() && activityVisible.get() && xrState.get() == "FOCUSED" && !editing.get() &&
                 !debugSdkLease.blocksProduct() && !spatialShelfOpen && !launcherExpanded.value &&
-                windowOperation.get() == null && panelTextInputs.isEmpty() && !imeRawBlocked.get()
+                windowOperation.get() == null && panelTextInputs.isEmpty() && (preserveFocus || !imeRawBlocked.get())
         }
+    }
+
+    internal data class ShortcutFocus(
+        val target: InputTarget,
+        val token: String,
+        val intent: Long,
+        val app: String?,
+    )
+
+    internal fun shortcutAppIds(): List<String> = (listOf(handle) + otherWorkspaceRuntimes()).distinct().flatMap { runtime ->
+        val windows = shortcutRuntime(runtime)?.optJSONObject("app")?.optJSONArray("windows")
+        (0 until (windows?.length() ?: 0)).mapNotNull { i ->
+            (windows?.optJSONObject(i)?.opt("app_id") as? String)?.let(SpatialInputBindings::appKey)
+        }
+    }.distinct().sorted()
+
+    private fun shortcutRuntime(runtime: Long): JSONObject? = runCatching {
+        JSONObject(NativeBridge.nativeUiSnapshot(runtime, false)).optJSONObject("runtime")
+    }.getOrNull()
+
+    internal fun shortcutFocus(): ShortcutFocus? = inputIntents.serial {
+        val focus = keyboardFocus ?: return@serial null
+        val target = inputTarget(focus.target, focus.runtime) ?: return@serial null
+        val id = JSONObject(focus.target).optString("window")
+        val windows = shortcutRuntime(focus.runtime)?.optJSONObject("app")?.optJSONArray("windows")
+        val app = (0 until (windows?.length() ?: 0)).firstNotNullOfOrNull { i ->
+            (windows?.optJSONObject(i)?.takeIf { it.optString("window") == id }
+                ?.opt("app_id") as? String)?.let(SpatialInputBindings::appKey)
+        }
+        ShortcutFocus(target, focus.token, inputIntents.get(), app)
+    }
+
+    internal fun focusShortcutWindow(target: InputTarget, original: ShortcutFocus?): Boolean = inputIntents.serial {
+        if (summonInputIntent() == null || shortcutFocus() != original || inputTarget(target.target, target.runtime) != target) {
+            return@serial false
+        }
+        val key = JSONObject(target.target)
+        val revision = shortcutRuntime(target.runtime)?.optJSONObject("render")?.optLong("theme_revision", -1) ?: -1
+        if (revision < 0) return@serial false
+        val ticket = beginWindowControl(key, target.runtime, revision) ?: return@serial false
+        // Use the existing reset/ACK path for the primary runtime and the existing
+        // native focus control for companion runtimes.
+        if (target.runtime == handle) windowControl(ticket, "focus")
+        else focusAfterSummon(ticket)
+        true
+    }
+
+    internal fun footScrollShortcut(original: ShortcutFocus?, backward: Boolean): Boolean = inputIntents.serial {
+        if (original?.app != SpatialInputBindings.FOOT || summonInputIntent() != original.intent ||
+            shortcutFocus() != original) return@serial false
+        val focus = keyboardFocus ?: return@serial false
+        NativeBridge.nativeCommand(focus.runtime, JSONObject().put("schema", 1).put("type", "foot_scroll")
+            .put("request_id", requests.incrementAndGet().toString()).put("target", JSONObject(focus.target))
+            .put("input_epoch", focus.epoch).put("focus_token", focus.token).put("backward", backward).toString()
+        ) == NativeBridge.ACCEPTED
     }
 
     internal fun submitSummonPose(ticket: WindowOperationTicket, action: JSONObject, group: JSONObject? = null): String? = inputIntents.serial {
@@ -2734,7 +2811,7 @@ object NativeSessionHost {
         poseCompletions.start(request, ticket.control.runtime)
         val command = JSONObject().put("schema", 1).put("type", "summon_pose_control").put("request_id", request)
             .put("target", JSONObject(ticket.control.target)).put("controls_revision", ticket.control.revision).put("action", action)
-            .put("group", group ?: JSONObject.NULL)
+            .put("group", group ?: JSONObject.NULL).put("preserve_input", ticket.preserveFocus)
         if (NativeBridge.nativeCommand(ticket.control.runtime, command.toString()) == NativeBridge.ACCEPTED) request
         else {
             poseCompletions.remove(request)
@@ -3593,16 +3670,20 @@ object NativeSessionHost {
         if (imeRawBlocked.get()) return false // Android IME owns physical ingress until reset/disable ACKs.
         if(BuildHooks.imeProbeActive()) {BuildHooks.imeProbePhysicalKey();return false}
         val focus = keyboardFocus ?: return false
-        if (movingTarget(focus.target, focus.runtime) || !windowGroupInputAllowed(focus.runtime,JSONObject(focus.target))) return false
+        if (movementBlocksKeyboard(focus.target, focus.runtime) || !windowGroupInputAllowed(focus.runtime,JSONObject(focus.target))) return false
         if (editing.get() || panelTextInputs.isNotEmpty() || !ownsWorkspaceRuntime(focus.runtime) || !activityVisible.get() || xrState.get() != "FOCUSED") return false
+        val code = enqueuePhysicalKey(focus, event)
+        if (code !in setOf(NativeBridge.ACCEPTED, NativeBridge.INVALID_ARGUMENT)) resetInput()
+        return code != NativeBridge.INVALID_ARGUMENT
+    }
+
+    private fun enqueuePhysicalKey(focus: KeyboardFocus, event: KeyEvent): Int {
         val key = JSONObject().put("device", event.deviceId).put("scan_code", event.scanCode).put("key_code", event.keyCode)
             .put("action", if (event.action == KeyEvent.ACTION_DOWN) "pressed" else "released").put("repeat", event.repeatCount)
             .put("meta", event.metaState).put("time_ms", event.eventTime and 0xffffffffL)
-        val code = NativeBridge.nativeCommand(focus.runtime, JSONObject().put("schema", 1).put("type", "key")
+        return NativeBridge.nativeCommand(focus.runtime, JSONObject().put("schema", 1).put("type", "key")
             .put("request_id", requests.incrementAndGet().toString()).put("target", JSONObject(focus.target))
             .put("input_epoch", focus.epoch).put("focus_token", focus.token).put("key", key).toString())
-        if (code !in setOf(NativeBridge.ACCEPTED, NativeBridge.INVALID_ARGUMENT)) resetInput()
-        return code != NativeBridge.INVALID_ARGUMENT
     }
 
     private fun send(type: String, key: String, value: Any, expectedScene: Long? = null) {
@@ -4295,7 +4376,7 @@ object NativeSessionHost {
                 it.getJSONObject("target").optString("session") == runtime.optJSONObject("app")?.optString("session")
         }
         keyboardFocus = if (!debugSdkLease.blocksProduct() && !editing.get() && runtime.getString("state") == "Ready" && runtime.getBoolean("activity_visible") &&
-            runtime.getString("xr_state") == "FOCUSED" && focused != null && !movingTarget(focused.getJSONObject("target").toString()) && windowGroupInputAllowed(handle,focused.getJSONObject("target")))
+            runtime.getString("xr_state") == "FOCUSED" && focused != null && !movementBlocksKeyboard(focused.getJSONObject("target").toString()) && windowGroupInputAllowed(handle,focused.getJSONObject("target")))
             KeyboardFocus(handle, runtime.getLong("input_resets"), focused.getJSONObject("target").toString(), runtime.getJSONObject("app").getJSONObject("input").getString("focus_token")) else null
         inputIntents.serial {
             if (keyboardOwnerRuntime in otherWorkspaceRuntimes()) keyboardFocus = companionKeyboardFocus()

@@ -25,6 +25,23 @@ class TwoHandWindowResizeTest {
         assertEquals(TwoHandWindowResize.Change.Preview(window, window.size), resize.press(right, ray(.2f, 0f), window))
     }
 
+    @Test fun gripHandoffUsesTheMovedWindowsTiltedPlaneForBothRays() {
+        val resize = TwoHandWindowResize()
+        val pose = ViewerPanelPlacement.facing(Vector3(0f, 1.6f, 0f), Vector3(1f, 1f, 1.5f))!!
+        val moved = window.copy(pose = pose)
+        fun worldRay(x: Float): TwoHandWindowResize.Ray {
+            val origin = pose * Vector3(x, 0f, -1f)
+            return TwoHandWindowResize.Ray(origin, pose * Vector3(x, 0f, 0f) - origin)
+        }
+        assertNull(resize.press(left, worldRay(-.3f), moved, capturedByGrip = true))
+        assertEquals(TwoHandWindowResize.Change.Preview(moved, moved.size),
+            resize.press(right, worldRay(.3f), moved, capturedByGrip = true))
+        val change = resize.move(right, worldRay(.5f)) as TwoHandWindowResize.Change.Preview
+        assertEquals(moved, change.window)
+        assertEquals(1200, change.size.width)
+        assertEquals(800, change.size.height)
+    }
+
     @Test fun alignedHandsStartWithoutJumpAndCanExpandBothAxesBeyondTheWindow() {
         val resize = TwoHandWindowResize()
         begin(resize)

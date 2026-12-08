@@ -8,11 +8,13 @@ import android.view.InputDevice
 import android.view.KeyEvent
 
 /** UI threadで入口だけを判定。文字/ユーザーのkey列をログへ残さない。 */
-class PhysicalKeyboard(
+internal class PhysicalKeyboard(
     context: Context,
     private val onOpenLauncher: (() -> Unit)? = null,
     private val onImeToggle: () -> Boolean = { false },
+    private val onShortcut: (ShortcutChord) -> ShortcutKeyDispatch? = { null },
 ) : InputManager.InputDeviceListener {
+    private val shortcuts = ShortcutKeyPresses()
     private val manager = context.getSystemService(InputManager::class.java)
     private var active=false
     private val consumed = mutableMapOf<Pair<Int, Int>, Long>()
@@ -23,9 +25,9 @@ class PhysicalKeyboard(
         if(active) return
         active=true;manager.registerInputDeviceListener(this, Handler(Looper.getMainLooper()));refreshDevices()
     }
-    fun pause(resetInput: Boolean=true) { active=false;imeShortcut.reset();manager.unregisterInputDeviceListener(this);if(resetInput) NativeSessionHost.resetInput() }
+    fun pause(resetInput: Boolean=true) { active=false;resetShortcutState();manager.unregisterInputDeviceListener(this);if(resetInput) NativeSessionHost.resetInput() }
     /** ownerがfocus/epochを失効させたときにも呼ぶ。受理済みupの消費は維持する。 */
-    fun resetShortcutState() { imeShortcut.reset() }
+    fun resetShortcutState() { imeShortcut.reset(); shortcuts.reset() }
     fun dispatch(event: KeyEvent, source: String = "activity"): Boolean {
         KeyboardIngress.received(source)
         if (event.action !in setOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {KeyboardIngress.outcome("unsupported_action");return false}
@@ -33,6 +35,21 @@ class PhysicalKeyboard(
         val previouslyConsumed = consumed[identity] == event.downTime
         val device = event.device
         val physical = event.deviceId >= 0 && device != null && !device.isVirtual && event.isFromSource(InputDevice.SOURCE_KEYBOARD)
+        val release = event.action == KeyEvent.ACTION_UP || event.isCanceled
+        try {
+            if (shortcuts.owns(event.deviceId, event.keyCode, event.downTime)) return true
+            if (active && physical && !event.isSystem && !release && event.repeatCount == 0 &&
+                shortcuts.down(event.deviceId, event.keyCode, event.downTime, KeyEvent.isModifierKey(event.keyCode)) {
+                    ShortcutChord.fromEvent(event)?.let(onShortcut)
+                }) return true
+            return dispatchExisting(event, identity, previouslyConsumed, physical)
+        } finally {
+            if (release) shortcuts.released(event.deviceId, event.keyCode, event.downTime, event.isCanceled)
+        }
+    }
+
+    private fun dispatchExisting(event: KeyEvent, identity: Pair<Int, Int>, previouslyConsumed: Boolean,
+                                 physical: Boolean): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_L && launcherPresses[event.deviceId] == event.downTime) {
             if (event.action == KeyEvent.ACTION_UP || event.isCanceled) launcherPresses.remove(event.deviceId)
             return true
@@ -108,6 +125,7 @@ class PhysicalKeyboard(
         refreshDevices()
         imeShortcut.deviceChanged(deviceId)
         if (previous != null && keyboardDescriptors[deviceId] != previous) {
+            shortcuts.removed(deviceId)
             consumed.keys.removeAll { it.first == deviceId }
             NativeSessionHost.resetInput("keyboard_replaced")
         } else if (consumed.keys.any { it.first == deviceId }) {
@@ -118,6 +136,7 @@ class PhysicalKeyboard(
     }
     override fun onInputDeviceRemoved(deviceId: Int) {
         imeShortcut.deviceChanged(deviceId)
+        shortcuts.removed(deviceId)
         launcherPresses.remove(deviceId)
         if(!active) return
         val wasKeyboard = keyboardDescriptors.containsKey(deviceId)

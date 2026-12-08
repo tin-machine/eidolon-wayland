@@ -444,6 +444,8 @@ pub enum Command {
         target: crate::surface::TargetKey,
         pose: crate::workspace::PanelPose,
         controls_revision: u64,
+        #[serde(default)]
+        preserve_input: bool,
     },
     SummonPoseControl {
         schema: u32,
@@ -453,6 +455,8 @@ pub enum Command {
         action: crate::workspace::SummonPoseAction,
         #[serde(default)]
         group: Option<SummonGroupTarget>,
+        #[serde(default)]
+        preserve_input: bool,
     },
     WindowGroup {
         schema: u32,
@@ -648,6 +652,14 @@ pub enum Command {
         input_epoch: u64,
         focus_token: CommandSeq,
         key: crate::keyboard::KeyPacket,
+    },
+    FootScroll {
+        schema: u32,
+        request_id: CommandSeq,
+        target: crate::surface::TargetKey,
+        input_epoch: u64,
+        focus_token: CommandSeq,
+        backward: bool,
     },
     /// A1/A2の受入れまで有効化はdebug buildに限定する。保存設定にはしない。
     SetImeBackend {
@@ -881,6 +893,7 @@ impl Command {
             | Self::FocusWindow { schema, .. }
             | Self::FocusWindowControl { schema, .. }
             | Self::Key { schema, .. }
+            | Self::FootScroll { schema, .. }
             | Self::SetImeBackend { schema, .. }
             | Self::Ime { schema, .. }
             | Self::AdapterApplied { schema, .. }
@@ -1101,6 +1114,7 @@ impl Command {
             | Self::FocusWindow { request_id, .. }
             | Self::FocusWindowControl { request_id, .. }
             | Self::Key { request_id, .. }
+            | Self::FootScroll { request_id, .. }
             | Self::SetImeBackend { request_id, .. }
             | Self::Ime { request_id, .. }
             | Self::AdapterApplied { request_id, .. }
@@ -1137,8 +1151,14 @@ impl Command {
             Self::ResetInput { .. }
                 | Self::SetImeBackend { .. }
                 | Self::SetPose { .. }
-                | Self::SetPoseControl { .. }
-                | Self::SummonPoseControl { .. }
+                | Self::SetPoseControl {
+                    preserve_input: false,
+                    ..
+                }
+                | Self::SummonPoseControl {
+                    preserve_input: false,
+                    ..
+                }
                 | Self::WindowGroup { .. }
                 | Self::SetPhysicalSizeControl { .. }
                 | Self::SetKeyboardLayout { .. }
@@ -1338,6 +1358,13 @@ mod tests {
     fn window_move_pose_requires_revision_full_target_and_valid_pose() {
         let source = r#"{"schema":1,"request_id":"1","type":"set_pose_control","controls_revision":2,"target":{"session":"2","window":"3","scene":"4","generation":"5"},"pose":{"position_m":[0,1.4,1.5],"rotation_xyzw":[0,0,0,1]}}"#;
         assert!(Command::parse(source).unwrap().needs_input_reset());
+        let mut preserve: serde_json::Value = serde_json::from_str(source).unwrap();
+        preserve["preserve_input"] = true.into();
+        assert!(
+            !Command::parse(&preserve.to_string())
+                .unwrap()
+                .needs_input_reset()
+        );
         let mut missing: serde_json::Value = serde_json::from_str(source).unwrap();
         missing.as_object_mut().unwrap().remove("controls_revision");
         assert!(Command::parse(&missing.to_string()).is_err());

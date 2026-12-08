@@ -249,13 +249,45 @@ impl ProtocolState {
         }
         self.focus_window(window)?;
         let token = self.input.report.focus_token.ok_or("STALE")?;
+        self.shortcut_at_focus(window, token, (29, 113), (49, 42))
+    }
+
+    pub fn foot_scroll(
+        &mut self,
+        window: WindowId,
+        token: CommandSeq,
+        backward: bool,
+    ) -> Result<(), &'static str> {
+        if self.input.keys.pressed_count() != 0
+            || self.pointer_report().pressed != 0
+            || !self.popup_grabs.is_empty()
+            || self.has_ime_preedit()
+        {
+            return Err("BUSY");
+        }
+        let page = if backward { (104, 92) } else { (109, 93) };
+        self.shortcut_at_focus(window, token, (42, 59), page)
+    }
+
+    fn shortcut_at_focus(
+        &mut self,
+        window: WindowId,
+        token: CommandSeq,
+        modifier: (i32, i32),
+        key: (i32, i32),
+    ) -> Result<(), &'static str> {
+        if self.input.report.focus_token != Some(token)
+            || self.input.report.focus_window != Some(window)
+        {
+            return Err("STALE");
+        }
         let at = monotonic_time_ms(self.input.last_key_time);
         const LAUNCHER_KEYBOARD: i32 = i32::MAX;
         for (key, action) in [
-            ((29, 113), KeyAction::Pressed),
-            ((49, 42), KeyAction::Pressed),
-            ((49, 42), KeyAction::Released),
-            ((29, 113), KeyAction::Released),
+            (modifier, KeyAction::Pressed),
+            (key, KeyAction::Pressed),
+            (key, KeyAction::Released),
+            (modifier, KeyAction::Released),
         ] {
             let packet = KeyPacket {
                 action,
