@@ -155,6 +155,7 @@ class InputAdapter(
     override fun onInput(receiver: SceneObject, hitInfo: HitInfo, sourceOfInput: Entity,
         changed: Int, state: Int, downTime: Long): Boolean {
         if (closed) return false
+        if (changed != 0) InputDebugLog.record { "window_input changed=${symbols(changed)} down=${symbols(changed and state)}" }
         if (WristInputOwnership.owns(sourceOfInput)) return true
         if(suppressed || NativeSessionHost.isLayoutEditing()) {
             val hitChange = if (receiver.entity?.id == hitInfo.entity?.id) changed else 0

@@ -124,6 +124,7 @@ internal fun SettingsSection(
             InputShortcutSettings()
         }
         SettingsRoute.LAYOUT -> {
+            WindowDragControls()
             WorkingSetControls()
             val summon = NativeSessionHost.summonPreferences.value
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp), verticalAlignment=Alignment.CenterVertically) {
@@ -209,6 +210,20 @@ internal fun SettingsSection(
             }
         }
         SettingsRoute.DIAGNOSTICS -> {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("入力・エラーのデバッグログ")
+                Switch(checked = InputDebugLog.enabled, onCheckedChange = InputDebugLog::enable)
+            }
+            Text("取っ手の照準・掴み・配置、窓のボタン操作、キーの押下・解放、実行時エラーを記録します。入力文字は保存しません。",
+                style = MaterialTheme.typography.bodySmall)
+            var inputLog by remember { mutableStateOf<List<String>?>(null) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { inputLog = InputDebugLog.entries() }) {
+                    Text(if (inputLog == null) "最近の入力ログを表示" else "入力ログを更新")
+                }
+                if (inputLog != null) TextButton(onClick = { inputLog = null }) { Text("入力ログを閉じる") }
+            }
+            inputLog?.let { Text(it.joinToString("\n").ifEmpty { "記録はまだありません" }, style = MaterialTheme.typography.bodySmall) }
             DisposableEffect(hud) {
                 hud.setDiagnosticsActive(true)
                 onDispose { hud.setDiagnosticsActive(false) }
@@ -242,4 +257,20 @@ internal fun SettingsSection(
         }
         SettingsRoute.TOP, SettingsRoute.HAND_TAP -> error("No inline controls for ${section.id}")
     }
+}
+
+@Composable
+private fun WindowDragControls() {
+    val gain by WindowDragSettings.multiplier.collectAsState()
+    Text("ウィンドウ・起動ボタンの前後移動倍率", style = MaterialTheme.typography.titleMedium)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedButton(enabled = gain > WindowDragSettings.range.first,
+            onClick = { WindowDragSettings.setMultiplier(gain - 1) }) { Text("−1 倍") }
+        Text("${gain} 倍")
+        OutlinedButton(enabled = gain < WindowDragSettings.range.last,
+            onClick = { WindowDragSettings.setMultiplier(gain + 1) }) { Text("＋1 倍") }
+        TextButton(enabled = gain != WindowDragSettings.DEFAULT,
+            onClick = { WindowDragSettings.setMultiplier(WindowDragSettings.DEFAULT) }) { Text("初期値に戻す") }
+    }
+    Text("手を前後に 10 cm 動かすと、窓や起動ボタンが約 ${gain * 10} cm 動きます。")
 }

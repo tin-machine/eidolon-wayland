@@ -81,11 +81,10 @@ internal object LauncherIconCache {
 }
 
 @Composable
-internal fun LauncherAppIcon(source: LauncherSource, state: LauncherUi, entry: LauncherEntry) {
-    val host = launcherSourceKey(source)
+internal fun LauncherAppIcon(source: LauncherSource, state: LauncherUi, entry: LauncherEntry, host: String = launcherSourceKey(source)) {
     val context = LocalContext.current.applicationContext
     val hash = entry.iconHash
-    key(launcherAppKey(source, state, entry), hash) {
+    key(launcherAppKey(source, state, entry, host), hash) {
         val bitmap by produceState<Bitmap?>(null, entry.iconPng) {
             value = hash?.let { withContext(Dispatchers.IO) { LauncherIconCache.read(context, host, it, entry.iconPng) } }
         }

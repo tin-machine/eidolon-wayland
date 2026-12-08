@@ -129,16 +129,16 @@ internal fun HandTapSettings(launcher: HandTapLauncher, grip: HandTapGrip, close
                     }
                     if (assigned == null) Text("未設定")
                     else {
+                        val app = NativeSessionHost.resolveLauncherApp(assigned.target)
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            HandTapAssignedIcon(assigned)
-                            Text("${assigned.label} · ${assigned.hostLabel}", Modifier.padding(start = 6.dp).weight(1f),
+                            LauncherAppIcon(app.source, app.state, app.entry, app.connection)
+                            Text(app.title, Modifier.padding(start = 6.dp).weight(1f),
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             TextButton(onClick = { launcher.assign(selected, null) }, enabled = grip.drag == null) {
                                 Text("割り当てを解除")
                             }
                         }
-                        val state = NativeSessionHost.shelfState(assigned.source)
-                        assigned.launchRefusal(state, state.entries.singleOrNull(assigned::matches))?.let {
+                        app.refusal?.let {
                             Text(it, color = Color(0xFFFFD296), style = MaterialTheme.typography.bodySmall)
                         }
                     }
@@ -151,9 +151,8 @@ internal fun HandTapSettings(launcher: HandTapLauncher, grip: HandTapGrip, close
                         for (source in NativeSessionHost.launcherSources()) {
                             val state = NativeSessionHost.shelfState(source)
                             val host = hostName(source)
-                            val entries = state.entries.ifEmpty {
-                                NativeSessionHost.shelfCatalogs[launcherSourceKey(source)]?.entries.orEmpty()
-                            }.filter { it.matchesShelfQuery(query.trim(), source.linux, host, source.title) }
+                            val entries = (if (state.entries.isNotEmpty() || state.catalogComplete) state.entries else
+                                NativeSessionHost.shelfCatalogs[launcherSourceKey(source)]?.entries.orEmpty()).filter { it.matchesShelfQuery(query.trim(), source.linux, host, source.title) }
                             item {
                                 Text(host, Modifier.padding(top = 8.dp), color = Color(0xFF8DEBD0))
                                 if (entries.isEmpty()) Text("表示できるアプリがありません")
@@ -211,10 +210,8 @@ private fun trackingLine(side: String, hand: HandTapHandStatus): String {
 
 @Composable
 private fun HandTapAssignedIcon(assigned: HandTapAssignment) {
-    val state = NativeSessionHost.shelfState(assigned.source)
-    val entry = assigned.catalogEntries(state).singleOrNull(assigned::matches)
-    if (entry != null) LauncherAppIcon(assigned.source, state, entry)
-    else Text(launcherIcon(assigned.icon))
+    val app = NativeSessionHost.resolveLauncherApp(assigned.target)
+    LauncherAppIcon(app.source, app.state, app.entry, app.connection)
 }
 
 @Composable

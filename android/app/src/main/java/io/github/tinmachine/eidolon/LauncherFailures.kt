@@ -6,8 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** A catalog selection outlives its card, catalog revision, and runtime slot. */
-internal fun launcherAppKey(source: LauncherSource, state: LauncherUi, entry: LauncherEntry): String {
-    val host = launcherSourceKey(source)
+internal fun launcherAppKey(source: LauncherSource, state: LauncherUi, entry: LauncherEntry, host: String = launcherSourceKey(source)): String {
     val identity = if (entry.desktopId != null) listOf(host, "desktop", entry.desktopId)
         else listOf(host, if (source.linux) "registered" else state.path, entry.id)
     return LinuxStorageIdentity.sha256(identity.joinToString("\u0000").toByteArray())

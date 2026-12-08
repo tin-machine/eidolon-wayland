@@ -64,6 +64,7 @@ internal class CompanionLinuxSession(
         else if (!wasRunning && request == null && !launchSent) {
             snapshot?.optJSONObject("transport")?.optString("session")?.let {
                 pending = true
+                shelf = shelf.copy(menuRefreshing = true)
                 deadline = SystemClock.elapsedRealtime() + 30000
                 command("linux_desktop_v3_inspect", JSONObject().put("session", it))
             }
@@ -71,7 +72,8 @@ internal class CompanionLinuxSession(
     }
 
     fun selectApp(expected: LauncherUi, id: String, policy: GuiSessionPolicy) {
-        if (!browsing || stopping || launchSent || request != null) return
+        if (!browsing || stopping || launchSent || request != null ||
+            !shelf.connected || shelf.menuRefreshing || shelf.menuRefreshFailed) return
         if (systemdPolicy != null) {
             if (!expected.systemd || expected.runtime != handle || expected.session != shelf.session ||
                 expected.capture != capture || expected.revision != shelf.revision ||
@@ -188,7 +190,7 @@ internal class CompanionLinuxSession(
                             "linux_desktop_v3_inspect" -> "追加アプリ一覧の取得を開始できませんでした。"
                             "linux_desktop_v3_launch", UbuntuSystemdLauncher.Launch -> "追加アプリの起動を受け付けられませんでした。"
                             else -> "追加アプリの回収を確認できませんでした。"
-                        })
+                        }, catalogFailed = queued.type == "linux_desktop_v3_inspect")
                     }
                 }
             }
@@ -200,7 +202,8 @@ internal class CompanionLinuxSession(
             if (NativeBridge.nativeDestroy(current) == NativeBridge.ACCEPTED) {
                 NativeSessionHost.clearImeForRetiredRuntime(current)
                 shownCatalog = null
-                shelf = LauncherUi(linux = true, message = message ?: "$hostLabel は未接続です")
+                shelf = LauncherUi(linux = true, menuRefreshFailed = shelf.menuRefreshFailed,
+                    firstFailure = shelf.firstFailure, message = message ?: "$hostLabel は未接続です")
                 connection = null
                 handle = 0
                 occupiesApp = false
@@ -304,7 +307,11 @@ internal class CompanionLinuxSession(
         val policy = systemdPolicy
         if (policy != null && phase == "DesktopReady") {
             if (systemd?.optString("phase") != "available") return
-            val available = UbuntuSystemdLauncher.readCatalog(handle, session, systemd.optBoolean("chrome_available")) ?: return
+            val available = UbuntuSystemdLauncher.readCatalog(handle, session, systemd.optBoolean("chrome_available"))
+            if (available == null) {
+                if (browsing) shelf = shelf.copy(connected = true, catalogComplete = false, menuRefreshFailed = true)
+                return
+            }
             val app = selection
             if (app == null && browsing) {
                 shelf = LauncherUi(runtime = current, session = session, capture = capture, linux = true, systemd = true,
@@ -336,7 +343,11 @@ internal class CompanionLinuxSession(
             }
             "DesktopReady" -> if (browsing && selection == null) {
                 if (shownCatalog == null || pending) {
-                    val value = readCatalog(current, session) ?: return
+                    val value = readCatalog(current, session)
+                    if (value == null) {
+                        shelf = shelf.copy(connected = true, catalogComplete = false, menuRefreshFailed = true)
+                        return
+                    }
                     shownCatalog = value
                     pending = false
                     shelf = LauncherUi(runtime = current, session = session, capture = capture, linux = true, v3 = true,
@@ -371,7 +382,7 @@ internal class CompanionLinuxSession(
             val fixed = catalog["desktop_v3"] ?: return null
             LinuxDesktopV3Catalog.decode(runtime, session, capture, LinuxStorageJson.canonical(fixed),
                 catalog["desktop_v3_installed"] as List<*>?, catalog["desktop_v3_editor_available"] == true)
-        }.getOrElse { fail(); null }
+        }.getOrElse { fail(catalogFailed = true); null }
     }
 
     private fun launch(runtime: Long, session: String) {
@@ -392,11 +403,13 @@ internal class CompanionLinuxSession(
         }
     }
 
-    private fun fail(reason: String = "追加アプリの起動または回収を確認できません。") {
+    private fun fail(reason: String = "追加アプリの起動または回収を確認できません。",
+                     catalogFailed: Boolean = shelf.menuRefreshing || shelf.menuRefreshFailed) {
         if (!stopping) message = reason
         if (pending && !wasRunning && !stopping && snapshot?.optJSONObject("transport")?.optBoolean("desktop_pending") != true)
             attempt?.let { failures.record(it, AppFailure(reason, "$hostLabel · 追加アプリの起動要求")) }
-        if (browsing) shelf = shelf.copy(busy = false, firstFailure = "NOT_READY", message = reason, menuRefreshFailed = true)
+        if (browsing) shelf = shelf.copy(busy = false, connected = false, firstFailure = "NOT_READY", message = reason,
+            menuRefreshing = false, menuRefreshFailed = catalogFailed)
         pending = false
         stop()
     }

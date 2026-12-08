@@ -28,13 +28,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import java.util.UUID
 
 private val candy = Color(0xFFFFC4DF)
-private val launcherColors = darkColorScheme(
+internal val launcherColors = darkColorScheme(
     primary = Color(0xFFE5C5FA),
     onPrimary = Color(0xFF28203D),
     secondaryContainer = Color(0xFFD6C6FF),
@@ -61,7 +67,7 @@ internal fun launcherIcon(name: String): String = when(name) {
     else -> "▶"
 }
 
-private fun launchUnavailableReason(code: String?): String? = when (code) {
+internal fun launchUnavailableReason(code: String?): String? = when (code) {
     "GUI_NOT_VERIFIED" -> "Termux にあるアプリですが、Eidolon から起動するための GUI 設定がまだ確認できていません。"
     "terminal_required" -> "端末が必要"
     "dbus_activation_required" -> "D-Bus による起動が必要"
@@ -74,10 +80,7 @@ private fun launchUnavailableReason(code: String?): String? = when (code) {
 
 /** The visible snapshot's immutable identity travels with the click, including across delayed UI dispatch. */
 private fun launch(state: LauncherUi, id: String) {
-    if (state.systemd) state.entries.firstOrNull { it.id == id }?.let {
-        NativeSessionHost.launchShelfApp(LauncherSource.UBUNTU, state, it)
-    }
-    else if (state.v3) NativeSessionHost.launchRegistered(state.runtime, state.capture, state.session, state.revision, id)
+    if (state.v3) NativeSessionHost.launchRegistered(state.runtime, state.capture, state.session, state.revision, id)
     else NativeSessionHost.launchRegistered(state.session, state.revision, id)
 }
 
@@ -97,10 +100,12 @@ fun LauncherStrip(open: () -> Unit = NativeSessionHost::showLauncher) {
                 state.canStop -> NativeSessionHost.disconnect()
             }}) {Text(when {state.canRecover -> "前回の回収";state.canInspect -> "アプリを確認";state.canConnect -> "Linuxへ接続";else -> "停止・切断"})}
         for(entry in state.entries.filter {it.id!="terminal"}.take(2)) {
+            val source = if (state.linux) LauncherSource.UBUNTU else LauncherSource.TERMUX
+            val target = LauncherTarget.from(source, state, entry)
             Button(modifier=Modifier.weight(1f),enabled=state.connected && entry.available && !state.busy && !NativeSessionHost.terminalBusy.value,
                 onClick={
-                    val source = if (state.linux) LauncherSource.UBUNTU else LauncherSource.TERMUX
-                    NativeSessionHost.guardAppLaunch(source, state, entry) { launch(state, entry.id) }
+                    if (state.systemd) NativeSessionHost.openLauncherApp(target)
+                    else NativeSessionHost.guardAppLaunch(source, state, entry) { launch(state, entry.id) }
                 },
                 colors=ButtonDefaults.buttonColors(containerColor=Color(0xFFD6C6FF),contentColor=Color(0xFF28203D))) {
                 Text("${launcherIcon(entry.icon)} ${entry.label}",maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
@@ -129,12 +134,15 @@ internal fun LauncherSettings(
     toggleFix: (() -> Unit)? = null,
     fixed: Boolean = false,
     anchorStatus: String = "",
-    placeApp: ((LauncherUi, LauncherEntry, Boolean) -> Unit)? = null,
+    placeApp: ((LauncherTarget, LauncherUi, Boolean, ShelfCardOrigin) -> Unit)? = null,
+    cancelPlacement: (() -> Unit)? = null,
+    placementFeedback: String? = null,
     launcherControls: (@Composable () -> Unit)? = null,
     openConnectionSettings: (() -> Unit)? = null,
     youtube: (YouTubeLink, Boolean) -> Unit,
 ) {
     val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
     var query by remember { mutableStateOf("") }
     var favoritesOnly by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
@@ -167,7 +175,13 @@ internal fun LauncherSettings(
             val wide = maxWidth >= 620.dp
             val dialog = NativeSessionHost.appDialog.value
             Column(if (dialog == null) Modifier else Modifier.clearAndSetSemantics { }.onPreviewKeyEvent { true }, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                if (cancelPlacement != null) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(placementFeedback ?: NativeSessionHost.launcherPlacementMessage.value,
+                            Modifier.weight(1f), color = Color.White)
+                        TextButton(onClick = cancelPlacement) { Text("配置を取り消す") }
+                    }
+                } else Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(modifier = Modifier.weight(1f), enabled = placeShelf != null || finishShelf != null,
                         onClick = { (placeShelf ?: finishShelf)?.invoke() }) {
                         Text(if (finishShelf != null) "アプリランチャー · トリガー長押しで移動" else "アプリランチャー", color = candy)
@@ -186,7 +200,8 @@ internal fun LauncherSettings(
                     TextButton(onClick = close) { Text("閉じる") }
                 }
                 if (anchorStatus.isNotEmpty()) Text(anchorStatus, color = candy)
-                NativeSessionHost.launcherPlacementMessage.value.takeIf { it.isNotEmpty() }?.let { Text(it, color = candy) }
+                if (cancelPlacement == null) NativeSessionHost.launcherPlacementMessage.value
+                    .takeIf { it.isNotEmpty() }?.let { Text(it, color = candy) }
                 if (showYouTube) {
                     val link = YouTubeLink.parse(videoUrl)
                     LauncherField("YouTube の動画 URL（省略するとホーム）", videoUrl, { videoUrl = it })
@@ -225,6 +240,11 @@ internal fun LauncherSettings(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 LauncherField("アプリ名・ホスト名で検索", query, { query = it }, Modifier.weight(1f))
                                 Text("起動枠 ${NativeSessionHost.launcherCapacity.value.used}/${LauncherCapacity.MAX_APPS}", color = candy)
+                                TextButton(enabled = query.isNotEmpty(), onClick = {
+                                    query = ""
+                                    focus.clearFocus(force = true)
+                                    keyboard?.hide()
+                                }) { Text("クリア") }
                                 TextButton(onClick = NativeSessionHost::refreshLauncherMenu) { Text("更新") }
                             }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -281,7 +301,7 @@ internal fun LauncherSettings(
                                 items(rows, key = { (host, entry) -> launcherSourceKey(host) + ":" + entry.id }) { (host, entry) ->
                                     val state = hosts.getValue(host)
                                     val showDesktopId = host.linux && labelCounts.getValue(host).getValue(entry.label.lowercase()) > 1
-                                    ShelfAppCard(host, entry, state, showDesktopId, placeApp)
+                                    ShelfAppCard(host, entry, state, showDesktopId, cancelPlacement != null, placeApp)
                                 }
                             }
                         }
@@ -413,37 +433,55 @@ internal object ShelfReasonFocus {
 internal fun hostName(source: LauncherSource) = if (source == LauncherSource.UBUNTU)
     NativeSessionHost.linuxConnectionUi.value.displayName.ifBlank { source.title } else source.title
 
+/** Normalized to the entire shelf panel, independent of virtual display resolution and grid scroll. */
+internal class ShelfCardOrigin(val showDesktopId: Boolean) {
+    var bounds: Rect? = null
+        private set
+
+    fun measure(row: LayoutCoordinates) {
+        val root = row.findRootCoordinates().size
+        val visible = row.boundsInRoot()
+        if (root.width <= 0 || root.height <= 0 || visible.isEmpty) return
+        // When the row is clipped, keep the grab target centered on the visible portion.
+        val halfWidth = row.size.width / 2f
+        val halfHeight = row.size.height / 2f
+        val center = visible.center
+        bounds = Rect((center.x - halfWidth) / root.width, (center.y - halfHeight) / root.height,
+            (center.x + halfWidth) / root.width, (center.y + halfHeight) / root.height)
+    }
+}
+
+internal val shelfCardColor = Color(0xFF402E48)
+internal val shelfCardOutline = Color(0xFFA987A5)
+
+@Composable
+internal fun ShelfAppFace(app: ResolvedLauncherApp, showDesktopId: Boolean, modifier: Modifier = Modifier,
+    trailing: @Composable () -> Unit) {
+    Row(modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        LauncherAppIcon(app.source, app.state, app.entry, app.connection)
+        Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+            Text(app.entry.label, color = Color.White, style = MaterialTheme.typography.titleMedium)
+            Text(app.host, color = Color(0xFFBBF2DC))
+            app.refusal?.let { Text(it, color = candy, style = MaterialTheme.typography.bodySmall) }
+            app.runState()?.label?.let { Text(it, color = Color(0xFFBBF2DC), style = MaterialTheme.typography.bodySmall) }
+            if (showDesktopId) app.entry.desktopId?.let { Text(it, color = Color.White, style = MaterialTheme.typography.bodySmall) }
+        }
+        trailing()
+    }
+}
+
 @Composable
 private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: LauncherUi,
-    showDesktopId: Boolean, place: ((LauncherUi, LauncherEntry, Boolean) -> Unit)?) {
+    showDesktopId: Boolean, placing: Boolean, place: ((LauncherTarget, LauncherUi, Boolean, ShelfCardOrigin) -> Unit)?) {
     var menu by remember { mutableStateOf(false) }
-    val host = launcherSourceKey(source)
-    val key = remember(host, state.path, entry.id, entry.desktopId) { launcherAppKey(source, state, entry) }
-    val failure = NativeSessionHost.appFailures.reason(key)
-    val runState = NativeSessionHost.appFailures.runState(key)
-    val favorite = launcherFavoriteKey(source, entry)
-    val refusal = NativeSessionHost.launcherCapacity.value.refusal(source)
-    val live = refusal == null && state.connected && !state.menuRefreshFailed && !state.busy && entry.available &&
-        state.entries.any { it.id == entry.id && it.available }
-    OutlinedCard(onClick = {
-        if (failure != null || live) NativeSessionHost.launchShelfApp(source, state, entry, onShelf = true)
-        else {
-            val reason = refusal ?: launchUnavailableReason(entry.error) ?: entry.error?.let(LauncherMessages::error) ?: state.message
-            NativeSessionHost.appDialog.value = ShelfAppDialog(source, entry, key, hostName(source), AppFailure(reason, ""), null)
-        }
-    }, colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFF402E48)), border = BorderStroke(1.dp, Color(0xFFA987A5))) {
-        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            LauncherAppIcon(source, state, entry)
-            Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
-                Text(entry.label, color = Color.White, style = MaterialTheme.typography.titleMedium)
-                Text(hostName(source), color = Color(0xFFBBF2DC))
-                val status = if (source == LauncherSource.EIDOLON && NativeSessionHost.settingIsVisible(entry.id))
-                    "表示中" else runState?.label
-                if (status != null) Text(status, color = Color(0xFFBBF2DC), style = MaterialTheme.typography.bodySmall)
-                if (showDesktopId) entry.desktopId?.let {
-                    Text(it, color = Color.White, style = MaterialTheme.typography.bodySmall)
-                }
-            }
+    val origin = remember(showDesktopId) { ShelfCardOrigin(showDesktopId) }
+    val target = LauncherTarget.from(source, state, entry)
+    val app = NativeSessionHost.resolveLauncherApp(target)
+    val failure = NativeSessionHost.appFailures.reason(app.key)
+    val favorite = target.ref.key()
+    OutlinedCard(onClick = { if (!placing) NativeSessionHost.openLauncherApp(target, onShelf = true) },
+        colors = CardDefaults.outlinedCardColors(containerColor = shelfCardColor), border = BorderStroke(1.dp, shelfCardOutline)) {
+        ShelfAppFace(app, showDesktopId, Modifier.onGloballyPositioned(origin::measure)) {
             Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
                 if (failure != null) Box(Modifier.fillMaxSize().background(Color(0xFFFFCE71), CircleShape)
                     .clearAndSetSemantics { contentDescription = entry.label + " · 前回の起動で問題がありました" },
@@ -451,16 +489,17 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
                     Text("!", color = Color(0xFF281D30), fontWeight = FontWeight.Bold)
                 }
             }
-            TextButton(onClick = { menu = !menu }, modifier = Modifier.semantics { contentDescription = entry.label + " の操作" }) { Text("⋯") }
+            TextButton(enabled = !placing, onClick = { menu = !menu }, modifier = Modifier.semantics { contentDescription = entry.label + " の操作" }) { Text("⋯") }
         }
         if (menu) Column {
             TextButton(onClick = { NativeSessionHost.toggleLauncherFavorite(favorite); menu = false }) {
                 Text(if (favorite in NativeSessionHost.launcherFavorites) "お気に入りを解除" else "お気に入りに追加")
             }
-            if (place != null && (source == LauncherSource.UBUNTU || source == LauncherSource.TERMUX)) {
-                if (state.v3 && state.runtime == NativeSessionHost.launcherUi.value.runtime)
-                    TextButton(enabled = live, onClick = { place(state, entry, false); menu = false }) { Text("引き出して起動") }
-                TextButton(onClick = { place(state, entry, true); menu = false }) { Text("起動ボタンを置く") }
+            if (place != null && (source.linux || source == LauncherSource.TERMUX || source == LauncherSource.EIDOLON)) {
+                if ((source == LauncherSource.UBUNTU || source == LauncherSource.TERMUX) &&
+                    state.v3 && state.runtime == NativeSessionHost.launcherUi.value.runtime)
+                    TextButton(enabled = app.refusal == null, onClick = { place(target, state, false, origin); menu = false }) { Text("引き出して起動") }
+                TextButton(onClick = { place(target, state, true, origin); menu = false }) { Text("起動ボタンを置く") }
             }
         }
     }
