@@ -2474,7 +2474,7 @@ async fn connection(
         let (tick_sender, ticks) = tokio::sync::watch::channel(None);
         signals.update(|s| {
             s.catalog.session = Some(connect.session);
-            s.catalog.ubuntu_systemd_installed = Some(owner.catalog().to_vec());
+            s.catalog.ubuntu_systemd_installed = owner.catalog().map(<[_]>::to_vec);
             s.systemd_requests = Some(sender);
             s.systemd_ticks = Some(tick_sender);
         });
