@@ -197,7 +197,7 @@ object NativeSessionHost {
                                             previous: LauncherConnection.Linux? = null, clientKeyId: String? = previous?.clientKeyId, completed: (Boolean) -> Unit = {}) {
         productWorker.execute {
             val success = runCatching {
-                check(launcherConnectionsReadable && runtimeAdmission.open() && linuxIdentity != null)
+                check(launcherConnectionsReadable && runtimeAdmission.open() && (clientKeyId != null || linuxIdentity != null))
                 require(confirmed && LauncherConnection.validName(draft.displayName))
                 if (previous != null) requireEditableConnection(previous)
                 val slot = previous?.slot ?: LauncherConnectionStore.Slots.firstOrNull { number ->
@@ -306,13 +306,14 @@ object NativeSessionHost {
         val target = launcherConnections.filterIsInstance<LauncherConnection.Linux>().firstOrNull { it.id == source.profile } ?: return
         val session = linuxSessions[target.slot - 2]
         if (session.recovering && session.connection?.id == target.id) session.retryRecovery()
-        if (session.occupiesApp || !linuxConfiguredForAdditional() || (session.handle != 0L && session.connection?.id != target.id)) return
+        if (session.occupiesApp || !linuxConfiguredForAdditional(target) || (session.handle != 0L && session.connection?.id != target.id)) return
         session.browse(handle, target.profile, target.profile.binding(), currentSceneEpoch(), xrState.get(),
             activityVisible.get(), systemd = guiSessionPolicy, connection = target)
         updateAdditionalLinux()
     }
 
-    private fun linuxConfiguredForAdditional() = handle != 0L && runtimeAdmission.open() && linuxIdentity != null
+    private fun linuxConfiguredForAdditional(target: LauncherConnection.Linux) =
+        handle != 0L && runtimeAdmission.open() && (target.clientKeyId != null || linuxIdentity != null)
 
     private fun updateAdditionalLinux() {
         val values = launcherConnections.filterIsInstance<LauncherConnection.Linux>().mapNotNull { target ->
@@ -597,9 +598,10 @@ object NativeSessionHost {
         }
         if (source.linux && source != LauncherSource.UBUNTU) {
             productWorker.execute { safely {
-                if (!linuxConfiguredForAdditional() || admitLaunch(snapshot().getJSONObject("runtime"), source) == null) return@safely
                 val owner = linuxSessions.firstOrNull { it.connection?.id == source.profile && it.handle == state.runtime }
                     ?: return@safely
+                val connection = owner.connection ?: return@safely
+                if (!linuxConfiguredForAdditional(connection) || admitLaunch(snapshot().getJSONObject("runtime"), source) == null) return@safely
                 owner.selectApp(state, entry.id, guiSessionPolicy)
                 updateAdditionalLinux()
             } }
@@ -1194,7 +1196,10 @@ object NativeSessionHost {
             }
         }
     }
-    private fun linuxConfigured() = linuxIdentity != null && linuxSettings?.let { it.ready && it.ipv4Endpoint } == true
+    private fun primaryKeyAvailable() = linuxIdentity != null || linuxProfile?.let {
+        primaryKeys().contains(LinuxStorageIdentity.hostUserBinding(it))
+    } == true
+    private fun linuxConfigured() = primaryKeyAvailable() && linuxSettings?.let { it.ready && it.ipv4Endpoint } == true
     private fun reloadLinuxSettings(): LinuxDesktopSettingsRepository.Snapshot =
         checkNotNull(linuxSettingsStore).load().also { linuxSettings = it }
     private fun invalidateRuntimeInput() {
@@ -1961,7 +1966,7 @@ object NativeSessionHost {
         val canInspect=!busy && transport.optInt("owned_connections")==1 && phase=="ProbeReady" && !pending
         val canRefresh = !busy && !appActive && phase == "DesktopReady" &&
             linuxV3Catalog?.let(linuxV3LaunchAdmission::canClaim) == true
-        val canDiscover = !busy && !canInspect && !canRefresh && linuxIdentity != null &&
+        val canDiscover = !busy && !canInspect && !canRefresh && primaryKeyAvailable() &&
             linuxSettings?.ipv4Endpoint == true &&
             (transport.optInt("owned_connections") == 0 && phase in setOf("Idle", "Disconnected", "Failed", "CleanupPending") ||
                 configured && transport.optInt("owned_connections") == 1 && phase in setOf("DesktopReady", "CleanupPending"))
@@ -2113,7 +2118,7 @@ object NativeSessionHost {
                     }
                     linuxIdentity = null
                     linuxSettings = null
-                    linuxIdentity=checkNotNull(linuxCredentials).ensureIdentity()
+                    linuxIdentity=runCatching { checkNotNull(linuxCredentials).ensureIdentity() }.getOrNull()
                     if(linuxProfileStore==null) linuxProfileStore=LinuxProfileStore(application,checkNotNull(identity).installation)
                     if(linuxPinsStore==null) linuxPinsStore=LinuxDesktopPinsStore(application)
                     if(linuxSettingsStore==null) linuxSettingsStore=LinuxDesktopSettingsStore(application,checkNotNull(identity).installation)

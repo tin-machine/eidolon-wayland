@@ -81,7 +81,8 @@ async fn command(
     input: &str,
 ) -> Result<String, &'static str> {
     let mut channel = ssh.channel_open_session().await.map_err(|_| "SSH_IO")?;
-    channel.exec(true, script).await.map_err(|_| "SSH_IO")?;
+    let command = format!("/bin/sh -c '{}'", script.replace('\'', "'\\''"));
+    channel.exec(true, command).await.map_err(|_| "SSH_IO")?;
     channel
         .data(format!("{input}\n").as_bytes())
         .await
