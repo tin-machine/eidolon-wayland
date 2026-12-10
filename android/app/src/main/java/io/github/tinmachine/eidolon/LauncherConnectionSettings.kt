@@ -36,11 +36,17 @@ internal fun LauncherConnectionSettings() {
         Text(NativeSessionHost.launcherConnectionMessage.value, color = Color.White)
         return
     }
+    for (source in listOf(LauncherSource.TERMUX, LauncherSource.UBUNTU)) {
+        val configured = if (source == LauncherSource.TERMUX) NativeSessionHost.connectionUi.value.savedToken.isNotEmpty()
+            else NativeSessionHost.linuxConnectionUi.value.savedBinding.isNotEmpty()
+        if (configured) StartupConnectionToggle(source)
+    }
     for (connection in connections) {
         val source = connection.source
         val state = NativeSessionHost.shelfState(source)
         Text("${connection.name} · ${if (source.linux) "Linux / SSH" else "Windows / RDP"}", color = Color.White)
         Text(state.message, color = Color.White)
+        if (connection is LauncherConnection.Linux) StartupConnectionToggle(source)
         Row {
             if (connection is LauncherConnection.Linux) {
                 OutlinedButton(
@@ -72,6 +78,15 @@ internal fun LauncherConnectionSettings() {
         if (method == "linux") LinuxConnectionForm(null) { method = null }
         else AddWindowsConnection { method = null }
         TextButton(onClick = { method = null }) { Text("取消") }
+    }
+}
+
+@Composable
+private fun StartupConnectionToggle(source: LauncherSource) {
+    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Checkbox(checked = launcherSourceKey(source) in NativeSessionHost.startupConnections.value,
+            onCheckedChange = { NativeSessionHost.setStartupConnection(source, it) })
+        Text("${hostName(source)} に Eidolon 起動時に自動接続", color = Color.White)
     }
 }
 

@@ -263,6 +263,27 @@ object NativeSessionHost {
         publishLauncherConnections()
     }
 
+    internal val startupConnections = mutableStateOf(emptySet<String>())
+    internal fun setStartupConnection(source: LauncherSource, enabled: Boolean) {
+        val key = launcherSourceKey(source)
+        val values = startupConnections.value
+        startupConnections.value = if (enabled) values + key else values - key
+        launcherPreferences?.edit()?.putStringSet("startup_connections", startupConnections.value)?.apply()
+    }
+
+    private var checkedStartupConnections = false
+    private fun connectStartupHosts() {
+        if (checkedStartupConnections || !activityVisible.get() || xrState.get() != "FOCUSED" ||
+            !runtimeAdmission.open() || settingsSave.active || debugSdkLease.blocksProduct()) return
+        checkedStartupConnections = true
+        ui.post {
+            launcherSources().filter { it.linux || it == LauncherSource.TERMUX }.forEach { source ->
+                if (launcherSourceKey(source) in startupConnections.value && !shelfState(source).connected)
+                    refreshShelfHost(source)
+            }
+        }
+    }
+
     private fun refreshAdditionalLinux(source: LauncherSource) {
         val target = launcherConnections.filterIsInstance<LauncherConnection.Linux>().firstOrNull { it.id == source.profile } ?: return
         val session = linuxSessions[target.slot - 2]
@@ -431,6 +452,10 @@ object NativeSessionHost {
         }
     }
     internal fun stopShelfHost(source: LauncherSource) {
+        if (pendingOpen?.target?.source == source) {
+            pendingOpen = null
+            launcherPlacementMessage.value = ""
+        }
         if (source == LauncherSource.TERMUX) productWorker.execute {
             imeReconnect.stop()
             val primary = termuxShelf.borrowed
@@ -475,13 +500,69 @@ object NativeSessionHost {
             connection?.let { shelfCatalogs[it]?.entries }.orEmpty(), connectionUi.value.savedToken, launcherCapacity.value)
     }
 
+    // UI-thread owned. Keep only the stable target while connecting; runtime and launch tokens
+    // must come from the new catalogue. Dropping the request before dispatch makes retries one-shot.
+    private var pendingOpen: PendingLauncherOpen? = null
+
+    private fun connectionDialog(app: ResolvedLauncherApp, reason: String, retry: Boolean) {
+        launcherPlacementMessage.value = ""
+        launcherExpanded.value = true
+        appDialog.value = ShelfAppDialog(app.source, app.entry, app.key, app.host,
+            AppFailure(reason, app.state.firstFailure.orEmpty()), connectionFailure = true,
+            retry = if (retry) ({ openLauncherApp(app.target, true); Unit }) else null)
+    }
+
+    private fun checkPendingOpen(request: PendingLauncherOpen) {
+        if (pendingOpen !== request) return
+        if (request.runtime != handle || request.scene != currentSceneEpoch() || !runtimeAdmission.open() ||
+            !activityVisible.get() || appDialog.value != null) {
+            pendingOpen = null
+            launcherPlacementMessage.value = ""
+            return
+        }
+        val app = resolveLauncherApp(request.target)
+        val state = app.state
+        val outcome = request.evaluate(app, SystemClock.elapsedRealtime())
+        if (outcome == PendingLauncherOpen.Outcome.WAIT) {
+            ui.postDelayed({ checkPendingOpen(request) }, 150)
+            return
+        }
+        pendingOpen = null
+        launcherPlacementMessage.value = ""
+        if (outcome == PendingLauncherOpen.Outcome.OPEN) {
+            openLauncherApp(request.target, request.onShelf)
+        } else {
+            val reason = when (outcome) {
+                PendingLauncherOpen.Outcome.REFUSED -> checkNotNull(app.refusal)
+                PendingLauncherOpen.Outcome.FAILED -> state.message
+                else -> "${app.host} の接続・アプリ一覧の取得が時間内に完了しませんでした。"
+            }
+            val correctSettings = state.firstFailure in setOf("HOST_KEY_MISMATCH", "HOST_KEY_UNKNOWN", "AUTH_FAILED", "UNCONFIGURED")
+            connectionDialog(app, reason, app.needsConnection && !correctSettings)
+        }
+    }
+
     internal fun openLauncherApp(target: LauncherTarget, onShelf: Boolean = false): String? {
         fun refused(app: ResolvedLauncherApp, reason: String) {
-            if (onShelf) appDialog.value = ShelfAppDialog(app.source, app.entry, app.key, app.host, AppFailure(reason, ""), null)
+            if (onShelf) appDialog.value = ShelfAppDialog(app.source, app.entry, app.key, app.host, AppFailure(reason, ""), retry = null)
             else launcherPlacementMessage.value = reason
         }
         val selected = resolveLauncherApp(target)
         if (appDialog.value != null) return "起動の確認画面が開いています"
+        if (selected.needsConnection) {
+            val current = pendingOpen
+            if (current != null) return if (current.target.ref == target.ref) launcherPlacementMessage.value
+                else "別のアプリの接続を待っています"
+            val request = PendingLauncherOpen(target, onShelf, handle, currentSceneEpoch(),
+                SystemClock.elapsedRealtime() + 35_000, selected.state)
+            pendingOpen = request
+            val message = "${selected.host} に接続中… ${selected.entry.label} を開きます"
+            launcherPlacementMessage.value = message
+            refreshShelfHost(selected.source)
+            ui.postDelayed({ checkPendingOpen(request) }, 150)
+            return message
+        }
+        if (pendingOpen?.target?.ref == target.ref) return launcherPlacementMessage.value
         selected.refusal?.let { reason -> refused(selected, reason); return reason }
         guardAppLaunch(selected.source, selected.state, selected.entry, onShelf) {
             openResolvedLauncherApp(target, ::resolveLauncherApp, selected.key) { current ->
@@ -737,6 +818,10 @@ object NativeSessionHost {
     private val termuxReloadRequested = java.util.concurrent.atomic.AtomicBoolean()
     internal val shelfCatalogs = androidx.compose.runtime.mutableStateMapOf<String, ShelfCatalog>()
     private fun rememberShelfCatalog(host: String, shelf: LauncherUi) {
+        pendingOpen?.let { request ->
+            if (host == (request.target.ref as? AppRef.Hosted)?.connection)
+                request.observe(shelf)
+        }
         if (shelf.connected && shelf.catalogComplete && !shelf.menuRefreshFailed && shelfCatalogs[host]?.entries != shelf.entries)
             shelfCatalogs[host] = ShelfCatalog(shelf.entries, System.currentTimeMillis(), null)
     }
@@ -1538,7 +1623,8 @@ object NativeSessionHost {
             disconnected || timedOut)) linuxAction = null
         val busy = connectPending || pendingDisconnect != null || linuxAction != null ||
             phase == "stopping" || systemdWindowRequest != null
-        val message = linuxMessage ?: when {
+        val connectError = (transport.opt("error") as? String).takeIf { transport.optString("state") == "Failed" }
+        val message = LinuxDesktopMessages.error(connectError) ?: linuxMessage ?: when {
             systemdWindowRequest != null -> "Chrome の新しい窓を開いています"
             awaitingCleanup -> "前回の Ubuntu アプリの回収を確認してください"
             running -> "$label を実行中"
@@ -1552,7 +1638,7 @@ object NativeSessionHost {
         launcherUpdate(LauncherUi(
             session = session, connected = available || active, busy = busy,
             revision = UbuntuSystemdLauncher.Revision, runtime = handle, capture = runtimeSettingsCapture.orEmpty(),
-            entries = entries, total = entries.size, message = message, linux = true, systemd = true,
+            entries = entries, total = entries.size, message = message, linux = true, systemd = true, firstFailure = connectError,
             canConnect = linuxConfigured() && ConnectionAdmission.canConnectLinux(runtime, busy),
             canStop = pendingDisconnect == null && (transport.optInt("owned_connections") > 0 || connectPending),
             running = running, catalogComplete = hasCatalog, menuRefreshFailed = available && !hasCatalog,
@@ -1615,13 +1701,15 @@ object NativeSessionHost {
             !configured -> "接続設定でIPv4接続先・ホスト鍵・転送用ファイルを確認してください"
             pending && owned==0 -> "前回の終了が未確認です。同じ接続先へ接続して回収してください。"
             phase in setOf("Connecting","AwaitingCredential","Authenticating") -> "Linuxへ接続中"
-            else -> "接続してアプリを確認してください。起動や再接続は自動では行いません。"
+            else -> "接続してアプリ一覧を確認できます。"
         }
         val selection=linuxCatalog
+        val connectError = (transport.opt("error") as? String).takeIf { phase == "Failed" }
         val value=LauncherUi(session=session,connected=phase=="DesktopReady" && selection!=null,busy=busy,
             revision=selection?.revision ?: "",builtin=true,total=if(selection!=null) 1 else 0,path=launcherState.path,
             entries=if(selection!=null) listOf(LauncherEntry(LinuxDesktopCatalog.APP_ID,"GTKデモ","builtin:script",!busy && !appActive,null)) else emptyList(),
-            message=message,linux=true,canConnect=canConnect,canInspect=canInspect,canRecover=canRecover,canStop=canStop,running=running)
+            message=LinuxDesktopMessages.error(connectError) ?: message,firstFailure=connectError,
+            linux=true,canConnect=canConnect,canInspect=canInspect,canRecover=canRecover,canStop=canStop,running=running)
         if(value!=launcherState) launcherUpdate(value)
         if (inspectAfterShelfConnect && canInspect) {
             inspectAfterShelfConnect = false
@@ -1899,13 +1987,14 @@ object NativeSessionHost {
         val canLaunchCompanion = appActive && view.ready && configured && !busy && capacityFor(runtime).nextWorkspace != null
         val rows = (selection?.entries.orEmpty().filter { it.desktopId == null } + installed)
             .map { it.copy(available = eligible?.contains(it.id) == true || canLaunchCompanion && it.error == null) }
+        val sshFailure = (transport.opt("error") as? String).takeIf { transport.optString("state") == "Failed" }
         val value=LauncherUi(session=session,connected=selection!=null || canLaunchCompanion,busy=busy,revision=selection?.revision ?: "",
-            builtin=true,total=rows.size,path=launcherState.path,entries=rows,message=linuxSessions.firstOrNull { it.handle > 0 && it.message != null }?.message ?: message,linux=true,
+            builtin=true,total=rows.size,path=launcherState.path,entries=rows,message=LinuxDesktopMessages.error(sshFailure) ?: linuxSessions.firstOrNull { it.handle > 0 && it.message != null }?.message ?: message,linux=true,
             canConnect=canConnect,canInspect=canInspect,canRefresh=canRefresh,canDiscover=canDiscover,canRecover=canRecover,
             canStop=runtimeAdmission.open() && pendingDisconnect==null &&
                 (transport.optInt("owned_connections")>0 || connectPending || appActive || hasLinuxCompanion()),
             running=view.ready,runtime=handle,capture=capture,v3=true,phase=shownPhase,
-            firstFailure=view.firstFailure ?: settingsSave.operation?.takeIf {settingsSave.active}?.firstFailure,
+            firstFailure=sshFailure ?: view.firstFailure ?: settingsSave.operation?.takeIf {settingsSave.active}?.firstFailure,
             cleanupFailure=view.cleanupFailure ?: settingsSave.operation?.takeIf {settingsSave.active}?.cleanupFailure,
             menuRefreshing=linuxPreviewRequest != null || linuxAction?.kind == "inspect",
             menuRefreshFailed=linuxPreviewError || catalogError != null,
@@ -1964,6 +2053,7 @@ object NativeSessionHost {
         if (launcherPreferences == null) {
             appFailures.restore(application.getSharedPreferences("launcher_failures", Context.MODE_PRIVATE))
             launcherPreferences = application.getSharedPreferences("launcher", Context.MODE_PRIVATE)
+            startupConnections.value = launcherPreferences?.getStringSet("startup_connections", emptySet()).orEmpty().toSet()
             launcherFavorites.addAll(launcherPreferences?.getStringSet("favorites", emptySet()).orEmpty())
         }
         worker.execute { safely {
@@ -4189,6 +4279,7 @@ object NativeSessionHost {
             pumpSettingsSave()
             return
         }
+        connectStartupHosts()
         tickCompanion()
         val events = JSONObject(NativeBridge.nativePoll(handle, 64))
         check(events.getInt("code") == NativeBridge.ACCEPTED)

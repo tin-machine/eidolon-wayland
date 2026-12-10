@@ -22,7 +22,7 @@ internal class LauncherTarget(
 
 internal class ResolvedLauncherApp(
     val target: LauncherTarget, val source: LauncherSource, val state: LauncherUi,
-    val entry: LauncherEntry, val host: String, val refusal: String?,
+    val entry: LauncherEntry, val host: String, val refusal: String?, val needsConnection: Boolean = false,
 ) {
     val title get() = "${entry.label} · $host"
     val connection = (target.ref as? AppRef.Hosted)?.connection ?: LauncherSource.EIDOLON.profile
@@ -59,7 +59,10 @@ internal fun LauncherTarget.resolve(
         state.busy -> "$host で別の操作を実行中です"
         else -> capacity.refusal(current)
     }
-    return ResolvedLauncherApp(this, current ?: source, state, entry, host, reason)
+    val reconnect = sameHost && ref is AppRef.Hosted && (source.linux || source == LauncherSource.TERMUX) &&
+        state.recoveryWait == null && (!state.connected || sameCatalog &&
+            (state.menuRefreshFailed || state.menuRefreshing || !state.catalogComplete && live == null))
+    return ResolvedLauncherApp(this, current ?: source, state, entry, host, reason, reconnect)
 }
 
 /** Re-read the same target on every press, including a retry from a failure dialog. */
@@ -72,4 +75,28 @@ internal fun openResolvedLauncherApp(
     if (expectedKey != null && app.key != expectedKey) return "${app.host} の起動対象が変更されています"
     dispatch(app)
     return null
+}
+
+/** Keeps a cold launch tied to the identity originally pressed, never to a stale launch token. */
+internal class PendingLauncherOpen(val target: LauncherTarget, val onShelf: Boolean, val runtime: Long,
+                                   val scene: Long, private val deadline: Long, private val initial: LauncherUi) {
+    enum class Outcome { WAIT, OPEN, FAILED, REFUSED, TIMEOUT }
+    private var fresh = false
+
+    fun observe(state: LauncherUi) {
+        if (state != initial) fresh = true
+    }
+
+    fun evaluate(app: ResolvedLauncherApp, now: Long): Outcome {
+        val state = app.state
+        observe(state)
+        val failed = !state.busy && !state.menuRefreshing && (state.menuRefreshFailed || state.firstFailure != null)
+        return when {
+            !app.needsConnection && app.refusal != null -> Outcome.REFUSED
+            failed && (fresh || now >= deadline) -> Outcome.FAILED
+            now >= deadline -> Outcome.TIMEOUT
+            app.needsConnection -> Outcome.WAIT
+            else -> Outcome.OPEN
+        }
+    }
 }

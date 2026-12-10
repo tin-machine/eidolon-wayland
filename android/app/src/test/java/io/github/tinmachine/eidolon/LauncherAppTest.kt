@@ -17,6 +17,30 @@ class LauncherAppTest {
                                  binding: String? = null, capacity: LauncherCapacity = LauncherCapacity()) =
         resolve(source, connection, source?.title, state, listOf(firefox), binding, capacity)
 
+    @Test fun offlinePressWaitsForLiveCatalogAndUsesItsNewLaunchToken() {
+        val offline = LauncherUi(menuRefreshFailed = true, firstFailure = "CONNECT_TIMEOUT")
+        val wait = PendingLauncherOpen(button, false, 1, 1, 100, offline)
+        assertTrue(button.at(offline).needsConnection)
+        assertEquals(PendingLauncherOpen.Outcome.WAIT, wait.evaluate(button.at(offline), 1))
+        val loading = offline.copy(busy = true, menuRefreshFailed = false, firstFailure = null)
+        assertEquals(PendingLauncherOpen.Outcome.WAIT, wait.evaluate(button.at(loading), 2))
+        val ready = button.at(catalog.copy(entries = listOf(firefox.copy(id = "new-token"))))
+        assertEquals(PendingLauncherOpen.Outcome.OPEN, wait.evaluate(ready, 3))
+        assertEquals("new-token", ready.entry.id)
+        assertEquals(PendingLauncherOpen.Outcome.TIMEOUT, wait.evaluate(ready, 101))
+    }
+
+    @Test fun reconnectReportsNewFailureAndRefusesRemovedOrReboundTargets() {
+        val offline = LauncherUi(firstFailure = "CONNECT_TIMEOUT")
+        val wait = PendingLauncherOpen(button, true, 4, 2, 100, offline)
+        wait.observe(offline.copy(busy = true))
+        assertEquals(PendingLauncherOpen.Outcome.FAILED, wait.evaluate(button.at(offline), 10))
+        assertEquals(PendingLauncherOpen.Outcome.REFUSED, wait.evaluate(button.at(catalog.copy(entries = emptyList())), 20))
+        val rebound = button.at(offline, gentoo, "another-host")
+        assertFalse(rebound.needsConnection)
+        assertEquals(PendingLauncherOpen.Outcome.REFUSED, wait.evaluate(rebound, 30))
+    }
+
     @Test fun twoFirefoxButtonsResolveIndependentlyAndPressUsesCurrentCatalog() {
         val ubuntuButton = target(ubuntu, "ubuntu:binding")
         var gentooState = catalog

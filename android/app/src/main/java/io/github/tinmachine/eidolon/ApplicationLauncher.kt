@@ -352,7 +352,7 @@ private fun TermuxLastStartFailure() {
 }
 
 internal class ShelfAppDialog(val source: LauncherSource, val entry: LauncherEntry, val key: String,
-    val host: String, val failure: AppFailure, val retry: (() -> Unit)?)
+    val host: String, val failure: AppFailure, val connectionFailure: Boolean = false, val retry: (() -> Unit)?)
 
 internal fun retryWaitReason(state: LauncherUi, entry: LauncherEntry?, host: String, capacity: String?): String? {
     state.recoveryWait?.let { return it }
@@ -372,7 +372,7 @@ private fun AppFailureDialog(dialog: ShelfAppDialog) {
     val dismiss = { if (NativeSessionHost.appDialog.value === dialog) NativeSessionHost.appDialog.value = null }
     val closeFocus = remember { FocusRequester() }
     LaunchedEffect(dialog) { closeFocus.requestFocus() }
-    val failure = NativeSessionHost.appFailures.reason(dialog.key) ?: dialog.failure
+    val failure = if (dialog.connectionFailure) dialog.failure else NativeSessionHost.appFailures.reason(dialog.key) ?: dialog.failure
     val latest = NativeSessionHost.shelfState(dialog.source)
     val entry = latest.entries.firstOrNull { launcherAppKey(dialog.source, latest, it) == dialog.key }
     val waitReason = retryWaitReason(latest, entry, dialog.host, NativeSessionHost.launcherCapacity.value.refusal(dialog.source))
@@ -386,7 +386,7 @@ private fun AppFailureDialog(dialog: ShelfAppDialog) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(dialog.entry.label, style = MaterialTheme.typography.headlineSmall)
                 Text(dialog.host + " · " + (dialog.entry.desktopId ?: dialog.entry.id), color = Color(0xFFBBF2DC))
-                Text(if (dialog.retry != null) "前回の起動について" else "起動できない理由", color = candy)
+                Text(if (dialog.retry != null && !dialog.connectionFailure) "前回の起動について" else "起動できない理由", color = candy)
                 Text(failure.displayReason())
                 if (failure.log.isNotBlank()) {
                     TextButton(onClick = {
@@ -396,10 +396,18 @@ private fun AppFailureDialog(dialog: ShelfAppDialog) {
                     }) { Text(if (details) "診断ログを閉じる" else "診断ログを見る") }
                     if (details) Text(failure.log, Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodyMedium)
                 }
-                if (dialog.retry != null && waitReason != null) Text("再試行を待つ理由 · $waitReason", color = candy)
+                if (!dialog.connectionFailure && dialog.retry != null && waitReason != null) Text("再試行を待つ理由 · $waitReason", color = candy)
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(modifier = Modifier.focusRequester(closeFocus), onClick = dismiss) { Text("閉じる") }
-                    if (dialog.source == LauncherSource.TERMUX && (!latest.connected || latest.menuRefreshFailed)) {
+                    if (dialog.connectionFailure) {
+                        dialog.retry?.let { retry ->
+                            OutlinedButton(onClick = { dismiss(); retry() }) { Text("再試行") }
+                        }
+                        TextButton(onClick = {
+                            dismiss()
+                            NativeSessionHost.openSettings(SettingsRoute.CONNECTIONS)
+                        }) { Text("接続設定を開く") }
+                    } else if (dialog.source == LauncherSource.TERMUX && (!latest.connected || latest.menuRefreshFailed)) {
                         OutlinedButton(enabled = !latest.busy && !latest.menuRefreshing, onClick = {
                             if (NativeSessionHost.appDialog.value === dialog) {
                                 dismiss()

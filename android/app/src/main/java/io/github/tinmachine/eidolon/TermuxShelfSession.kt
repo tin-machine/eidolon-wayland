@@ -36,6 +36,8 @@ internal class TermuxShelfSession(
     private var retiring = false
     private var helper: String? = null
     private var helperAttempted = false
+    private var reconnectAfter = 0L
+    private var helperFailure: String? = null
     private var path = ""
 
     private fun update(value: LauncherUi) {
@@ -69,7 +71,7 @@ internal class TermuxShelfSession(
     }
 
     fun unavailable(reason: String) = update(LauncherUi(message = reason, firstFailure = "TERMUX_UNAVAILABLE"))
-    private fun fail(reason: String, log: String = "Termux · 起動要求の完了を確認できませんでした") {
+    private fun fail(reason: String, log: String = "Termux · 起動要求の完了を確認できませんでした", code: String = "TERMUX_UNAVAILABLE") {
         attempt?.takeIf { !presentedApp }?.let { failures.record(it, AppFailure(reason, log)) }
         endObservation()
         queuedApp = null
@@ -77,7 +79,7 @@ internal class TermuxShelfSession(
         wantMenu = false
         request = null
         launchRequest = null
-        update(view.copy(busy = false, menuRefreshFailed = true, message = reason, firstFailure = "TERMUX_UNAVAILABLE"))
+        update(view.copy(busy = false, menuRefreshFailed = true, message = reason, firstFailure = code))
     }
     fun open(primary: Long, usePrimary: Boolean, settingsPath: String, scene: Long, xr: String, visible: Boolean) {
         if (stopping || helper != null) return
@@ -97,6 +99,8 @@ internal class TermuxShelfSession(
         path = settingsPath
         wantMenu = true
         helperAttempted = false
+        reconnectAfter = 0L
+        helperFailure = null
         deadline = SystemClock.elapsedRealtime() + 25000
         update(view.copy(runtime = handle, busy = true, firstFailure = null, menuRefreshFailed = false, message = "Termux に接続中"))
     }
@@ -246,6 +250,7 @@ internal class TermuxShelfSession(
             val reconnectPending = pending && tx.optInt("owned_connections") == 0 && !tx.optBoolean("desktop_pending")
             if (wantMenu && helper == null && (reconnectPending || phase in setOf("Idle", "Disconnected", "Failed"))) {
                 if (connectSent == null) {
+                    if (SystemClock.elapsedRealtime() < reconnectAfter) return
                     connectSent = send("connect", JSONObject().put("profile_id", "termux-local"))
                     if (connectSent == null) fail("Termux の SSH 接続を開始できません")
                 } else if (phase == "Failed" && tx.optInt("owned_connections") == 0) {
@@ -256,11 +261,20 @@ internal class TermuxShelfSession(
                         val failure = TermuxStarter.start(context, token) { error -> dispatch {
                             if (helper == token && owner == handle) {
                                 helper = null; connectSent = null
-                                if (error != null) fail(error)
+                                // The supervisor may start sshd just after its helper returned.
+                                // Verify the actual SSH connection once before reporting either result.
+                                helperFailure = error
+                                reconnectAfter = SystemClock.elapsedRealtime() + 1000
                             }
                         } }
                         if (failure != null) { helper = null; fail(failure) }
-                    } else { connectSent = null; fail("Termux の SSH 接続に失敗しました（${tx.optString("error")}）") }
+                    } else {
+                        connectSent = null
+                        val code = tx.optString("error")
+                        val reason = LinuxDesktopMessages.error(code, "Termux") ?: "Termux の SSH 接続に失敗しました"
+                        fail(listOfNotNull(helperFailure.takeIf { code == "SSH_CONNECTION_REFUSED" }, reason)
+                            .joinToString("\n"), code = code)
+                    }
                 }
             }
             return
