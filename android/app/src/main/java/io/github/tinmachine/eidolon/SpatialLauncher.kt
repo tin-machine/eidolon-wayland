@@ -613,7 +613,14 @@ internal class SpatialLauncher(
         }
     }
 
+    fun openForConnection(source: LauncherSource) {
+        NativeSessionHost.shelfHostFilter.value = source.profile
+        if (!active || !live() || preset.value == LauncherPreset.STANDARD) NativeSessionHost.showLauncher()
+        else summon()
+    }
+
     fun open() {
+        NativeSessionHost.shelfHostFilter.value = null
         if (!active || !live() || preset.value == LauncherPreset.STANDARD) {
             NativeSessionHost.showLauncher()
             return
@@ -738,14 +745,14 @@ internal class SpatialLauncher(
         if (!active || !live() || !valid(location)) return
         val existing = shelf
         if (existing != null) {
-            NativeSessionHost.refreshLauncherMenu()
+            NativeSessionHost.refreshVisibleShelf()
             existing.setComponent(Transform(location))
             return
         }
         NativeSessionHost.launcherExpanded.value = false
         shelf = Entity.create(listOf(Panel(R.id.spatial_app_shelf), Transform(location)))
         NativeSessionHost.spatialShelfOpen = true
-        NativeSessionHost.refreshLauncherMenu()
+        NativeSessionHost.refreshVisibleShelf()
     }
 
     private fun hideShelf() {

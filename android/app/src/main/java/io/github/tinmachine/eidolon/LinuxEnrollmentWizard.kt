@@ -26,7 +26,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun LinuxEnrollmentWizard(
     previous: LauncherConnection.Linux? = null, primary: NativeSessionHost.LinuxConnectionUi? = null,
-    close: () -> Unit, openShelf: () -> Unit,
+    close: () -> Unit, openShelf: (LauncherSource) -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
     val focus = LocalFocusManager.current
@@ -173,7 +173,6 @@ internal fun LinuxEnrollmentWizard(
                             val target = if (primary != null) LauncherSource.UBUNTU else NativeSessionHost.launcherConnectionsUi.value
                                 .filterIsInstance<LauncherConnection.Linux>().single { it.clientKeyId == id }.source
                             if (!rotation) {
-                                NativeSessionHost.setStartupConnection(target, startup)
                                 prefs.edit().clear().apply()
                             }
                             source = target
@@ -184,7 +183,7 @@ internal fun LinuxEnrollmentWizard(
                     if (primary != null) NativeSessionHost.renewPrimaryKey(primary.savedBinding, previousKey, id, publicKey, done)
                     else {
                         val executable = checkNotNull(previous?.waypipe ?: waypipe)
-                        NativeSessionHost.saveLinuxLauncherConnection(draft, executable.path, executable.sha256, true, previous, id, done)
+                        NativeSessionHost.saveLinuxLauncherConnection(draft, executable.path, executable.sha256, true, previous, id, previous?.startup ?: startup, done)
                     }
                 }) { Text(if (rotation) "新しい鍵に切り替えて一覧を確認" else "この Waypipe で保存して一覧を確認") }
                 TextButton(enabled = !busy, onClick = { keyVerified = false; waypipe = null; info = ""; step = 3 }) { Text("公開鍵の登録に戻る") }
@@ -193,7 +192,7 @@ internal fun LinuxEnrollmentWizard(
                 Text("${hostName(saved)} · SSH 鍵認証済み")
                 if (shelf.connected && shelf.catalogComplete && !shelf.menuRefreshFailed) {
                     Text("アプリ一覧を取得しました（${shelf.entries.size} 件）")
-                    Button(onClick = openShelf) { Text("アプリ棚を開く") }
+                    Button(onClick = { openShelf(saved) }) { Text("アプリ棚を開く") }
                 } else {
                     Text(shelf.message)
                     OutlinedButton(enabled = !shelf.busy || shelf.menuRefreshFailed || shelf.firstFailure != null,
