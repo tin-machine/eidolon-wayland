@@ -1,12 +1,14 @@
 package io.github.tinmachine.eidolon
 
+import android.content.Context
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedButton
@@ -22,12 +24,32 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun LauncherConnectionSettings() {
+internal fun LauncherConnectionSettings(openShelf: () -> Unit) {
     var method by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<LauncherConnection.Linux?>(null) }
+    var renewing by remember { mutableStateOf<LauncherConnection.Linux?>(null) }
+    var primary by remember { mutableStateOf<NativeSessionHost.LinuxConnectionUi?>(null) }
     var removing by remember { mutableStateOf<LauncherConnection?>(null) }
     val connections = NativeSessionHost.launcherConnectionsUi.value
+    if (method == "linux" || renewing != null || primary != null) {
+        LinuxEnrollmentWizard(renewing, primary, { method = null; renewing = null; primary = null }, openShelf)
+        return
+    }
+    // Quest spatial panels cannot open an Android application window for a dialog.
+    removing?.let { connection ->
+        Text("${connection.name} を削除", color = Color.White)
+        Text("この接続先を使うお気に入りと手の割り当ては、再割り当てが必要になります。", color = Color.White)
+        Row {
+            OutlinedButton(onClick = { removing = null }) { Text("取消") }
+            Button(onClick = {
+                removing = null
+                NativeSessionHost.removeLauncherConnection(connection)
+            }) { Text("接続先を削除") }
+        }
+        return
+    }
     val target = editing
     if (target != null) {
         Text("${target.name} の接続設定", color = Color.White)
@@ -40,6 +62,11 @@ internal fun LauncherConnectionSettings() {
         val configured = if (source == LauncherSource.TERMUX) NativeSessionHost.connectionUi.value.savedToken.isNotEmpty()
             else NativeSessionHost.linuxConnectionUi.value.savedBinding.isNotEmpty()
         if (configured) StartupConnectionToggle(source)
+        if (configured && source == LauncherSource.UBUNTU) {
+            TextButton(enabled = !NativeSessionHost.shelfState(source).canStop, onClick = { primary = NativeSessionHost.linuxConnectionUi.value }) {
+                Text("Ubuntu のクライアント鍵を更新")
+            }
+        }
     }
     for (connection in connections) {
         val source = connection.source
@@ -47,36 +74,31 @@ internal fun LauncherConnectionSettings() {
         Text("${connection.name} · ${if (source.linux) "Linux / SSH" else "Windows / RDP"}", color = Color.White)
         Text(state.message, color = Color.White)
         if (connection is LauncherConnection.Linux) StartupConnectionToggle(source)
-        Row {
+        FlowRow {
             if (connection is LauncherConnection.Linux) {
                 OutlinedButton(
                     enabled = !state.busy || state.menuRefreshFailed || state.recoveryWait != null,
                     onClick = { NativeSessionHost.refreshShelfHost(source) },
                 ) { Text("接続・一覧を確認") }
                 if (state.canStop) TextButton(onClick = { NativeSessionHost.stopShelfHost(source) }) { Text("接続を閉じる") }
+                TextButton(enabled = !state.canStop, onClick = { renewing = connection }) { Text("鍵を更新") }
                 TextButton(enabled = !state.canStop, onClick = { editing = connection }) { Text("編集") }
             }
             TextButton(enabled = !state.canStop, onClick = { removing = connection }) { Text("削除") }
         }
     }
-    removing?.let { connection ->
-        AlertDialog(onDismissRequest = { removing = null },
-            title = { Text("${connection.name} を削除") },
-            text = { Text("この接続先を使うお気に入りと手の割り当ては、再割り当てが必要になります。") },
-            confirmButton = { TextButton(onClick = {
-                removing = null
-                NativeSessionHost.removeLauncherConnection(connection)
-            }) { Text("接続先を削除") } },
-            dismissButton = { TextButton(onClick = { removing = null }) { Text("取消") } },
-        )
-    }
     NativeSessionHost.launcherConnectionMessage.value.takeIf { it.isNotEmpty() }?.let { Text(it, color = Color.White) }
+    val drafts = LocalContext.current.getSharedPreferences("linux_enrollment_draft", Context.MODE_PRIVATE)
+    var draftName by remember(method) { mutableStateOf(drafts.getString("name", null)) }
+    if (method == null && draftName != null) Row {
+        OutlinedButton(onClick = { method = "linux" }) { Text("${draftName} の登録を再開") }
+        TextButton(onClick = { drafts.edit().clear().apply(); draftName = null }) { Text("下書きを破棄") }
+    }
     if (method == null) Row {
-        Button(onClick = { method = "linux" }) { Text("＋ Linux 接続先を追加") }
+        Button(enabled = draftName == null, onClick = { method = "linux" }) { Text("＋ Linux 接続先を追加") }
         OutlinedButton(onClick = { method = "windows" }) { Text("＋ Windows 接続先を追加") }
     } else Column(Modifier.fillMaxWidth()) {
-        if (method == "linux") LinuxConnectionForm(null) { method = null }
-        else AddWindowsConnection { method = null }
+        AddWindowsConnection { method = null }
         TextButton(onClick = { method = null }) { Text("取消") }
     }
 }
@@ -91,29 +113,34 @@ private fun StartupConnectionToggle(source: LauncherSource) {
 }
 
 @Composable
-private fun LinuxConnectionForm(previous: LauncherConnection.Linux?, saved: () -> Unit) {
+private fun LinuxConnectionForm(previous: LauncherConnection.Linux, saved: () -> Unit) {
     val context = LocalContext.current
     val focus = LocalFocusManager.current
-    val publicKey = NativeSessionHost.linuxLauncherPublicKey
-    var name by remember(previous) { mutableStateOf(previous?.name.orEmpty()) }
-    var host by remember(previous) { mutableStateOf(previous?.profile?.host.orEmpty()) }
-    var port by remember(previous) { mutableStateOf(previous?.profile?.port?.toString() ?: "22") }
-    var username by remember(previous) { mutableStateOf(previous?.profile?.username.orEmpty()) }
-    var hostKey by remember(previous) { mutableStateOf(previous?.profile?.hostKey.orEmpty()) }
-    var path by remember(previous) { mutableStateOf(previous?.waypipe?.path.orEmpty()) }
-    var sha by remember(previous) { mutableStateOf(previous?.waypipe?.sha256.orEmpty()) }
-    var confirmed by remember(host, port, username, hostKey) { mutableStateOf(false) }
+    var name by remember(previous) { mutableStateOf(previous.name) }
+    var host by remember(previous) { mutableStateOf(previous.profile.host) }
+    var port by remember(previous) { mutableStateOf(previous.profile.port.toString()) }
+    val username = previous.profile.username
+    val hostKey = previous.profile.hostKey
+    var path by remember(previous) { mutableStateOf(previous.waypipe.path) }
+    var sha by remember(previous) { mutableStateOf(previous.waypipe.sha256) }
+    var confirmed by remember(host, port) { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    Text("別経路で確認した Ed25519 ホスト鍵を入力し、次の公開鍵を対象ユーザーへ登録します。", color = Color.White)
-    SelectionContainer { Text(publicKey.ifEmpty { "公開鍵を準備中" }, color = Color.White) }
+    val publicKey = androidx.compose.runtime.produceState("", previous) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            previous.clientKeyId?.let { id ->
+                runCatching { LinuxEnrollment.store(context, id).withPrivateKey(NativeBridge::nativePublicKey) }.getOrDefault("")
+            } ?: NativeSessionHost.linuxLauncherPublicKey
+        }
+    }.value
+    SelectionContainer { Text(publicKey, color = Color.White) }
     TextButton(enabled = publicKey.isNotEmpty(), onClick = {
         context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Eidolon Linux public key", publicKey))
     }) { Text("Linux 用公開鍵をコピー") }
     ConnectionInput("表示名", name, { name = it }, 80)
     ConnectionInput("IPv4 アドレス", host, { host = it }, 15)
     ConnectionInput("SSH ポート", port, { port = it }, 5)
-    ConnectionInput("SSH ユーザー名", username, { username = it }, 64, enabled = previous == null)
-    ConnectionInput("Ed25519 ホスト公開鍵", hostKey, { hostKey = it }, 4096, enabled = previous == null)
+    ConnectionInput("SSH ユーザー名", username, {}, 64, enabled = false)
+    ConnectionInput("Ed25519 ホスト公開鍵", hostKey, {}, 4096, enabled = false)
     val fingerprint = runCatching { ConnectionProfile.fingerprint(hostKey.trim()) }.getOrNull()
     if (!fingerprint.isNullOrBlank()) Text(fingerprint, color = Color.White)
     Row {
@@ -133,7 +160,7 @@ private fun LinuxConnectionForm(previous: LauncherConnection.Linux?, saved: () -
             busy = false
             if (success) saved()
         }
-    }) { Text(if (previous == null) "未検証で保存" else "変更を保存") }
+    }) { Text("変更を保存") }
 }
 
 @Composable
@@ -182,6 +209,6 @@ private fun AddWindowsConnection(saved: () -> Unit) {
 }
 
 @Composable
-private fun ConnectionInput(label: String, value: String, change: (String) -> Unit, limit: Int, enabled: Boolean = true) {
+internal fun ConnectionInput(label: String, value: String, change: (String) -> Unit, limit: Int, enabled: Boolean = true) {
     ConnectionField(value, { change(it.take(limit)) }, label, enabled = enabled, modifier = Modifier.fillMaxWidth())
 }

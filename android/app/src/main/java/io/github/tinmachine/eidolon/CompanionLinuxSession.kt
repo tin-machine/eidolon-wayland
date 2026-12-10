@@ -309,7 +309,7 @@ internal class CompanionLinuxSession(
             if (systemd?.optString("phase") != "available") return
             val available = UbuntuSystemdLauncher.readCatalog(handle, session, systemd.optBoolean("chrome_available"))
             if (available == null) {
-                if (browsing) shelf = shelf.copy(connected = true, catalogComplete = false, menuRefreshFailed = true)
+                fail("$hostLabel の SSH 接続は成功しましたが、アプリ一覧を取得できませんでした。", catalogFailed = true)
                 return
             }
             val app = selection

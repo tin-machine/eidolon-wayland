@@ -142,13 +142,14 @@ internal fun SettingsSection(
     cancelMotionPreview: () -> Unit,
     mouseControls: @Composable () -> Unit,
     closeSettings: () -> Unit,
+    openShelf: () -> Unit,
     launcherControls: @Composable () -> Unit,
     anchorControls: @Composable (Boolean) -> Unit,
     spatialInputControls: @Composable () -> Unit,
 ) {
     when (section) {
         SettingsRoute.CONNECTIONS -> {
-            ConnectionSettings()
+            ConnectionSettings(openShelf)
         }
         SettingsRoute.TERMUX -> {
             if (NativeSessionHost.selectedConnection.value != LinuxConnectionProfile.ID) Button(onClick=allowTermux) {Text("Termux連携を許可")}

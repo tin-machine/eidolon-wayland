@@ -38,7 +38,7 @@ pub struct ChromeOwner<'a, H: client::Handler> {
     target: ChromeTarget<'a>,
     capability: Capabilities,
     selected: Option<(Application, Journal)>,
-    catalog: Vec<CatalogApp>,
+    catalog: Option<Vec<CatalogApp>>,
     route: Option<Lease>,
     forward_established: bool,
     forward_may_exist: bool,
@@ -68,9 +68,7 @@ impl<'a, H: client::Handler> ChromeOwner<'a, H> {
         if capability.uid != target.uid {
             return Err("SYSTEMD_OWNER_MISMATCH");
         }
-        let catalog = application::discover(client, cancel)
-            .await
-            .unwrap_or_default();
+        let catalog = application::discover(client, cancel).await.ok();
         Ok(Self {
             client,
             router,
@@ -84,8 +82,8 @@ impl<'a, H: client::Handler> ChromeOwner<'a, H> {
         })
     }
 
-    pub(crate) fn catalog(&self) -> &[CatalogApp] {
-        &self.catalog
+    pub(crate) fn catalog(&self) -> Option<&[CatalogApp]> {
+        self.catalog.as_deref()
     }
 
     pub(crate) fn chrome_available(&self) -> bool {
@@ -102,7 +100,8 @@ impl<'a, H: client::Handler> ChromeOwner<'a, H> {
         }
         let application = match revision {
             Some(revision) => {
-                application::resolve(self.client, &self.catalog, revision, cancel).await?
+                let catalog = self.catalog().ok_or("SYSTEMD_CATALOG_UNAVAILABLE")?;
+                application::resolve(self.client, catalog, revision, cancel).await?
             }
             None => Application::chrome(&self.capability)?,
         };
