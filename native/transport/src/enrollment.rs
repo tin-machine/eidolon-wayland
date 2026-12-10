@@ -61,8 +61,9 @@ mkdir -p -- "$dir"
 (
 flock -x -w 5 9
 [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || exit 1
-touch -- "$f"
-if awk -v blob="${pub#* }" '{ for (i=1;i<NF;i++) if ($i=="ssh-ed25519" && $(i+1)==blob) seen=1 } END {exit !seen}' "$f"; then exit 0; fi
+[ -e "$f" ] || : > "$f"
+[ -r "$f" ]
+if awk -v blob="${pub#* }" '/^[[:space:]]*#/ {next} { for (i=1;i<NF;i++) if ($i=="ssh-ed25519" && $(i+1)==blob) seen=1 } END {exit !seen}' "$f"; then exit 0; else [ "$?" -eq 1 ] || exit 1; fi
 printf '\n%s\n' "$pub" >> "$f"
 ) 9<"$dir""#;
 
@@ -317,7 +318,8 @@ mod tests {
         fs::create_dir(&ssh).unwrap();
         let file = ssh.join("authorized_keys");
         let key = credentials::public_key(&credentials::generate().unwrap()).unwrap();
-        let restricted = format!("restrict {key} workstation");
+        let second = credentials::public_key(&credentials::generate().unwrap()).unwrap();
+        let restricted = format!("# {second} previously disabled\nrestrict {key} workstation");
         fs::write(&file, &restricted).unwrap();
         let install = |public: &str| {
             let mut child = Command::new("/bin/sh")
@@ -331,7 +333,6 @@ mod tests {
         };
         install(&key);
         assert_eq!(fs::read_to_string(&file).unwrap(), restricted);
-        let second = credentials::public_key(&credentials::generate().unwrap()).unwrap();
         install(&second);
         install(&second);
         assert_eq!(
