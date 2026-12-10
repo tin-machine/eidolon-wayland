@@ -1,12 +1,14 @@
 package io.github.tinmachine.eidolon
 
+import android.content.Context
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedButton
@@ -20,9 +22,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import android.content.Context
 import androidx.compose.ui.platform.LocalFocusManager
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun LauncherConnectionSettings(openShelf: () -> Unit) {
     var method by remember { mutableStateOf<String?>(null) }
@@ -33,6 +35,19 @@ internal fun LauncherConnectionSettings(openShelf: () -> Unit) {
     val connections = NativeSessionHost.launcherConnectionsUi.value
     if (method == "linux" || renewing != null || primary != null) {
         LinuxEnrollmentWizard(renewing, primary, { method = null; renewing = null; primary = null }, openShelf)
+        return
+    }
+    // Quest spatial panels cannot open an Android application window for a dialog.
+    removing?.let { connection ->
+        Text("${connection.name} を削除", color = Color.White)
+        Text("この接続先を使うお気に入りと手の割り当ては、再割り当てが必要になります。", color = Color.White)
+        Row {
+            OutlinedButton(onClick = { removing = null }) { Text("取消") }
+            Button(onClick = {
+                removing = null
+                NativeSessionHost.removeLauncherConnection(connection)
+            }) { Text("接続先を削除") }
+        }
         return
     }
     val target = editing
@@ -59,7 +74,7 @@ internal fun LauncherConnectionSettings(openShelf: () -> Unit) {
         Text("${connection.name} · ${if (source.linux) "Linux / SSH" else "Windows / RDP"}", color = Color.White)
         Text(state.message, color = Color.White)
         if (connection is LauncherConnection.Linux) StartupConnectionToggle(source)
-        Row {
+        FlowRow {
             if (connection is LauncherConnection.Linux) {
                 OutlinedButton(
                     enabled = !state.busy || state.menuRefreshFailed || state.recoveryWait != null,
@@ -71,17 +86,6 @@ internal fun LauncherConnectionSettings(openShelf: () -> Unit) {
             }
             TextButton(enabled = !state.canStop, onClick = { removing = connection }) { Text("削除") }
         }
-    }
-    removing?.let { connection ->
-        AlertDialog(onDismissRequest = { removing = null },
-            title = { Text("${connection.name} を削除") },
-            text = { Text("この接続先を使うお気に入りと手の割り当ては、再割り当てが必要になります。") },
-            confirmButton = { TextButton(onClick = {
-                removing = null
-                NativeSessionHost.removeLauncherConnection(connection)
-            }) { Text("接続先を削除") } },
-            dismissButton = { TextButton(onClick = { removing = null }) { Text("取消") } },
-        )
     }
     NativeSessionHost.launcherConnectionMessage.value.takeIf { it.isNotEmpty() }?.let { Text(it, color = Color.White) }
     val drafts = LocalContext.current.getSharedPreferences("linux_enrollment_draft", Context.MODE_PRIVATE)
