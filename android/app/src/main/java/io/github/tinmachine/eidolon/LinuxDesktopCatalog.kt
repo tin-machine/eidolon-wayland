@@ -28,20 +28,20 @@ class LinuxDesktopCatalog private constructor(val session: String, val revision:
 }
 
 object LinuxDesktopMessages {
-    fun error(code:String?):String? = when(code) {
+    fun error(code:String?, host: String = "Ubuntu"):String? = when(code) {
         null,"","null" -> null
         "HOST_KEY_UNKNOWN" -> "接続先のホスト鍵を設定してください"
         "HOST_KEY_MISMATCH" -> "接続先のホスト鍵が変わっています。設定で指紋を照合してください"
         "AUTH_FAILED" -> "このLinux用の公開鍵を、接続先ユーザーに登録してください"
         "DNS_NOT_IMPLEMENTED" -> "この版ではIPv4アドレスを指定してください"
-        "SSH_CONNECTION_REFUSED" -> "Ubuntu が SSH 接続を拒否しました。sshd の起動とポートを確認してください"
-        "STATE_LIMIT" -> "Ubuntu の起動枠で完了記録の件数が上限に達したため、アプリ一覧の取得を開始できません"
+        "SSH_CONNECTION_REFUSED" -> "$host が SSH 接続を拒否しました。sshd の起動とポートを確認してください"
+        "STATE_LIMIT" -> "$host の起動枠で完了記録の件数が上限に達したため、アプリ一覧の取得を開始できません"
         "DESKTOP_RECEIPT_OUTBOX_FULL" -> "以前の接続先に再接続して、Quest に保存された受領通知を送信してください"
         "DESKTOP_RECEIPT_ACK_PENDING" -> "再接続して前の完了記録の受領通知を再送してください"
-        "DESKTOP_RECEIPT_ACK_INVALID" -> "Ubuntu の完了記録と保存済みの受領情報を照合できません"
-        "CONNECT_TIMEOUT" -> "Ubuntu から応答がありません。接続先の電源とネットワークを確認してください"
-        "AUTH_TIMEOUT" -> "Ubuntu の SSH 認証が時間切れになりました。sshd の状態を確認してください"
-        "SSH_CONNECT_FAILED" -> "Ubuntu に接続できません。接続先アドレスとネットワークを確認してください"
+        "DESKTOP_RECEIPT_ACK_INVALID" -> "$host の完了記録と保存済みの受領情報を照合できません"
+        "CONNECT_TIMEOUT" -> "$host から応答がありません。接続先の電源とネットワークを確認してください"
+        "AUTH_TIMEOUT" -> "$host の SSH 認証が時間切れになりました。sshd の状態を確認してください"
+        "SSH_CONNECT_FAILED" -> "$host に接続できません。接続先アドレスとネットワークを確認してください"
         "REMOTE_EXIT","SSH_IO_FAILED" -> "Linuxとの通信が終了しました。回収状態を確認してください"
         else -> "Linuxとの処理を完了できませんでした。接続先と転送用ファイル、前回の回収状態を確認してください"
     }

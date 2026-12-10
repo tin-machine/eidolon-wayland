@@ -332,8 +332,8 @@ internal class CompanionLinuxSession(
         }
         when (phase) {
             "Idle", "Disconnected", "Failed" -> {
-                if (initialConnectSent) fail(LinuxDesktopMessages.error(transport.optString("error"))
-                    ?: "追加アプリの接続が終了しました。")
+                if (initialConnectSent) fail(LinuxDesktopMessages.error(transport.optString("error"), hostLabel)
+                    ?: "追加アプリの接続が終了しました。", code = transport.opt("error") as? String)
                 else initialConnectSent = connect()
             }
             "ProbeReady" -> if (!inspectSent) {
@@ -404,11 +404,11 @@ internal class CompanionLinuxSession(
     }
 
     private fun fail(reason: String = "追加アプリの起動または回収を確認できません。",
-                     catalogFailed: Boolean = shelf.menuRefreshing || shelf.menuRefreshFailed) {
+                     catalogFailed: Boolean = shelf.menuRefreshing || shelf.menuRefreshFailed, code: String? = null) {
         if (!stopping) message = reason
         if (pending && !wasRunning && !stopping && snapshot?.optJSONObject("transport")?.optBoolean("desktop_pending") != true)
             attempt?.let { failures.record(it, AppFailure(reason, "$hostLabel · 追加アプリの起動要求")) }
-        if (browsing) shelf = shelf.copy(busy = false, connected = false, firstFailure = "NOT_READY", message = reason,
+        if (browsing) shelf = shelf.copy(busy = false, connected = false, firstFailure = code ?: "NOT_READY", message = reason,
             menuRefreshing = false, menuRefreshFailed = catalogFailed)
         pending = false
         stop()
