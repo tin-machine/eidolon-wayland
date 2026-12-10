@@ -156,7 +156,12 @@ internal fun LauncherSettings(
     }
     LaunchedEffect(NativeSessionHost.launcherFocusReset.value) { focus.clearFocus(force = true) }
     val hosts = NativeSessionHost.launcherSources().associateWith { NativeSessionHost.shelfState(it) }
-    val entriesByHost = hosts.mapValues { (source, state) ->
+    val filter = NativeSessionHost.shelfHostFilter.value
+    val only = hosts.keys.firstOrNull { it.profile == filter }
+    LaunchedEffect(filter) {
+        if (filter != null) { query = ""; favoritesOnly = false; settings = false; clipboard = false; showYouTube = false }
+    }
+    val entriesByHost = hosts.filterKeys { only == null || it == only }.mapValues { (source, state) ->
         if (state.entries.isNotEmpty() || state.catalogComplete) state.entries
             else NativeSessionHost.shelfCatalogs[launcherSourceKey(source)]?.entries.orEmpty()
     }
@@ -220,7 +225,7 @@ internal fun LauncherSettings(
                     ClipboardShelfPanel(Modifier.weight(1f))
                 } else if (settings) {
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-                        TermuxLastStartFailure()
+                        if (LauncherSource.TERMUX in hosts) TermuxLastStartFailure()
                         launcherControls?.invoke()
                         openConnectionSettings?.let { TextButton(onClick = it) { Text("接続設定") } }
                         for ((source, state) in hosts) {
@@ -230,7 +235,7 @@ internal fun LauncherSettings(
                             if (source.linux && state.canRecover) TextButton(onClick = NativeSessionHost::recoverLinuxDesktop) { Text("前回の回収") }
                             if (source.linux && state.companionCleanup) TextButton(onClick = NativeSessionHost::recoverCompanion) { Text("追加アプリを回収") }
                         }
-                        if (!NativeSessionHost.launcherUi.value.linux) TermuxLauncherFiles(NativeSessionHost.launcherUi.value)
+                        if (LauncherSource.TERMUX in hosts && !NativeSessionHost.launcherUi.value.linux) TermuxLauncherFiles(NativeSessionHost.launcherUi.value)
                     }
                 } else {
                     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -245,10 +250,14 @@ internal fun LauncherSettings(
                                     focus.clearFocus(force = true)
                                     keyboard?.hide()
                                 }) { Text("クリア") }
-                                TextButton(onClick = NativeSessionHost::refreshLauncherMenu) { Text("更新") }
+                                TextButton(onClick = NativeSessionHost::refreshVisibleShelf) { Text("更新") }
+                            }
+                            if (only != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(hostName(only), Modifier.weight(1f))
+                                TextButton(onClick = { NativeSessionHost.shelfHostFilter.value = null; NativeSessionHost.refreshLauncherMenu() }) { Text("すべての接続先を表示") }
                             }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                for ((source, state) in hosts) {
+                                for ((source, state) in hosts.filterKeys { only == null || it == only }) {
                                     val interactions = remember(source) { MutableInteractionSource() }
                                     val hovered by interactions.collectIsHoveredAsState()
                                     val failed = state.firstFailure != null || state.menuRefreshFailed ||
@@ -280,7 +289,7 @@ internal fun LauncherSettings(
                                     }
                                 }
                             }
-                            NativeSessionHost.ubuntuReconnectNotice.value?.let { notice ->
+                            NativeSessionHost.ubuntuReconnectNotice.value?.takeIf { LauncherSource.UBUNTU in hosts }?.let { notice ->
                                 Text(notice, color = candy)
                             }
                             detail?.let { selected -> hosts.keys.firstOrNull { it.profile == selected.profile } }?.let { source ->
@@ -438,8 +447,7 @@ internal object ShelfReasonFocus {
     fun clear() { hovered = null }
 }
 
-internal fun hostName(source: LauncherSource) = if (source == LauncherSource.UBUNTU)
-    NativeSessionHost.linuxConnectionUi.value.displayName.ifBlank { source.title } else source.title
+internal fun hostName(source: LauncherSource) = NativeSessionHost.connectionName(source)
 
 /** Normalized to the entire shelf panel, independent of virtual display resolution and grid scroll. */
 internal class ShelfCardOrigin(val showDesktopId: Boolean) {

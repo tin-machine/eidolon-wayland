@@ -126,6 +126,7 @@ object NativeSessionHost {
     private var launcherConnections = emptyList<LauncherConnection>()
     private var launcherConnectionsReadable = false
     private val additionalShelf = mutableStateOf<Map<String, LauncherUi>>(emptyMap())
+    internal val connectionDirectoryReady = mutableStateOf(false)
     internal val launcherConnectionsUi = mutableStateOf<List<LauncherConnection>>(emptyList())
     internal val launcherConnectionMessage = mutableStateOf("")
     internal val pendingSettings = mutableStateOf<SettingsRoute?>(null)
@@ -161,9 +162,43 @@ object NativeSessionHost {
         }
     }
 
-    internal fun launcherSources(): List<LauncherSource> =
-        listOf(LauncherSource.TERMUX, LauncherSource.UBUNTU, LauncherSource.EIDOLON) +
-            launcherConnectionsUi.value.map { it.source }
+    internal val shelfHostFilter = mutableStateOf<String?>(null)
+    private fun registeredConnections() = launcherConnectionsUi.value.map { it.source }
+    internal fun launcherSources() = registeredConnections() + LauncherSource.EIDOLON
+    internal fun connectionName(source: LauncherSource) =
+        launcherConnectionsUi.value.firstOrNull { it.id == source.profile }?.name ?: source.title
+    private fun registered(profile: String) = launcherConnections.any { it.id == profile }
+
+    internal fun renameConnection(source: LauncherSource, name: String) {
+        productWorker.execute {
+            val ok = runCatching {
+                require(LauncherConnection.validName(name))
+                val current = launcherConnections.single { it.id == source.profile }
+                saveLauncherConnections(launcherConnections.map { if (it.id == current.id) current.updated(name = name) else it })
+            }.isSuccess
+            ui.post { launcherConnectionMessage.value = if (ok) "表示名を保存しました" else "表示名を保存できませんでした" }
+        }
+    }
+
+    private fun registerLocalProfile(source: LauncherSource) {
+        if (registered(source.profile)) return
+        val name = when (source) {
+            LauncherSource.TERMUX -> { check(profiles.length() > 0); source.title }
+            LauncherSource.UBUNTU -> checkNotNull(linuxProfile).displayName
+            else -> error("UNKNOWN_LOCAL_PROFILE")
+        }
+        saveLauncherConnections(launcherConnections + LauncherConnection.LocalProfile(source, name))
+    }
+
+    internal fun restoreRegistration(source: LauncherSource, done: (Boolean) -> Unit) {
+        productWorker.execute {
+            val ok = runCatching { registerLocalProfile(source) }.isSuccess
+            ui.post {
+                launcherConnectionMessage.value = if (ok) "接続先を再登録しました" else "接続先を再登録できませんでした"
+                done(ok)
+            }
+        }
+    }
 
     internal fun openSettings(route: SettingsRoute) {
         launcherExpanded.value = false
@@ -171,30 +206,51 @@ object NativeSessionHost {
         resetInput()
     }
 
-    private fun loadLauncherConnections(app: Context) {
+    private fun loadLauncherConnections(app: Context, linuxLoaded: Boolean) {
         val store = LauncherConnectionStore(app.noBackupFilesDir, checkNotNull(identity).installation)
         launcherConnectionStore = store
         try {
-            launcherConnections = store.load()
+            launcherConnections = store.load { additional ->
+                check(linuxLoaded && linuxSettings?.status !in setOf(LinuxDesktopSettingsRepository.Status.BLOCKED,
+                    LinuxDesktopSettingsRepository.Status.SAVE_PENDING)) { "CONNECTION_MIGRATION_PENDING" }
+                val startup = launcherPreferences?.getStringSet("startup_connections", emptySet()).orEmpty()
+                val paired = checkNotNull(credentials).profile(checkNotNull(identity)) != null
+                migrateRegisteredConnections(paired, linuxProfile, additional, startup)
+            }
             launcherConnectionsReadable = true
             publishLauncherConnections()
         } catch (_: Exception) {
             launcherConnectionsReadable = false
-            ui.post { launcherConnectionMessage.value = "追加接続先を読み込めません。保存済みの接続情報を確認してください。" }
+            launcherConnections = emptyList()
+            publishLauncherConnections()
+            ui.post { launcherConnectionMessage.value = "接続先を読み込めませんでした。保存済み設定と回収状態を確認してください。" }
         }
     }
 
+    internal fun retryConnectionDirectory() { productWorker.execute { safely {
+        val app = application ?: return@safely
+        val loaded = runCatching { reloadLinuxSettings() }.isSuccess
+        loadLauncherConnections(app, loaded)
+        if (launcherConnectionsReadable) ui.post { launcherConnectionMessage.value = "" }
+    } } }
+
     private fun publishLauncherConnections() {
         val rows = launcherConnections
+        val ready = launcherConnectionsReadable
         ui.post {
+            connectionDirectoryReady.value = ready
             val removed = launcherConnectionsUi.value.map { it.id }.toSet() - rows.map { it.id }.toSet()
-            removed.forEach(shelfCatalogs::remove)
+            removed.forEach { id ->
+                if (id == LauncherSource.UBUNTU.profile) shelfCatalogs.keys.filter { it.startsWith("ubuntu:") }.forEach(shelfCatalogs::remove)
+                else shelfCatalogs.remove(id)
+            }
             launcherConnectionsUi.value = rows
         }
     }
 
     internal fun saveLinuxLauncherConnection(draft: LinuxConnectionDraft, path: String, sha256: String, confirmed: Boolean,
-                                            previous: LauncherConnection.Linux? = null, clientKeyId: String? = previous?.clientKeyId, completed: (Boolean) -> Unit = {}) {
+                                            previous: LauncherConnection.Linux? = null, clientKeyId: String? = previous?.clientKeyId, startup: Boolean = previous?.startup ?: false,
+                                            completed: (Boolean) -> Unit = {}) {
         productWorker.execute {
             val success = runCatching {
                 check(launcherConnectionsReadable && runtimeAdmission.open() && (clientKeyId != null || linuxIdentity != null))
@@ -215,7 +271,7 @@ object NativeSessionHost {
                 val id = previous?.id ?: LauncherConnection.newId()
                 val storage = LinuxStorageRecord.from(capture, previous?.storage?.installationId ?: StorageInstallationId.generate(),
                     ProfileStorageId(id))
-                val target = LauncherConnection.Linux(id, draft.displayName, slot, profile, storage, UbuntuSystemdPin(path, sha256), clientKeyId)
+                val target = LauncherConnection.Linux(id, draft.displayName, slot, profile, storage, UbuntuSystemdPin(path, sha256), clientKeyId, startup)
                 val rows = if (previous == null) launcherConnections + target
                     else launcherConnections.map { if (it.id == id) target else it }
                 saveLauncherConnections(rows)
@@ -232,11 +288,12 @@ object NativeSessionHost {
     }
 
     internal fun addWindowsLauncherConnection(name: String, host: String, port: Int, username: String, certificate: String?,
-                                               apps: List<LauncherConnection.RemoteApp>, completed: (Boolean) -> Unit) {
+                                               apps: List<LauncherConnection.RemoteApp>, previous: LauncherConnection.Windows? = null, completed: (Boolean) -> Unit) {
         productWorker.execute {
             val success = runCatching {
-                val target = LauncherConnection.Windows(LauncherConnection.newId(), name, host, port, username, certificate, apps)
-                saveLauncherConnections(launcherConnections + target)
+                if (previous != null) check(launcherConnections.any { it === previous })
+                val target = LauncherConnection.Windows(previous?.id ?: LauncherConnection.newId(), name, host, port, username, certificate, apps)
+                saveLauncherConnections(if (previous == null) launcherConnections + target else launcherConnections.map { if (it.id == target.id) target else it })
             }.isSuccess
             ui.post {
                 launcherConnectionMessage.value = if (success) "Windows の接続先と公開アプリを保存しました"
@@ -246,16 +303,26 @@ object NativeSessionHost {
         }
     }
 
-    internal fun removeLauncherConnection(target: LauncherConnection) {
+    internal fun removeLauncherConnection(target: LauncherConnection, completed: (Boolean) -> Unit) {
         productWorker.execute {
             val success = runCatching {
                 check(launcherConnections.any { it === target })
                 if (target is LauncherConnection.Linux) requireEditableConnection(target)
+                if (target is LauncherConnection.LocalProfile) {
+                    check(runtimeAdmission.open() && !settingsSave.active && !connectPending)
+                    if (target.source == LauncherSource.TERMUX) check(termuxShelf.handle == 0L && additionalTermux.none { it.handle != 0L })
+                    else check(linuxSessions.none { it.handle != 0L && it.connection == null })
+                    if (selectedProfileId == target.id && handle != 0L)
+                        check(ConnectionAdmission.canChange(snapshot().getJSONObject("runtime"), pendingDisconnect != null || linuxAction != null || terminalOpen != null))
+                }
                 saveLauncherConnections(launcherConnections.filterNot { it.id == target.id })
+                if (target.source == LauncherSource.TERMUX) imeReconnect.stop()
+                if (target.source == LauncherSource.UBUNTU) ubuntuRetry.stop()
             }.isSuccess
             ui.post {
                 launcherConnectionMessage.value = if (success) "接続先を削除しました"
                 else "接続先を削除できません。アプリを閉じ、接続と回収の終了を確認してください。"
+                completed(success)
             }
         }
     }
@@ -281,22 +348,25 @@ object NativeSessionHost {
         publishLauncherConnections()
     }
 
-    internal val startupConnections = mutableStateOf(emptySet<String>())
     internal fun setStartupConnection(source: LauncherSource, enabled: Boolean) {
-        val key = launcherSourceKey(source)
-        val values = startupConnections.value
-        startupConnections.value = if (enabled) values + key else values - key
-        launcherPreferences?.edit()?.putStringSet("startup_connections", startupConnections.value)?.apply()
+        productWorker.execute {
+            runCatching {
+                val current = launcherConnections.single { it.id == source.profile }
+                saveLauncherConnections(launcherConnections.map { if (it.id == current.id) current.updated(startup = enabled) else it })
+            }.onFailure { ui.post { launcherConnectionMessage.value = "自動接続の設定を保存できませんでした。" } }
+        }
     }
 
     private var checkedStartupConnections = false
     private fun connectStartupHosts() {
         if (checkedStartupConnections || !activityVisible.get() || xrState.get() != "FOCUSED" ||
             !runtimeAdmission.open() || settingsSave.active || debugSdkLease.blocksProduct()) return
+        if (!launcherConnectionsReadable) return
         checkedStartupConnections = true
+        val sources = launcherConnections.filter { it.startup }.map { it.source }
         ui.post {
-            launcherSources().filter { it.linux || it == LauncherSource.TERMUX }.forEach { source ->
-                if (launcherSourceKey(source) in startupConnections.value && !shelfState(source).connected)
+            sources.forEach { source ->
+                if (!shelfState(source).connected)
                     refreshShelfHost(source)
             }
         }
@@ -399,7 +469,8 @@ object NativeSessionHost {
 
     internal fun shelfState(source: LauncherSource): LauncherUi = when {
         source == LauncherSource.TERMUX -> termuxShelfView.value
-        source == LauncherSource.EIDOLON -> builtInShelf
+        source == LauncherSource.EIDOLON -> if (registeredConnections().contains(LauncherSource.TERMUX)) builtInShelf
+            else builtInShelf.copy(entries = builtInShelf.entries.filterNot { it.id == SettingsRoute.TERMUX.id })
         source == LauncherSource.UBUNTU -> if (launcherUi.value.linux) launcherUi.value else secondaryUbuntu.value
         source.linux -> additionalShelf.value[source.profile] ?: LauncherUi(linux = true, message = "${source.title} は未接続です")
         else -> {
@@ -419,6 +490,7 @@ object NativeSessionHost {
     )
 
     internal fun refreshShelfHost(source: LauncherSource) { productWorker.execute { safely {
+        if (!registered(source.profile)) return@safely
         if (source != LauncherSource.UBUNTU && source != LauncherSource.TERMUX) {
             if (source.linux) refreshAdditionalLinux(source)
             return@safely
@@ -432,7 +504,7 @@ object NativeSessionHost {
     } } }
 
     private fun refreshShelfHostOnWorker(source: LauncherSource) {
-        if (handle == 0L || !runtimeAdmission.open()) return
+        if (handle == 0L || !runtimeAdmission.open() || !registered(source.profile)) return
         if (source == LauncherSource.TERMUX) {
             if (connectionUi.value.savedToken.isEmpty()) termuxShelf.unavailable("初回のペアリングが必要です")
             else termuxShelf.open(handle, selectedProfileId == "termux-local", launcherState.path,
@@ -471,7 +543,7 @@ object NativeSessionHost {
         }
     }
     internal fun stopShelfHost(source: LauncherSource) {
-        if (pendingOpen?.target?.source == source) {
+        if (pendingOpen?.target?.source?.profile == source.profile) {
             pendingOpen = null
             launcherPlacementMessage.value = ""
         }
@@ -506,10 +578,7 @@ object NativeSessionHost {
     }
 
     internal fun resolveLauncherApp(target: LauncherTarget): ResolvedLauncherApp {
-        val source = when (target.source) {
-            LauncherSource.EIDOLON, LauncherSource.TERMUX, LauncherSource.UBUNTU -> target.source
-            else -> launcherConnectionsUi.value.firstOrNull { it.id == target.source.profile }?.source
-        }
+        val source = launcherSources().firstOrNull { it.profile == target.source.profile }
         val state = source?.let(::shelfState) ?: LauncherUi()
         val connection = source?.let(::launcherSourceKey)
         val current = source?.takeUnless {
@@ -720,7 +789,7 @@ object NativeSessionHost {
             }
             focus?.takeIf { route == null && targetState?.optJSONObject("app")?.optString("mode") == "linux_desktop" }
         }
-        val canReconnect = disconnectedFocus != null && connectionUi.value.savedToken.isNotEmpty() && termuxShelf.canOpenForIme
+        val canReconnect = disconnectedFocus != null && registered(LauncherSource.TERMUX.profile) && connectionUi.value.savedToken.isNotEmpty() && termuxShelf.canOpenForIme
         if (imeReconnect.request(disconnectedFocus, canReconnect)) {
             refreshShelfHostOnWorker(LauncherSource.TERMUX)
         }
@@ -885,23 +954,27 @@ object NativeSessionHost {
             }
         }
     }
+    internal fun refreshVisibleShelf() {
+        val filter = shelfHostFilter.value
+        if (filter == null) refreshLauncherMenu()
+        else registeredConnections().firstOrNull { it.profile == filter }?.let(::refreshShelfHost)
+    }
+
     fun showLauncher() {
         if (!launcherExpanded.value) {
             launcherExpanded.value = true
-            refreshLauncherMenu()
+            refreshVisibleShelf()
         }
     }
     fun refreshLauncherMenu() {
         // Keep the configured Ubuntu on the primary slot when the old selector is idle.
         productWorker.execute { safely {
-            if (handle != 0L && selectedProfileId != LinuxConnectionProfile.ID && linuxConfigured() &&
+            if (handle != 0L && registered(LauncherSource.UBUNTU.profile) && selectedProfileId != LinuxConnectionProfile.ID && linuxConfigured() &&
                 termuxShelf.handle == 0L && !hasLinuxCompanion() && canChangeConnection(snapshot().getJSONObject("runtime"))) {
                 selectedProfileId = LinuxConnectionProfile.ID
                 refreshLinuxConnection("Ubuntu を使用できます")
             }
-            refreshShelfHost(LauncherSource.UBUNTU)
-            refreshShelfHost(LauncherSource.TERMUX)
-            launcherConnections.filterIsInstance<LauncherConnection.Linux>().forEach { refreshAdditionalLinux(it.source) }
+            launcherConnections.filterNot { it is LauncherConnection.Windows }.forEach { refreshShelfHost(it.source) }
         } }
     }
     fun reloadLauncher(path: String) { productWorker.execute { safely {
@@ -1339,6 +1412,7 @@ object NativeSessionHost {
                 stopRuntime() // SDKの回収を完了してからpinを変更。停止失敗なら保存しない。
                 val saved=checkNotNull(credentials).saveProfile(checkNotNull(identity),username,hostKey,expected,confirmed)
                 profiles=JSONArray().put(saved)
+                registerLocalProfile(LauncherSource.TERMUX)
                 refreshConnection("保存しました。Termuxでsshdを起動し「ターミナルを開く」を押してください。")
             } catch(_:Exception) {
                 refreshConnection("保存できませんでした。切断状態と公開鍵を確認し、設定を開き直してください。")
@@ -2086,7 +2160,6 @@ object NativeSessionHost {
         if (launcherPreferences == null) {
             appFailures.restore(application.getSharedPreferences("launcher_failures", Context.MODE_PRIVATE))
             launcherPreferences = application.getSharedPreferences("launcher", Context.MODE_PRIVATE)
-            startupConnections.value = launcherPreferences?.getStringSet("startup_connections", emptySet()).orEmpty().toSet()
             launcherFavorites.addAll(launcherPreferences?.getStringSet("favorites", emptySet()).orEmpty())
         }
         worker.execute { safely {
@@ -2108,7 +2181,6 @@ object NativeSessionHost {
                 RuntimeUiChanges.start()
                 if (credentials == null) credentials = CredentialStore(application)
                 identity = checkNotNull(credentials).ensureIdentity()
-                loadLauncherConnections(application)
                 profiles = JSONArray()
                 checkNotNull(credentials).profile(checkNotNull(identity))?.let { profiles.put(it) }
                 val linuxLoaded=runCatching {
@@ -2124,6 +2196,7 @@ object NativeSessionHost {
                     if(linuxSettingsStore==null) linuxSettingsStore=LinuxDesktopSettingsStore(application,checkNotNull(identity).installation)
                     reloadLinuxSettings()
                 }.isSuccess
+                loadLauncherConnections(application, linuxLoaded)
                 selectedProfileId=application.getSharedPreferences("connections",Context.MODE_PRIVATE).getString("selected","termux-local") ?: "termux-local"
                 require(selectedProfileId in setOf("termux-local",LinuxConnectionProfile.ID)) {"PROFILE_SELECTION_INVALID"}
                 refreshConnection(if(profiles.length()==0) "初回は公開鍵のペアリングを行ってください。" else "保存済みの接続設定を読み込みました。")
@@ -2289,6 +2362,11 @@ object NativeSessionHost {
             requested?.invoke("",NativeBridge.NOT_READY);return null
         }
         val profileId=if(recoveryOwner) LinuxConnectionProfile.ID else selectedProfileId
+        if (!recoveryOwner && !registered(profileId) && !(profileId == LinuxConnectionProfile.ID &&
+            handle != 0L && snapshot().getJSONObject("runtime").getJSONObject("transport").optString("state") == "CleanupPending")) {
+            requested?.invoke("", NativeBridge.NOT_READY)
+            return null
+        }
         if(profileId==LinuxConnectionProfile.ID && (!linuxConfigured() ||
                 checkNotNull(linuxSettingsStore).load().captureToken!=runtimeSettingsCapture)) {
             linuxMessage="IPv4接続先・ホスト鍵・転送用ファイルを設定で確認してください。";requested?.invoke("",NativeBridge.NOT_READY);return null
@@ -4295,7 +4373,7 @@ object NativeSessionHost {
         val visible = (launcherExpanded.value || spatialShelfOpen) && activityVisible.get()
         val idle = if (primary) catalog.canConnect && !connectPending && !catalog.busy && !catalog.canRecover
             else companionLinux.handle == 0L
-        if (visible && idle && !recovering && runtimeAdmission.open() && !settingsSave.active &&
+        if (visible && idle && !recovering && registered(LauncherSource.UBUNTU.profile) && runtimeAdmission.open() && !settingsSave.active &&
             linuxConfigured() && ubuntuRetry.retryDue(now)) {
             ubuntuRetry.request(now, automatic = true)
             refreshShelfHostOnWorker(LauncherSource.UBUNTU)

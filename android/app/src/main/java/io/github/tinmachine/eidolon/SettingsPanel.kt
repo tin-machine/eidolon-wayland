@@ -65,7 +65,9 @@ internal fun SettingsPanel(
                     SettingsScrollColumn(Modifier.weight(1f), 12.dp) {
                         Text(page.title, style = MaterialTheme.typography.titleLarge)
                         // A direct launcher shortcut puts its own section at the top of the page.
-                        for (section in page.sections.sortedBy { it != route }) {
+                        if (page == SettingsPage.CONNECTION) {
+                            sectionContent(if (route == SettingsRoute.TERMUX) route else SettingsRoute.CONNECTIONS)
+                        } else for (section in page.sections.sortedBy { it != route }) {
                             if (page.sections.size > 1) Text(section.label, style = MaterialTheme.typography.titleMedium)
                             sectionContent(section)
                         }
@@ -142,19 +144,15 @@ internal fun SettingsSection(
     cancelMotionPreview: () -> Unit,
     mouseControls: @Composable () -> Unit,
     closeSettings: () -> Unit,
-    openShelf: () -> Unit,
+    openShelf: (LauncherSource) -> Unit,
     launcherControls: @Composable () -> Unit,
     anchorControls: @Composable (Boolean) -> Unit,
     spatialInputControls: @Composable () -> Unit,
 ) {
     when (section) {
-        SettingsRoute.CONNECTIONS -> {
-            ConnectionSettings(openShelf)
-        }
-        SettingsRoute.TERMUX -> {
-            if (NativeSessionHost.selectedConnection.value != LinuxConnectionProfile.ID) Button(onClick=allowTermux) {Text("Termux連携を許可")}
-            termuxServiceControls()
-        }
+        SettingsRoute.CONNECTIONS, SettingsRoute.TERMUX -> LauncherConnectionSettings(
+            section == SettingsRoute.TERMUX, openShelf, allowTermux, termuxServiceControls,
+        )
         SettingsRoute.APPEARANCE -> {
             val theme = NativeSessionHost.themeUi.value
             DisposableEffect(Unit) { onDispose(cancelMotionPreview) }

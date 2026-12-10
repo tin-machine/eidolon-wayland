@@ -25,26 +25,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 
 /** 公開鍵だけをclipboardへ送る。秘密鍵はこのUIへ渡さない。 */
-@Composable fun ConnectionSettings(openShelf: () -> Unit) {
+@Composable internal fun TermuxPairingSettings() {
     val state=NativeSessionHost.connectionUi.value
     val context=LocalContext.current
     val focus=LocalFocusManager.current
     LaunchedEffect(NativeSessionHost.launcherFocusReset.value) {focus.clearFocus(force=true)}
-    val linux=NativeSessionHost.selectedConnection.value==LinuxConnectionProfile.ID
-    Text("接続先: ${NativeSessionHost.connectionTarget.value}",color=Color.White)
-    Row {
-        Button(enabled=state.canSave && linux,onClick={NativeSessionHost.selectConnection("termux-local")}) {Text("このQuestのTermuxを選ぶ")}
-        Button(enabled=!linux && (state.canSave || NativeSessionHost.canSelectLinuxRecovery.value),onClick={NativeSessionHost.selectConnection(LinuxConnectionProfile.ID)}) {
-            Text(if(NativeSessionHost.canSelectLinuxRecovery.value) "Linuxの回収先を選ぶ" else "別のLinuxを選ぶ")
-        }
-    }
-    if(!state.canSave) Text("接続先の変更は、前の接続・ウィンドウ・回収の終了確認後にできます。",color=Color.White)
-    var expanded by remember {mutableStateOf(false)}
-    Button(onClick={expanded=!expanded;NativeSessionHost.resetInput()}) {Text(if(expanded) "接続設定を閉じる" else "接続設定・初回ペアリング")}
-    LauncherConnectionSettings(openShelf)
-    if(!expanded) return
-    GuiSessionPolicySettings()
-    if(linux) { LinuxConnectionSettings();return }
     var username by remember(state.savedToken) {mutableStateOf(state.username)}
     var hostKey by remember(state.savedToken) {mutableStateOf(state.hostKey)}
     var confirmed by remember(username,hostKey,state.savedToken) {mutableStateOf(false)}
@@ -57,8 +42,8 @@ import androidx.compose.runtime.LaunchedEffect
         }) {Text("APK公開鍵をコピー")}
         Text("Termuxで eidolon-pair に公開鍵を渡し、表示されたusernameとhost_keyを以下へ貼り付けます。",color=Color.White)
         Text("2. Termuxの公開情報を入力します（端末内の127.0.0.1:8022へ接続）",color=Color.White)
-        OutlinedTextField(value=username,onValueChange={username=it.take(64)},label={Text("Termux username")},singleLine=true,enabled=state.canSave)
-        OutlinedTextField(value=hostKey,onValueChange={hostKey=it.take(4096)},label={Text("host_key（ssh-ed25519 …）")},enabled=state.canSave)
+        ConnectionInput("Termux username", username, { username = it }, 64, state.canSave)
+        ConnectionInput("host_key（ssh-ed25519 …）", hostKey, { hostKey = it }, 4096, state.canSave)
         Text(if(proposed==null) "usernameとEd25519公開ホスト鍵を入力してください" else "照合する指紋: ${proposed.fingerprint}",color=Color.White)
         if(state.hostKey.isNotEmpty()) Text("保存済みの指紋: ${ConnectionProfile.fingerprint(state.hostKey)}",color=Color.White)
         Row {
@@ -73,7 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
     }
 }
 
-@Composable private fun GuiSessionPolicySettings() {
+@Composable internal fun GuiSessionPolicySettings() {
     var saved by remember { mutableStateOf(NativeSessionHost.guiSessionPolicy) }
     var draft by remember { mutableStateOf(saved.minutes.toString()) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -114,20 +99,20 @@ import androidx.compose.runtime.LaunchedEffect
     var confirmed by remember(path, digest, settings.storage) { mutableStateOf(false) }
     val pin = remember(path, digest) { runCatching { UbuntuSystemdPin(path, digest) }.getOrNull() }
     Button(onClick = { editing = !editing }) {
-        Text(if (settings.pin == null) "Ubuntu systemd の起動設定" else "Ubuntu systemd を使用中")
+        Text(if (settings.pin == null) "systemd の起動設定" else "systemd を使用中")
     }
     if (!editing) return
     Text("Chrome は Quest 専用の新しいプロファイルを使用します", color = Color.White)
-    OutlinedTextField(path, { path = it.take(1024) }, label = { Text("Ubuntu 上の Waypipe の絶対パス") },
+    OutlinedTextField(path, { path = it.take(1024) }, label = { Text("Linux 上の Waypipe の絶対パス") },
         singleLine = true, enabled = canSave)
     OutlinedTextField(digest, { digest = it.take(64) }, label = { Text("Waypipe の SHA-256") },
         singleLine = true, enabled = canSave)
     Row {
         Checkbox(checked = confirmed, onCheckedChange = { confirmed = it }, enabled = canSave)
-        Text("Ubuntu で Waypipe の SHA-256 を照合しました", color = Color.White)
+        Text("Linux 側で Waypipe の SHA-256 を照合しました", color = Color.White)
     }
     Button(enabled = canSave && confirmed && pin != null,
-        onClick = { NativeSessionHost.saveUbuntuSystemd(settings.storage, pin) }) { Text("Ubuntu systemd に切り替える") }
+        onClick = { NativeSessionHost.saveUbuntuSystemd(settings.storage, pin) }) { Text("systemd に切り替える") }
     if (settings.pin != null) {
         Button(enabled = canSave, onClick = { NativeSessionHost.saveUbuntuSystemd(settings.storage, null) }) {
             Text("元の起動方式に戻す")
@@ -136,12 +121,12 @@ import androidx.compose.runtime.LaunchedEffect
     settings.message?.let { Text(it, color = Color.White) }
 }
 
-@Composable private fun LinuxConnectionSettings() {
+@Composable internal fun LinuxConnectionSettings() {
     val state=NativeSessionHost.linuxConnectionUi.value
     val context=LocalContext.current
     UbuntuSystemdConnectionSettings(state.canSave)
     var editingBackend by remember(state.backend,state.settingsCapture) {mutableStateOf(state.backend)}
-    var name by remember(state.savedBinding) {mutableStateOf(state.displayName)}
+    val name = state.displayName
     var host by remember(state.savedBinding) {mutableStateOf(state.host)}
     var port by remember(state.savedBinding) {mutableStateOf(state.port)}
     var username by remember(state.savedBinding) {mutableStateOf(state.username)}
@@ -193,7 +178,6 @@ import androidx.compose.runtime.LaunchedEffect
             context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Eidolon Linux public key",state.publicKey))
         }) {Text("Linux用公開鍵をコピー")}
         Text("2. 接続先と、別経路で照合したホスト鍵を保存します",color=Color.White)
-        ConnectionField(name,{name=it.take(160)},"表示名",profileEditable)
         ConnectionField(host,{host=it.take(253)},"LinuxのIPv4アドレス",profileEditable)
         ConnectionField(port,{port=it.take(5)},"SSHポート",profileEditable)
         ConnectionField(username,{username=it.take(64)},"Linux username",profileEditable)
