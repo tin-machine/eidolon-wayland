@@ -25,7 +25,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 
 /** 公開鍵だけをclipboardへ送る。秘密鍵はこのUIへ渡さない。 */
-@Composable fun ConnectionSettings() {
+@Composable fun ConnectionSettings(openShelf: () -> Unit) {
     val state=NativeSessionHost.connectionUi.value
     val context=LocalContext.current
     val focus=LocalFocusManager.current
@@ -41,7 +41,7 @@ import androidx.compose.runtime.LaunchedEffect
     if(!state.canSave) Text("接続先の変更は、前の接続・ウィンドウ・回収の終了確認後にできます。",color=Color.White)
     var expanded by remember {mutableStateOf(false)}
     Button(onClick={expanded=!expanded;NativeSessionHost.resetInput()}) {Text(if(expanded) "接続設定を閉じる" else "接続設定・初回ペアリング")}
-    LauncherConnectionSettings()
+    LauncherConnectionSettings(openShelf)
     if(!expanded) return
     GuiSessionPolicySettings()
     if(linux) { LinuxConnectionSettings();return }
@@ -249,9 +249,11 @@ import androidx.compose.runtime.LaunchedEffect
 }
 
 @Composable internal fun ConnectionField(value:String,change:(String)->Unit,label:String,enabled:Boolean,singleLine:Boolean=true,
-                                          modifier: Modifier = Modifier) {
+                                          modifier: Modifier = Modifier, password: Boolean = false) {
     val token=remember {"connection-${java.util.UUID.randomUUID()}"}
     DisposableEffect(token) {onDispose {NativeSessionHost.panelTextInput(token,false)}}
     OutlinedTextField(value=value,onValueChange=change,label={Text(label)},enabled=enabled,singleLine=singleLine,
+        visualTransformation=if (password) androidx.compose.ui.text.input.PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+        keyboardOptions=if (password) androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password) else androidx.compose.foundation.text.KeyboardOptions.Default,
         modifier=modifier.onFocusChanged {NativeSessionHost.panelTextInput(token,it.isFocused)})
 }

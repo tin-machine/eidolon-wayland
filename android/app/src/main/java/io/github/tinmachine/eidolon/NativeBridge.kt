@@ -26,6 +26,7 @@ object NativeBridge {
     @JvmStatic external fun nativeCreateLinuxHost(primary: Long, slot: Int, profile: String, systemd: String): Long
     @JvmStatic external fun nativeCreateTermux(primary: Long, slot: Int): Long
     @JvmStatic external fun nativeCommand(handle: Long, commandJson: String): Int
+    @JvmStatic external fun nativeLinuxEnrollment(request: String, secret: ByteArray): String
     @JvmStatic external fun nativeGenerateIdentity(): ByteArray
     @JvmStatic external fun nativePublicKey(privateKey: ByteArray): String
     /** captureした接続owner用。返り値を通常diagnostics/logへ保存しない。 */

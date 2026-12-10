@@ -197,6 +197,28 @@ pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeClos
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeLinuxEnrollment<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    request: JString<'a>,
+    secret: JByteArray<'a>,
+) -> JString<'a> {
+    env.with_env(|env| {
+        let reply = if let Some(request) = bounded_json(env, &request)? {
+            let bytes = secret_bytes(env, &secret)?;
+            eidolon_transport::enrollment::execute(
+                &request,
+                bytes.as_deref().map(Vec::as_slice).unwrap_or_default(),
+            )
+            .to_string()
+        } else {
+            r#"{"code":"INVALID"}"#.into()
+        };
+        JString::from_str(env, reply)
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
+}
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeGenerateIdentity<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,

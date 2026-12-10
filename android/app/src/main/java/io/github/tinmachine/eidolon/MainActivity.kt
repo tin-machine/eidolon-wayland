@@ -381,6 +381,7 @@ class MainActivity : AppSystemActivity() {
                                 { TermuxServiceSettings(this@MainActivity, settingsResumeCount.intValue, ::openTermux) },
                                 hud, windowMotion, ::playMotionPreview, motionPreview::cancel,
                                 { MouseToggle(mouse.enabled.value) { if (ownsScene()) mouse.toggle() } }, close,
+                                { if (ownsScene()) { close(); spatialLauncher.open() } },
                                 { spatialLauncher.Presets() }, { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) },
                                 { SpatialInputSettings(microgestures) })
                         }

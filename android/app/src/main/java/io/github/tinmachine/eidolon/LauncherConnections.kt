@@ -20,6 +20,7 @@ internal sealed interface LauncherConnection {
         val profile: ConnectionProfileV2.Value,
         val storage: LinuxStorageRecord,
         val waypipe: UbuntuSystemdPin,
+        val clientKeyId: String? = null,
     ) : LauncherConnection {
         fun systemdBinding(): String = waypipe.encode().put("schema", 1)
             .put("storage", JSONObject(storage.canonical().decodeToString())).toString()
@@ -107,7 +108,8 @@ internal class LauncherConnectionStore(root: File, private val installation: Str
                 storage.matchesCapture(StorageCapture.from(installation, profile))
                 require(storage.profileStorageId.value == id)
                 LauncherConnection.Linux(id, name, value.getInt("slot"), profile, storage,
-                    UbuntuSystemdPin.decode(value.getString("waypipe")))
+                    UbuntuSystemdPin.decode(value.getString("waypipe")),
+                    if (value.has("client_key_id")) value.getString("client_key_id") else null)
             }
             "windows" -> {
                 val apps = value.getJSONArray("apps")
@@ -128,7 +130,7 @@ internal class LauncherConnectionStore(root: File, private val installation: Str
                 is LauncherConnection.Linux -> put("type", "linux").put("slot", connection.slot)
                     .put("profile", ConnectionProfileV2Codec.encode(connection.profile).decodeToString())
                     .put("storage", connection.storage.canonical().decodeToString())
-                    .put("waypipe", connection.waypipe.encode().toString())
+                    .put("waypipe", connection.waypipe.encode().toString()).put("client_key_id", connection.clientKeyId)
                 is LauncherConnection.Windows -> put("type", "windows").put("host", connection.host)
                     .put("port", connection.port).put("username", connection.username)
                     .put("certificate", connection.certificate.orEmpty())
@@ -141,6 +143,7 @@ internal class LauncherConnectionStore(root: File, private val installation: Str
         require(connections.all { LinuxStorageIdentity.hex(it.id, 32) && LauncherConnection.validName(it.name) })
         val linux = connections.filterIsInstance<LauncherConnection.Linux>()
         require(linux.all { it.slot in Slots } && linux.map { it.slot }.distinct().size == linux.size)
+        require(linux.all { it.clientKeyId == null || LinuxStorageIdentity.hex(it.clientKeyId, 32) })
         require(linux.map { it.storage.hostUserBinding }.distinct().size == linux.size)
     }
 

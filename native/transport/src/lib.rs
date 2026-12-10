@@ -6,6 +6,7 @@ pub mod host_acceptance;
 pub use eidolon_model::catalog;
 pub mod connect_profile;
 pub mod credentials;
+pub mod enrollment;
 pub mod exec;
 pub mod forward;
 pub mod forward_app;

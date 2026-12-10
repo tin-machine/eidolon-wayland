@@ -1,7 +1,7 @@
 package io.github.tinmachine.eidolon
 
 /** 通常Linux専用。接続操作時のimmutable profileへ、要求された鍵を一度だけ供給する。 */
-class LinuxCredentialCapture(private val runtime: Long, private val request: String, private val profile: ConnectionProfileV2.Value) {
+class LinuxCredentialCapture(private val runtime: Long, private val request: String, val profile: ConnectionProfileV2.Value) {
     private var consumed = false
     class Supply(val session: Long, val request: Long, val binding: String) {
         override fun toString() = "LinuxCredentialSupply(<private>)"

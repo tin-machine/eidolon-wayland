@@ -141,7 +141,25 @@ object NativeSessionHost {
             else -> route?.id == id
         }
     }
-    internal val linuxLauncherPublicKey get() = linuxConnectionUi.value.publicKey
+    internal val linuxLauncherPublicKey get() = linuxIdentity?.publicKey.orEmpty()
+
+    private fun primaryKeys() = checkNotNull(application).getSharedPreferences("linux_primary_keys", Context.MODE_PRIVATE)
+
+    internal fun renewPrimaryKey(binding: String, expectedId: String?, id: String, publicKey: String, done: (Boolean) -> Unit) {
+        productWorker.execute {
+            val success = runCatching {
+                val profile = checkNotNull(linuxProfile)
+                check(profile.binding() == binding && settingsCanSave() && handle != 0L &&
+                    canChangeConnection(snapshot().getJSONObject("runtime")))
+                val owner = LinuxStorageIdentity.hostUserBinding(profile)
+                val keys = primaryKeys()
+                check(keys.getString(owner, null) == expectedId)
+                check(keys.edit().putString(owner, id).putString("public.$owner", publicKey).commit())
+                refreshLinuxConnection("新しいクライアント鍵に切り替えました")
+            }.isSuccess
+            ui.post { done(success) }
+        }
+    }
 
     internal fun launcherSources(): List<LauncherSource> =
         listOf(LauncherSource.TERMUX, LauncherSource.UBUNTU, LauncherSource.EIDOLON) +
@@ -176,7 +194,7 @@ object NativeSessionHost {
     }
 
     internal fun saveLinuxLauncherConnection(draft: LinuxConnectionDraft, path: String, sha256: String, confirmed: Boolean,
-                                            previous: LauncherConnection.Linux? = null, completed: (Boolean) -> Unit = {}) {
+                                            previous: LauncherConnection.Linux? = null, clientKeyId: String? = previous?.clientKeyId, completed: (Boolean) -> Unit = {}) {
         productWorker.execute {
             val success = runCatching {
                 check(launcherConnectionsReadable && runtimeAdmission.open() && linuxIdentity != null)
@@ -197,7 +215,7 @@ object NativeSessionHost {
                 val id = previous?.id ?: LauncherConnection.newId()
                 val storage = LinuxStorageRecord.from(capture, previous?.storage?.installationId ?: StorageInstallationId.generate(),
                     ProfileStorageId(id))
-                val target = LauncherConnection.Linux(id, draft.displayName, slot, profile, storage, UbuntuSystemdPin(path, sha256))
+                val target = LauncherConnection.Linux(id, draft.displayName, slot, profile, storage, UbuntuSystemdPin(path, sha256), clientKeyId)
                 val rows = if (previous == null) launcherConnections + target
                     else launcherConnections.map { if (it.id == id) target else it }
                 saveLauncherConnections(rows)
@@ -635,7 +653,15 @@ object NativeSessionHost {
     private fun provideLinuxCredential(runtime: Long, capture: LinuxCredentialCapture, event: JSONObject): Int {
         val fields = nativeCredentialEnvelope(runtime)
         val supply = capture.claim(runtime, event.opt("session"), event.opt("request_id"), event.opt("profile_id"), fields)
-        return checkNotNull(linuxCredentials).withPrivateKey { key ->
+        val additional = linuxSessions.firstOrNull { it.handle == runtime }?.connection
+        val id = if (additional != null) {
+            check(additional.profile.binding() == capture.profile.binding())
+            additional.clientKeyId
+        } else {
+            primaryKeys().getString(LinuxStorageIdentity.hostUserBinding(capture.profile), null)
+        }
+        val store = if (id == null) checkNotNull(linuxCredentials) else LinuxEnrollment.store(checkNotNull(application), id)
+        return store.withPrivateKey { key ->
             NativeBridge.nativeProvideCredentialFor(runtime, supply.session, supply.request, supply.binding, key)
         }
     }
@@ -1074,7 +1100,7 @@ object NativeSessionHost {
         val pinsReady:Boolean=false,val canSave:Boolean=false,val message:String="設定を読み込み中",
         val backend:LinuxDesktopBackend=LinuxDesktopBackend.V2,val v3Json:String="",val settingsCapture:String="",
         val canResume:Boolean=false,val savePhase:String="idle",val firstFailure:String?=null,val cleanupFailure:String?=null,
-        val settingsStatus:String="UNCONFIGURED") {
+        val settingsStatus:String="UNCONFIGURED", val clientKeyId: String? = null) {
         override fun toString() = "LinuxConnectionUi(<private>)"
     }
     val linuxConnectionUi=mutableStateOf(LinuxConnectionUi())
@@ -1333,12 +1359,14 @@ object NativeSessionHost {
         val canResume=saving?.let {it.canResumePublication && resumableFiles ||
             it.canRetryReclamation && handle==it.runtime ||
             it.phase==RuntimeSaveCoordinator.Phase.RECOVERY_REQUIRED && (it.canRecover || it.observation?.originRetired==true)}==true
-        val value=LinuxConnectionUi(linuxIdentity?.publicKey ?: "",profile?.displayName ?: "Linux desktop",profile?.host ?: "",
+        val owner = profile?.let(LinuxStorageIdentity::hostUserBinding)
+        val publicKey = owner?.let { primaryKeys().getString("public.$it", null) } ?: linuxIdentity?.publicKey.orEmpty()
+        val value=LinuxConnectionUi(publicKey,profile?.displayName ?: "Linux desktop",profile?.host ?: "",
             profile?.port?.toString() ?: "22",profile?.username ?: "",profile?.hostKey ?: "",profile?.binding() ?: "",
             linuxSavedPins?.pins?.json() ?: "",linuxSavedPins?.token ?: "",linuxPins()!=null,settingsCanSave(),message,
             backend=settings?.backend ?: LinuxDesktopBackend.V2,v3Json=settings?.v3Configuration?.configuration?.json() ?: "",
             settingsCapture=settings?.captureToken ?: "",canResume=canResume,savePhase=saving?.phase?.name?.lowercase() ?: "idle",
-            firstFailure=saving?.firstFailure,cleanupFailure=saving?.cleanupFailure,settingsStatus=settings?.status?.name ?: "UNCONFIGURED")
+            firstFailure=saving?.firstFailure,cleanupFailure=saving?.cleanupFailure,settingsStatus=settings?.status?.name ?: "UNCONFIGURED", clientKeyId=owner?.let { primaryKeys().getString(it, null) })
         val target=if(selectedProfileId==LinuxConnectionProfile.ID) profile?.let {"${it.displayName} · ${it.host}:${it.port}"} ?: "別のLinux（未設定）" else "このQuestのTermux"
         val selected=selectedProfileId
         val systemd = UbuntuSystemdSettingsUi(
