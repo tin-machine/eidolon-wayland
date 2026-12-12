@@ -16,6 +16,7 @@ pub use exchange::{ExchangeError, exchange};
 mod journal;
 pub use journal::{Journal, JournalRecord, JournalStage};
 mod owner;
+pub(crate) mod removal;
 pub use owner::{ChromeOwner, ChromeTarget};
 mod unit;
 pub use unit::{ActiveState, InvocationId, UnitStatus, inspect_command, retired_command};

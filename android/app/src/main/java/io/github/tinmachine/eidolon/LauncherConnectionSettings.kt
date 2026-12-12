@@ -200,6 +200,7 @@ internal fun LauncherConnectionSettings(
                 }
             }
             val removal = status
+            var checking by remember(target) { mutableStateOf(false) }
             if (removal == null) Text("接続状態を確認中…")
             else if (removal.connections.isNotEmpty()) {
                 Text("削除する前に、次の接続を切断してください。切断すると、その接続で実行中のアプリも終了します。")
@@ -210,10 +211,17 @@ internal fun LauncherConnectionSettings(
                         Text(if (stopping) "${name} を切断中…" else "${name} を切断")
                     }
                 }
+            } else if (removal.error != null) Text(removal.error)
+            else if (removal.pending > 0) {
+                Text("この接続先には終了未確認のアプリ記録が ${removal.pending} 件あります。接続先に SSH で照会します。")
+                OutlinedButton(enabled = removal.ready && !checking, onClick = {
+                    checking = true
+                    NativeSessionHost.reconcileRemoval(target, removalBinding, unregistered) { checking = false }
+                }) { Text(if (checking) "終了記録を照合中…" else "終了記録を照合") }
             } else if (!removal.ready) Text("接続の終了と回収を待っています。")
             Row {
-                OutlinedButton(onClick = { if (unregistered) page = ConnectionPage.ADD else back() }) { Text("取消") }
-                Button(enabled = removal?.ready == true && removal.connections.isEmpty(), onClick = { NativeSessionHost.removeLauncherConnection(target, removalBinding, unregistered) { ok ->
+                OutlinedButton(enabled = !checking, onClick = { if (unregistered) page = ConnectionPage.ADD else back() }) { Text("取消") }
+                Button(enabled = !checking && removal?.ready == true && removal.pending == 0 && removal.connections.isEmpty(), onClick = { NativeSessionHost.removeLauncherConnection(target, removalBinding, unregistered) { ok ->
                     if (ok) { selected = null; page = if (unregistered) ConnectionPage.ADD else ConnectionPage.LIST }
                 } }) { Text("設定を削除する") }
             }

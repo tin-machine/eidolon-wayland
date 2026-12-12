@@ -209,6 +209,7 @@ pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeLinu
             eidolon_transport::enrollment::execute(
                 &request,
                 bytes.as_deref().map(Vec::as_slice).unwrap_or_default(),
+                global().is_empty(),
             )
             .to_string()
         } else {

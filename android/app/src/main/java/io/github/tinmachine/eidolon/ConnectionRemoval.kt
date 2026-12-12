@@ -70,6 +70,8 @@ internal class ConnectionRemoval(val id: String, val owner: String?, val keys: S
         if (remove) for (path in paths + directories) Files.deleteIfExists(File(base, path).toPath())
     }
 
+    data class PendingSystemd(val slot: Int, val app: String)
+
     companion object {
         private val primaryFiles = listOf("linux-profile/remote-linux.json", "linux-storage-v3-anchor.json",
             "linux-storage-v3/record.json", "linux-storage-v3/commit.json", "linux-storage-v3/transaction.json",
@@ -83,10 +85,31 @@ internal class ConnectionRemoval(val id: String, val owner: String?, val keys: S
                 (0 until keys.length()).map(keys::getString).toSet(), value.getBoolean("discard_draft"))
         }
 
+        private fun workspaces(files: File) = listOf(files, File(files, "eidolon-termux")) +
+            LauncherCapacity.workspaces.map { File(files, "eidolon-workspace-$it") }
+
+        fun pendingSystemd(files: File, owner: String?, storage: String?): List<PendingSystemd> = buildList {
+            if (owner == null || storage == null) return@buildList
+            require(LinuxStorageIdentity.hex(owner, 64) && LinuxStorageIdentity.hex(storage, 32))
+            for ((slot, workspace) in workspaces(files).withIndex()) {
+                val directory = File(workspace, "ubuntu_systemd_v1/$owner/$storage")
+                if (!directory.exists()) continue
+                check(directory.canonicalFile == directory.absoluteFile)
+                for (app in checkNotNull(directory.listFiles())) {
+                    check(app.canonicalFile == app.absoluteFile && app.isDirectory)
+                    val names = checkNotNull(app.list())
+                    check(names.none { it.startsWith(".pending-") })
+                    if ("pending.json" in names) {
+                        check(LinuxStorageIdentity.hex(app.name, 64))
+                        add(PendingSystemd(slot, app.name))
+                    }
+                }
+            }
+        }
+
         fun requireRecovered(files: File, id: String, owner: String?, storage: String?) {
-            val workspaces = listOf(files, File(files, "eidolon-termux")) +
-                LauncherCapacity.workspaces.map { File(files, "eidolon-workspace-$it") }
-            for (workspace in workspaces) {
+            check(pendingSystemd(files, owner, storage).isEmpty()) { "SYSTEMD_CLEANUP_PENDING" }
+            for (workspace in workspaces(files)) {
                 if (id == LauncherSource.TERMUX.profile) {
                     val file = File(workspace, "transport-state/transport-pending.json")
                     if (file.exists()) {
@@ -98,13 +121,6 @@ internal class ConnectionRemoval(val id: String, val owner: String?, val keys: S
                 if (id == LinuxConnectionProfile.ID) {
                     for (name in listOf("linux-desktop-state", "linux-desktop-v3-state"))
                         requireNoPending(File(workspace, name))
-                }
-                if (owner != null && storage != null) {
-                    val dir = File(workspace, "ubuntu_systemd_v1/$owner/$storage")
-                    if (dir.exists()) {
-                        check(dir.canonicalFile == dir.absoluteFile)
-                        checkNotNull(dir.listFiles()).forEach { requireNoPending(it) }
-                    }
                 }
             }
         }

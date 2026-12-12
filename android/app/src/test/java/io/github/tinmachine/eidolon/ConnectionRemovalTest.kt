@@ -60,7 +60,11 @@ class ConnectionRemovalTest {
 
     @Test fun pendingWorkIsCheckedInTheOwningWorkspace() {
         val storage = "c".repeat(32)
-        val journal = put("eidolon-workspace-3/ubuntu_systemd_v1/$owner/$storage/desktop/pending.json")
+        val app = "a".repeat(64)
+        val journal = put("eidolon-workspace-3/ubuntu_systemd_v1/$owner/$storage/$app/pending.json")
+        val pending = ConnectionRemoval.pendingSystemd(root, owner, storage)
+        assertEquals(listOf(3), pending.map { it.slot })
+        assertEquals(listOf(app), pending.map { it.app })
         assertThrows(IllegalStateException::class.java) { ConnectionRemoval.requireRecovered(root, storage, owner, storage) }
         assertTrue(journal.exists())
         ConnectionRemoval.requireRecovered(root, "d".repeat(32), owner, "d".repeat(32))

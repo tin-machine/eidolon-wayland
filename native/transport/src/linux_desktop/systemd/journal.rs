@@ -356,6 +356,40 @@ mod tests {
     }
 
     #[test]
+    fn removal_checks_only_proven_generations_and_does_not_guess_about_sent_starts() {
+        use super::super::removal::requires_remote_check;
+        let boot = "8d57f608-6975-4ce8-b0e0-c1bb726d6e66";
+        let mut record = JournalRecord {
+            schema: 1,
+            backend: BACKEND.into(),
+            host_binding: "b".repeat(64),
+            storage_identity: ProfileStorageId::parse(&"a".repeat(32)).unwrap(),
+            app_key: "c".repeat(64),
+            generation: Generation::new().to_string(),
+            boot_id: boot.into(),
+            invocation_id: None,
+            grace: GuiUnresponsiveGrace::DEFAULT,
+            stage: JournalStage::Reserved,
+            local_retired: false,
+            remote_retired: false,
+        };
+        assert_eq!(requires_remote_check(&record, boot), Ok(false));
+        record.stage = JournalStage::Sent;
+        assert_eq!(
+            requires_remote_check(&record, boot),
+            Err("SYSTEMD_START_OUTCOME_UNKNOWN")
+        );
+        record.invocation_id = Some("d".repeat(32));
+        assert_eq!(requires_remote_check(&record, boot), Ok(true));
+        assert_eq!(
+            requires_remote_check(&record, "ad57f608-6975-4ce8-b0e0-c1bb726d6e66"),
+            Ok(false)
+        );
+        record.remote_retired = true;
+        assert_eq!(requires_remote_check(&record, boot), Ok(false));
+    }
+
+    #[test]
     fn unresolved_launch_survives_reopen_and_can_only_be_retired_for_its_generation() {
         let temp =
             Temp(std::env::temp_dir().join(format!("eidolon-systemd-{}", Generation::new())));

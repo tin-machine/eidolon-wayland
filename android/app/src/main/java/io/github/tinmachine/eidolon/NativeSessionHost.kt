@@ -308,7 +308,14 @@ object NativeSessionHost {
         }
     }
 
-    internal data class RemovalStatus(val ready: Boolean, val connections: Map<LauncherSource, Boolean> = emptyMap())
+    internal data class RemovalStatus(val ready: Boolean, val connections: Map<LauncherSource, Boolean> = emptyMap(),
+                                      val pending: Int = 0, val error: String? = null)
+
+    private fun removalStorage(target: LauncherConnection): LinuxStorageRecord? = when {
+        target is LauncherConnection.Linux -> target.storage
+        target.source == LauncherSource.UBUNTU -> linuxSettings?.storageRecord
+        else -> null
+    }
 
     private fun localRemovalIdle(runtime: JSONObject) = canChangeConnection(runtime) &&
         termuxShelf.handle == 0L && otherWorkspaceRuntimes().isEmpty()
@@ -322,7 +329,12 @@ object NativeSessionHost {
         fun active(source: LauncherSource, stopping: Boolean) {
             connections[source] = connections[source] != false && stopping
         }
-        val local = target is LauncherConnection.LocalProfile
+        val files = checkNotNull(application).filesDir.canonicalFile
+        val storage = removalStorage(target)
+        val pending = try {
+            ConnectionRemoval.pendingSystemd(files, storage?.hostUserBinding, storage?.profileStorageId?.value).size
+        } catch (_: Exception) { return@withContext RemovalStatus(false, error = "終了記録を読み取れません。保存状態を確認してください。") }
+        val local = target is LauncherConnection.LocalProfile || pending > 0
         for (session in linuxSessions) {
             if (session.handle != 0L && (local || session.slot == (target as? LauncherConnection.Linux)?.slot))
                 active(session.connection?.source ?: LauncherSource.UBUNTU, session.stopping)
@@ -337,7 +349,54 @@ object NativeSessionHost {
         }
         if (termuxShelf.handle != 0L) active(LauncherSource.TERMUX, termuxShelf.stopping)
         additionalTermux.filter { it.handle != 0L }.forEach { active(LauncherSource.TERMUX, it.stopping) }
-        RemovalStatus(settingsCanSave() && !settingsSave.active && localRemovalIdle(runtime), connections)
+        val idle = settingsCanSave() && !settingsSave.active && localRemovalIdle(runtime)
+        if (idle && pending == 0 && runCatching {
+                ConnectionRemoval.requireRecovered(files, target.id, null, null)
+            }.isFailure) return@withContext RemovalStatus(false, error = "以前の接続の回収が必要です。「保存状態を確認」から回収してください。")
+        RemovalStatus(idle, connections, pending)
+    }
+
+    internal fun reconcileRemoval(target: LauncherConnection, expectedBinding: String?, unregistered: Boolean, done: () -> Unit) {
+        // The product worker serializes runtime creation, profile replacement and credential use.
+        // A successful native destroy retires the local owner before reconciling its locked journals.
+        worker.execute {
+            var stopped = false
+            val result = runCatching {
+                check(launcherConnectionsReadable && settingsCanSave() && !settingsSave.active)
+                val current = launcherConnections.singleOrNull { it.id == target.id }
+                val profile = if (target is LauncherConnection.Linux) {
+                    check(current === target && !unregistered)
+                    target.profile
+                } else {
+                    check(target.source == LauncherSource.UBUNTU && (if (unregistered) current == null else current === target))
+                    checkNotNull(reloadLinuxSettings().profile).also { check(it.binding() == expectedBinding) }
+                }
+                val storage = checkNotNull(removalStorage(target))
+                val app = checkNotNull(application)
+                val files = app.filesDir.canonicalFile
+                val records = ConnectionRemoval.pendingSystemd(files, storage.hostUserBinding, storage.profileStorageId.value)
+                if (records.isEmpty()) return@runCatching
+                check(handle != 0L && localRemovalIdle(snapshot().getJSONObject("runtime")))
+                val keyId = if (target is LauncherConnection.Linux) target.clientKeyId else primaryKeys().getString(storage.hostUserBinding, null)
+                val key = if (keyId == null) checkNotNull(linuxCredentials) else LinuxEnrollment.store(app, keyId)
+                val enrollment = LinuxEnrollment(LinuxConnectionDraft(profile.displayName, profile.host, profile.port.toString(),
+                    profile.username, profile.hostKey))
+                stopRuntime()
+                stopped = true
+                // A bounded batch allows a large or interrupted cleanup to be resumed.
+                enrollment.reconcile(files, storage.profileStorageId.value, records.take(32), key)
+            }
+            if (stopped) safely { startRuntime() }
+            val failure = result.exceptionOrNull()
+            ui.post {
+                launcherConnectionMessage.value = when (failure) {
+                    null -> "終了記録を照合しました。残りがあればもう一度照合してください。"
+                    is LinuxEnrollment.Failure -> LinuxEnrollment.message(failure)
+                    else -> "照合できません。接続を閉じて削除画面を開き直してください。"
+                }
+                done()
+            }
+        }
     }
 
     internal fun removeLauncherConnection(target: LauncherConnection, expectedBinding: String?, unregistered: Boolean,

@@ -58,12 +58,16 @@ pub fn inspect_command(generation: Generation, capability: &Capabilities) -> Str
 }
 
 pub fn retired_command(generation: Generation, capability: &Capabilities) -> String {
+    retirement_check(generation, capability.uid, &capability.boot_id)
+}
+
+pub(super) fn retirement_check(generation: Generation, uid: u32, boot: &str) -> String {
     let unit = UnitNames::from(generation);
     ssh_command(
         RETIRED,
         &[
-            &capability.uid.to_string(),
-            &capability.boot_id,
+            &uid.to_string(),
+            boot,
             &unit.application,
             &unit.expiry_timer,
             &unit.expiry_service,
