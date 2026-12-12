@@ -16,8 +16,20 @@ use std::{
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Discover,
-    Install { pin: String, public_key: String },
-    Verify { pin: String, path: String },
+    Install {
+        pin: String,
+        public_key: String,
+    },
+    Verify {
+        pin: String,
+        path: String,
+    },
+    Reconcile {
+        pin: String,
+        files: std::path::PathBuf,
+        storage: eidolon_model::linux_desktop_v3::ProfileStorageId,
+        records: Vec<crate::linux_desktop::systemd::removal::RecordLocation>,
+    },
 }
 #[derive(Deserialize)]
 struct Request {
@@ -122,9 +134,9 @@ async fn run(req: Request, secret: &[u8]) -> Result<Value, &'static str> {
     }
     let pin = match &req.action {
         Action::Discover => None,
-        Action::Install { pin, .. } | Action::Verify { pin, .. } => {
-            Some(host_key::parse_key(pin).map_err(|_| "INVALID")?)
-        }
+        Action::Install { pin, .. }
+        | Action::Verify { pin, .. }
+        | Action::Reconcile { pin, .. } => Some(host_key::parse_key(pin).map_err(|_| "INVALID")?),
     };
     let mut config = crate::session::ssh_config();
     config.preferred.key = vec![Algorithm::Ed25519].into();
@@ -150,6 +162,18 @@ async fn run(req: Request, secret: &[u8]) -> Result<Value, &'static str> {
             "UNREACHABLE"
         }
     })?;
+    if matches!(req.action, Action::Verify { .. } | Action::Reconcile { .. }) {
+        let key = credentials::decode(secret).map_err(|_| "INVALID")?;
+        let identity = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+        if !ssh
+            .authenticate_publickey(&req.username, identity)
+            .await
+            .map_err(|_| "SSH_IO")?
+            .success()
+        {
+            return Err("KEY_REJECTED");
+        }
+    }
     match req.action {
         Action::Install { public_key, .. } => {
             let key = host_key::parse_key(&public_key).map_err(|_| "INVALID")?;
@@ -180,16 +204,6 @@ async fn run(req: Request, secret: &[u8]) -> Result<Value, &'static str> {
             {
                 return Err("INVALID");
             }
-            let key = credentials::decode(secret).map_err(|_| "INVALID")?;
-            let identity = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-            if !ssh
-                .authenticate_publickey(req.username, identity)
-                .await
-                .map_err(|_| "SSH_IO")?
-                .success()
-            {
-                return Err("KEY_REJECTED");
-            }
             let Ok(output) = command(&ssh, WAYPIPE, &path).await else {
                 return Ok(json!({"code":"WAYPIPE"}));
             };
@@ -206,14 +220,41 @@ async fn run(req: Request, secret: &[u8]) -> Result<Value, &'static str> {
                 _ => Ok(json!({"code":"WAYPIPE"})),
             }
         }
+        Action::Reconcile {
+            pin,
+            files,
+            storage,
+            records,
+        } => {
+            let identity = command(
+                &ssh,
+                "set -eu; IFS= read -r unused; id -u; cat /proc/sys/kernel/random/boot_id",
+                "",
+            )
+            .await?;
+            crate::linux_desktop::systemd::removal::reconcile(
+                &ssh,
+                &identity,
+                &pin,
+                &req.username,
+                &files,
+                &storage,
+                records,
+            )
+            .await?;
+            Ok(json!({"code":"OK"}))
+        }
         Action::Discover => unreachable!(),
     }
 }
 
-pub fn execute(request: &str, secret: &[u8]) -> Value {
-    let Ok(req) = serde_json::from_str(request) else {
+pub fn execute(request: &str, secret: &[u8], runtimes_stopped: bool) -> Value {
+    let Ok(req) = serde_json::from_str::<Request>(request) else {
         return json!({"code":"INVALID"});
     };
+    if matches!(req.action, Action::Reconcile { .. }) && !runtimes_stopped {
+        return json!({"code":"LOCAL_BUSY"});
+    }
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

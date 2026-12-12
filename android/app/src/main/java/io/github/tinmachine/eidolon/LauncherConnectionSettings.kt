@@ -3,7 +3,13 @@ package io.github.tinmachine.eidolon
 import android.content.Context
 import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -14,6 +20,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.key
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -38,6 +46,18 @@ internal fun LauncherConnectionSettings(
     var page by remember(termuxRoute) { mutableStateOf(ConnectionPage.LIST) }
     var selected by remember(termuxRoute) { mutableStateOf<String?>(null) }
     var editTarget by remember { mutableStateOf<LauncherConnection?>(null) }
+    var removalBinding by remember { mutableStateOf<String?>(null) }
+    var unregistered by remember { mutableStateOf(false) }
+    fun confirmRemoval(target: LauncherConnection, orphan: Boolean = false) {
+        removalBinding = when (target.source) {
+            LauncherSource.UBUNTU -> NativeSessionHost.linuxConnectionUi.value.savedBinding
+            LauncherSource.TERMUX -> NativeSessionHost.connectionUi.value.savedToken
+            else -> null
+        }
+        editTarget = target
+        unregistered = orphan
+        page = ConnectionPage.REMOVE
+    }
     var primary by remember { mutableStateOf<NativeSessionHost.LinuxConnectionUi?>(null) }
     val row = rows.singleOrNull { it.id == selected }
     val termux = rows.firstOrNull { it.source == LauncherSource.TERMUX }
@@ -62,29 +82,30 @@ internal fun LauncherConnectionSettings(
                 TextButton(onClick = { page = ConnectionPage.RECOVERY }) { Text("保存状態を確認") }
                 return
             }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { page = ConnectionPage.POLICY }) { Text("共通の接続設定") }
+                Button(onClick = { selected = null; page = ConnectionPage.ADD }) { Text("＋ 接続先を追加") }
+            }
             if (rows.isEmpty()) Text("接続先がありません", color = Color.White)
+            else ConnectionListRow("設定名", "接続状態", "接続方法", {}, {})
             rows.forEach { connection ->
                 val source = connection.source
                 val state = NativeSessionHost.shelfState(source)
-                Text(connection.name, color = Color.White)
-                Text(source.connectionMethod() + " · " + when {
+                val status = when {
                     connection is LauncherConnection.Windows -> "設定のみ"
                     state.connected -> "接続済み"
-                    state.firstFailure != null || state.menuRefreshFailed -> state.message
+                    state.firstFailure != null || state.menuRefreshFailed -> "接続エラー"
                     state.busy || state.menuRefreshing -> "接続中"
                     else -> "未接続"
-                }, color = Color.White)
-                FlowRow {
-                    if (connection !is LauncherConnection.Windows && !state.connected)
-                        OutlinedButton(enabled = !state.busy || state.menuRefreshFailed || state.recoveryWait != null,
-                            onClick = { NativeSessionHost.refreshShelfHost(source) }) { Text("接続") }
-                    if (state.connected || state.catalogComplete || connection is LauncherConnection.Windows)
-                        OutlinedButton(onClick = { openShelf(source) }) { Text("アプリを見る") }
-                    TextButton(onClick = { details(connection) }) { Text("詳細") }
                 }
+                HorizontalDivider()
+                ConnectionListRow(connection.name, status, source.connectionMethod(), {
+                    if (state.connected || connection is LauncherConnection.Windows)
+                        OutlinedButton(onClick = { openShelf(source) }) { Text("アプリを見る") }
+                    else OutlinedButton(enabled = !state.busy || state.menuRefreshFailed || state.recoveryWait != null,
+                        onClick = { NativeSessionHost.refreshShelfHost(source) }) { Text("接続") }
+                }, { TextButton(onClick = { details(connection) }) { Text("詳細") } })
             }
-            Button(onClick = { selected = null; page = ConnectionPage.ADD }) { Text("＋ 接続先を追加") }
-            TextButton(onClick = { page = ConnectionPage.POLICY }) { Text("共通の接続設定") }
         }
         ConnectionPage.ADD -> {
             Text("追加する接続方式を選択", color = Color.White)
@@ -93,10 +114,19 @@ internal fun LauncherConnectionSettings(
                 Button(onClick = { page = ConnectionPage.LINUX }) { Text("${draftName} の登録を再開") }
                 TextButton(onClick = { drafts.edit().clear().apply(); draftName = null }) { Text("下書きを破棄") }
             }
-            if (rows.none { it.source == LauncherSource.UBUNTU } && NativeSessionHost.linuxConnectionUi.value.savedBinding.isNotEmpty())
+            if (rows.none { it.source == LauncherSource.UBUNTU } && NativeSessionHost.linuxConnectionUi.value.savedBinding.isNotEmpty()) {
                 OutlinedButton(onClick = { NativeSessionHost.restoreRegistration(LauncherSource.UBUNTU) { ok ->
                     if (ok) page = ConnectionPage.LIST
                 } }) { Text("保存済みの Linux 接続先を再登録") }
+                val saved = NativeSessionHost.linuxConnectionUi.value
+                TextButton(onClick = { confirmRemoval(LauncherConnection.LocalProfile(LauncherSource.UBUNTU, saved.displayName), true) }) {
+                    Text("保存済みの ${saved.displayName} の設定を削除")
+                }
+            }
+            if (termux == null && NativeSessionHost.connectionUi.value.savedToken.isNotEmpty())
+                TextButton(onClick = { confirmRemoval(LauncherConnection.LocalProfile(LauncherSource.TERMUX, LauncherSource.TERMUX.title), true) }) {
+                    Text("保存済みの Termux の設定を削除")
+                }
             if (termux == null) OutlinedButton(onClick = {
                 if (NativeSessionHost.connectionUi.value.savedToken.isEmpty()) page = ConnectionPage.PAIR
                 else NativeSessionHost.restoreRegistration(LauncherSource.TERMUX) { ok -> if (ok) page = ConnectionPage.LIST }
@@ -119,6 +149,8 @@ internal fun LauncherConnectionSettings(
                     Text("Eidolon 起動時に自動接続", color = Color.White)
                 }
                 Text(state.message, color = Color.White)
+                if (state.catalogComplete || state.connected)
+                    OutlinedButton(onClick = { openShelf(row.source) }) { Text("アプリを見る") }
                 if (state.canStop) OutlinedButton(onClick = { NativeSessionHost.stopShelfHost(row.source) }) { Text("接続を閉じる") }
             }
             FlowRow {
@@ -129,7 +161,7 @@ internal fun LauncherConnectionSettings(
                     primary = if (row.source == LauncherSource.UBUNTU) NativeSessionHost.linuxConnectionUi.value else null
                     page = ConnectionPage.RENEW
                 }) { Text("クライアント鍵を更新") }
-                TextButton(enabled = !state.canStop, onClick = { editTarget = row; page = ConnectionPage.REMOVE }) { Text("登録を解除") }
+                TextButton(onClick = { confirmRemoval(row) }) { Text("接続先を削除") }
             }
             TextButton(onClick = { selected = null; page = ConnectionPage.LIST }) { Text("一覧に戻る") }
             if (row.source == LauncherSource.TERMUX) {
@@ -158,13 +190,40 @@ internal fun LauncherConnectionSettings(
         }
         ConnectionPage.REMOVE -> {
             val target = editTarget ?: return
-            Text("${target.name} の登録を解除しますか？", color = Color.White)
+            Text("${target.name} の接続設定をこの Quest から削除しますか？", color = Color.White)
+            Text("この接続先のアプリを手のランチャーから外し、接続先と認証の設定を削除します。再接続には新規登録が必要です。", color = Color.White)
             Text("この接続先のお気に入りや手の割り当てからは起動できなくなります。", color = Color.White)
+            val status by produceState<NativeSessionHost.RemovalStatus?>(null, target) {
+                while (true) {
+                    value = NativeSessionHost.removalStatus(target)
+                    delay(500)
+                }
+            }
+            val removal = status
+            var checking by remember(target) { mutableStateOf(false) }
+            if (removal == null) Text("接続状態を確認中…")
+            else if (removal.connections.isNotEmpty()) {
+                Text("削除する前に、次の接続を切断してください。切断すると、その接続で実行中のアプリも終了します。")
+                removal.connections.forEach { (source, stopping) ->
+                    val name = rows.firstOrNull { it.id == source.profile }?.name ?:
+                        if (source == target.source) target.name else source.title
+                    OutlinedButton(enabled = !stopping, onClick = { NativeSessionHost.stopShelfHost(source) }) {
+                        Text(if (stopping) "${name} を切断中…" else "${name} を切断")
+                    }
+                }
+            } else if (removal.error != null) Text(removal.error)
+            else if (removal.pending > 0) {
+                Text("この接続先には終了未確認のアプリ記録が ${removal.pending} 件あります。接続先に SSH で照会します。")
+                OutlinedButton(enabled = removal.ready && !checking, onClick = {
+                    checking = true
+                    NativeSessionHost.reconcileRemoval(target, removalBinding, unregistered) { checking = false }
+                }) { Text(if (checking) "終了記録を照合中…" else "終了記録を照合") }
+            } else if (!removal.ready) Text("接続の終了と回収を待っています。")
             Row {
-                OutlinedButton(onClick = { back() }) { Text("取消") }
-                Button(onClick = { NativeSessionHost.removeLauncherConnection(target) { ok ->
-                    if (ok) { selected = null; page = ConnectionPage.LIST } else back()
-                } }) { Text("登録を解除する") }
+                OutlinedButton(enabled = !checking, onClick = { if (unregistered) page = ConnectionPage.ADD else back() }) { Text("取消") }
+                Button(enabled = !checking && removal?.ready == true && removal.pending == 0 && removal.connections.isEmpty(), onClick = { NativeSessionHost.removeLauncherConnection(target, removalBinding, unregistered) { ok ->
+                    if (ok) { selected = null; page = if (unregistered) ConnectionPage.ADD else ConnectionPage.LIST }
+                } }) { Text("設定を削除する") }
             }
         }
         ConnectionPage.POLICY, ConnectionPage.RECOVERY -> {
@@ -174,6 +233,19 @@ internal fun LauncherConnectionSettings(
                 PrimaryConnectionSettings()
             }
         }
+    }
+}
+
+@Composable
+private fun ConnectionListRow(name: String, status: String, method: String,
+                              action: @Composable () -> Unit, details: @Composable () -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(name, Modifier.weight(1.4f), color = Color.White)
+        Text(status, Modifier.weight(1f), color = Color.White)
+        Text(method, Modifier.weight(1.1f), color = Color.White)
+        Box(Modifier.width(132.dp), contentAlignment = Alignment.Center) { action() }
+        Box(Modifier.width(72.dp), contentAlignment = Alignment.Center) { details() }
     }
 }
 

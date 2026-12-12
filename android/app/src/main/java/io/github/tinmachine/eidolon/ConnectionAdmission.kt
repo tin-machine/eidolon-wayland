@@ -6,6 +6,9 @@ import org.json.JSONObject
 internal object ConnectionAdmission {
     private val disconnected = setOf("Idle", "Disconnected", "Failed")
 
+    fun hasActiveSession(transport: JSONObject): Boolean = transport.getInt("owned_connections") > 0 ||
+        transport.getString("state") !in disconnected && transport.optString("session").toLongOrNull() != null
+
     fun localTargetsRetired(runtime: JSONObject): Boolean {
         val targets = runtime.getJSONObject("render").getJSONArray("targets")
         val board = runtime.getJSONObject("window_slots")

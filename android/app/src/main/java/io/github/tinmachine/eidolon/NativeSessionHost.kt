@@ -8,6 +8,8 @@ import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -20,6 +22,7 @@ import org.json.JSONArray
 /** Application scopeの所有者。Activity、SDK Entity、Surfaceを保管しない。 */
 object NativeSessionHost {
     private val worker = Executors.newSingleThreadScheduledExecutor { task -> Thread(task, "eidolon-host").apply { isDaemon = true } }
+    private val hostDispatcher = worker.asCoroutineDispatcher()
     private val ui = Handler(Looper.getMainLooper())
     private val scenes = AtomicLong(0)
     private val activityScenes = ActivitySceneOwnership()
@@ -126,6 +129,11 @@ object NativeSessionHost {
     private var launcherConnections = emptyList<LauncherConnection>()
     private var launcherConnectionsReadable = false
     private val additionalShelf = mutableStateOf<Map<String, LauncherUi>>(emptyMap())
+    private var handSlots: HandTapAssignments? = null
+    internal fun handTapAssignments(context: Context): HandTapAssignments = handSlots ?: HandTapAssignments(
+        context.getSharedPreferences("spatial_launcher", Context.MODE_PRIVATE),
+    ).also { handSlots = it }
+
     internal val connectionDirectoryReady = mutableStateOf(false)
     internal val launcherConnectionsUi = mutableStateOf<List<LauncherConnection>>(emptyList())
     internal val launcherConnectionMessage = mutableStateOf("")
@@ -229,6 +237,8 @@ object NativeSessionHost {
 
     internal fun retryConnectionDirectory() { productWorker.execute { safely {
         val app = application ?: return@safely
+        if (handle == 0L) { initialize(app); return@safely }
+        checkNotNull(launcherConnectionStore).finishRemoval { it.purge(app) }
         val loaded = runCatching { reloadLinuxSettings() }.isSuccess
         loadLauncherConnections(app, loaded)
         if (launcherConnectionsReadable) ui.post { launcherConnectionMessage.value = "" }
@@ -237,9 +247,12 @@ object NativeSessionHost {
     private fun publishLauncherConnections() {
         val rows = launcherConnections
         val ready = launcherConnectionsReadable
+        val app = checkNotNull(application)
         ui.post {
+            val ids = rows.map { it.id }.toSet()
+            handTapAssignments(app).updateConnections(ids.takeIf { ready })
             connectionDirectoryReady.value = ready
-            val removed = launcherConnectionsUi.value.map { it.id }.toSet() - rows.map { it.id }.toSet()
+            val removed = launcherConnectionsUi.value.map { it.id }.toSet() - ids
             removed.forEach { id ->
                 if (id == LauncherSource.UBUNTU.profile) shelfCatalogs.keys.filter { it.startsWith("ubuntu:") }.forEach(shelfCatalogs::remove)
                 else shelfCatalogs.remove(id)
@@ -303,25 +316,182 @@ object NativeSessionHost {
         }
     }
 
-    internal fun removeLauncherConnection(target: LauncherConnection, completed: (Boolean) -> Unit) {
-        productWorker.execute {
-            val success = runCatching {
-                check(launcherConnections.any { it === target })
-                if (target is LauncherConnection.Linux) requireEditableConnection(target)
-                if (target is LauncherConnection.LocalProfile) {
-                    check(runtimeAdmission.open() && !settingsSave.active && !connectPending)
-                    if (target.source == LauncherSource.TERMUX) check(termuxShelf.handle == 0L && additionalTermux.none { it.handle != 0L })
-                    else check(linuxSessions.none { it.handle != 0L && it.connection == null })
-                    if (selectedProfileId == target.id && handle != 0L)
-                        check(ConnectionAdmission.canChange(snapshot().getJSONObject("runtime"), pendingDisconnect != null || linuxAction != null || terminalOpen != null))
+    internal data class RemovalStatus(val ready: Boolean, val connections: Map<LauncherSource, Boolean> = emptyMap(),
+                                      val pending: Int = 0, val error: String? = null)
+
+    private fun removalStorage(target: LauncherConnection): LinuxStorageRecord? = when {
+        target is LauncherConnection.Linux -> target.storage
+        target.source == LauncherSource.UBUNTU -> linuxSettings?.storageRecord
+        else -> null
+    }
+
+    private fun localRemovalIdle(runtime: JSONObject) = canChangeConnection(runtime) &&
+        termuxShelf.handle == 0L && otherWorkspaceRuntimes().isEmpty()
+
+    // Only the confirmation page observes this. A shelf can be closed while an app still owns a workspace.
+    internal suspend fun removalStatus(target: LauncherConnection): RemovalStatus = withContext(hostDispatcher) {
+        if (!launcherConnectionsReadable) return@withContext RemovalStatus(false)
+        if (target is LauncherConnection.Windows) return@withContext RemovalStatus(true)
+        if (handle == 0L || !runtimeAdmission.open() || debugSdkLease.blocksProduct()) return@withContext RemovalStatus(false)
+        val connections = mutableMapOf<LauncherSource, Boolean>()
+        fun active(source: LauncherSource, stopping: Boolean) {
+            connections[source] = connections[source] != false && stopping
+        }
+        val files = checkNotNull(application).filesDir.canonicalFile
+        val storage = removalStorage(target)
+        val pending = try {
+            ConnectionRemoval.pendingSystemd(files, storage?.hostUserBinding, storage?.profileStorageId?.value).size
+        } catch (_: Exception) { return@withContext RemovalStatus(false, error = "終了記録を読み取れません。保存状態を確認してください。") }
+        val local = target is LauncherConnection.LocalProfile || pending > 0
+        for (session in linuxSessions) {
+            if (session.handle != 0L && (local || session.slot == (target as? LauncherConnection.Linux)?.slot))
+                active(session.connection?.source ?: LauncherSource.UBUNTU, session.stopping)
+        }
+        if (!local) return@withContext RemovalStatus(connections.isEmpty(), connections)
+        val runtime = snapshot().getJSONObject("runtime")
+        val transport = runtime.getJSONObject("transport")
+        if (connectPending || pendingDisconnect != null || terminalOpen != null || linuxAction != null ||
+            ConnectionAdmission.hasActiveSession(transport)) {
+            active(if (selectedProfileId == LinuxConnectionProfile.ID) LauncherSource.UBUNTU else LauncherSource.TERMUX,
+                pendingDisconnect != null || transport.optString("state") == "Disconnecting")
+        }
+        if (termuxShelf.handle != 0L) active(LauncherSource.TERMUX, termuxShelf.stopping)
+        additionalTermux.filter { it.handle != 0L }.forEach { active(LauncherSource.TERMUX, it.stopping) }
+        val idle = settingsCanSave() && !settingsSave.active && localRemovalIdle(runtime)
+        if (idle && pending == 0 && runCatching {
+                ConnectionRemoval.requireRecovered(files, target.id, null, null)
+            }.isFailure) return@withContext RemovalStatus(false, error = "以前の接続の回収が必要です。「保存状態を確認」から回収してください。")
+        RemovalStatus(idle, connections, pending)
+    }
+
+    internal fun reconcileRemoval(target: LauncherConnection, expectedBinding: String?, unregistered: Boolean, done: () -> Unit) {
+        // The product worker serializes runtime creation, profile replacement and credential use.
+        // A successful native destroy retires the local owner before reconciling its locked journals.
+        worker.execute {
+            var stopped = false
+            val result = runCatching {
+                check(launcherConnectionsReadable && settingsCanSave() && !settingsSave.active)
+                val current = launcherConnections.singleOrNull { it.id == target.id }
+                val profile = if (target is LauncherConnection.Linux) {
+                    check(current === target && !unregistered)
+                    target.profile
+                } else {
+                    check(target.source == LauncherSource.UBUNTU && (if (unregistered) current == null else current === target))
+                    checkNotNull(reloadLinuxSettings().profile).also { check(it.binding() == expectedBinding) }
                 }
-                saveLauncherConnections(launcherConnections.filterNot { it.id == target.id })
-                if (target.source == LauncherSource.TERMUX) imeReconnect.stop()
-                if (target.source == LauncherSource.UBUNTU) ubuntuRetry.stop()
-            }.isSuccess
+                val storage = checkNotNull(removalStorage(target))
+                val app = checkNotNull(application)
+                val files = app.filesDir.canonicalFile
+                val records = ConnectionRemoval.pendingSystemd(files, storage.hostUserBinding, storage.profileStorageId.value)
+                if (records.isEmpty()) return@runCatching
+                check(handle != 0L && localRemovalIdle(snapshot().getJSONObject("runtime")))
+                val keyId = if (target is LauncherConnection.Linux) target.clientKeyId else primaryKeys().getString(storage.hostUserBinding, null)
+                val key = if (keyId == null) checkNotNull(linuxCredentials) else LinuxEnrollment.store(app, keyId)
+                val enrollment = LinuxEnrollment(LinuxConnectionDraft(profile.displayName, profile.host, profile.port.toString(),
+                    profile.username, profile.hostKey))
+                stopRuntime()
+                stopped = true
+                // A bounded batch allows a large or interrupted cleanup to be resumed.
+                enrollment.reconcile(files, storage.profileStorageId.value, records.take(32), key)
+            }
+            if (stopped) safely { startRuntime() }
+            val failure = result.exceptionOrNull()
             ui.post {
-                launcherConnectionMessage.value = if (success) "接続先を削除しました"
-                else "接続先を削除できません。アプリを閉じ、接続と回収の終了を確認してください。"
+                launcherConnectionMessage.value = when (failure) {
+                    null -> "終了記録を照合しました。残りがあればもう一度照合してください。"
+                    is LinuxEnrollment.Failure -> LinuxEnrollment.message(failure)
+                    else -> "照合できません。接続を閉じて削除画面を開き直してください。"
+                }
+                done()
+            }
+        }
+    }
+
+    internal fun removeLauncherConnection(target: LauncherConnection, expectedBinding: String?, unregistered: Boolean,
+                                         completed: (Boolean) -> Unit) {
+        productWorker.execute {
+            var stopped = false
+            var pending = false
+            val success = runCatching {
+                val app = checkNotNull(application)
+                check(launcherConnectionsReadable)
+                val current = launcherConnections.singleOrNull { it.id == target.id }
+                if (unregistered) check(target is LauncherConnection.LocalProfile && current == null && !expectedBinding.isNullOrEmpty())
+                else check(current === target)
+                if (target is LauncherConnection.Windows) {
+                    saveLauncherConnections(launcherConnections.filterNot { it.id == target.id })
+                    return@runCatching
+                }
+                val profile = when (target) {
+                    is LauncherConnection.Linux -> { requireEditableConnection(target); target.profile }
+                    else -> if (target.source == LauncherSource.UBUNTU) reloadLinuxSettings().profile else null
+                }
+                if (target is LauncherConnection.LocalProfile) {
+                    val binding = if (target.source == LauncherSource.UBUNTU) profile?.binding()
+                        else checkNotNull(credentials).profile(checkNotNull(identity))?.let {
+                            ConnectionProfile.parse(it.getString("username"), it.getString("host_key")).token
+                        }
+                    check(binding.orEmpty() == expectedBinding && settingsCanSave() && !settingsSave.active)
+                    // Both local profiles are captured when the primary runtime is created.
+                    check(handle != 0L && localRemovalIdle(snapshot().getJSONObject("runtime")))
+                }
+                val owner = profile?.let(LinuxStorageIdentity::hostUserBinding)
+                val storage = if (target is LauncherConnection.Linux) target.id else linuxSettings?.storageRecord?.profileStorageId?.value
+                ConnectionRemoval.requireRecovered(app.filesDir.canonicalFile, target.id, owner, storage)
+                val enrollment = profile?.let { LinuxEnrollment(LinuxConnectionDraft(it.displayName, it.host,
+                    it.port.toString(), it.username, it.hostKey)) }
+                val keys = mutableSetOf<String>()
+                if (enrollment != null) {
+                    val currentKey = (target as? LauncherConnection.Linux)?.clientKeyId ?:
+                        if (target.source == LauncherSource.UBUNTU) primaryKeys().getString(owner, null) else null
+                    if (currentKey != null) keys.add(currentKey)
+                    var key = enrollment.candidateId(null)
+                    while (java.io.File(app.noBackupFilesDir, "linux-keys/$key").isDirectory) {
+                        keys.add(key)
+                        key = enrollment.candidateId(key)
+                    }
+                    val otherKeys = launcherConnections.filterIsInstance<LauncherConnection.Linux>()
+                        .filter { it.id != target.id }.mapNotNull { it.clientKeyId }.toSet()
+                    keys.removeAll(otherKeys)
+                    if (target.source != LauncherSource.UBUNTU) keys.removeAll(primaryKeys().all.values.filterIsInstance<String>().toSet())
+                }
+                val draft = app.getSharedPreferences("linux_enrollment_draft", Context.MODE_PRIVATE)
+                val discardDraft = profile != null && draft.getString("user", null) == profile.username &&
+                    draft.getString("pin", null) == profile.hostKey
+                val plan = ConnectionRemoval(target.id, owner, keys, discardDraft)
+                plan.checkFiles(app.noBackupFilesDir)
+                if (target is LauncherConnection.LocalProfile) {
+                    stopRuntime()
+                    stopped = true
+                }
+                val store = checkNotNull(launcherConnectionStore)
+                store.beginRemoval(plan)
+                pending = true
+                store.finishRemoval { it.purge(app) }
+                if (target.source == LauncherSource.TERMUX) {
+                    imeReconnect.stop()
+                    profiles = JSONArray()
+                    refreshConnection("接続設定を削除しました。新しくペアリングできます。")
+                }
+                if (target.source == LauncherSource.UBUNTU) {
+                    ubuntuRetry.stop()
+                    reloadLinuxSettings()
+                    refreshLinuxConnection("接続設定を削除しました。新しく登録できます。")
+                }
+                launcherConnections = launcherConnections.filterNot { it.id == target.id }
+                publishLauncherConnections()
+                pending = false
+            }.isSuccess
+            if (pending) {
+                launcherConnectionsReadable = false
+                publishLauncherConnections()
+            } else if (stopped) safely { startRuntime() }
+            ui.post {
+                launcherConnectionMessage.value = when {
+                    success -> "接続先の保存データを削除しました"
+                    pending -> "削除が途中で停止しました。保存状態から一覧を再読み込みしてください。"
+                    else -> "削除できません。接続中のアプリと接続を閉じ、回収の終了を確認してください。"
+                }
                 completed(success)
             }
         }
@@ -547,21 +717,25 @@ object NativeSessionHost {
             pendingOpen = null
             launcherPlacementMessage.value = ""
         }
-        if (source == LauncherSource.TERMUX) productWorker.execute {
-            imeReconnect.stop()
-            val primary = termuxShelf.borrowed
-            additionalTermux.forEach { it.stop() }; termuxShelf.stop()
-            if (primary) disconnect()
-        } else if (source == LauncherSource.UBUNTU) {
-            if (launcherUi.value.linux) disconnect()
-            else productWorker.execute {
-                ubuntuRetry.stop()
-                reopenCompanionShelf = false
-                linuxSessions.filter { it.connection == null }.forEach { it.stop() }
+        productWorker.execute { safely {
+            when (source) {
+                LauncherSource.TERMUX -> {
+                    imeReconnect.stop()
+                    termuxShelf.stop()
+                    if (selectedProfileId == source.profile) disconnectPrimaryOnWorker()
+                    else additionalTermux.forEach { it.stop() }
+                }
+                LauncherSource.UBUNTU -> {
+                    reopenCompanionShelf = false
+                    if (selectedProfileId == source.profile) disconnectPrimaryOnWorker()
+                    else {
+                        ubuntuRetry.stop()
+                        linuxSessions.filter { it.connection == null }.forEach { it.stop() }
+                    }
+                }
+                else -> if (source.linux) linuxSessions.firstOrNull { it.connection?.id == source.profile }?.stop()
             }
-        } else if (source.linux) productWorker.execute {
-            linuxSessions.firstOrNull { it.connection?.id == source.profile }?.stop()
-        }
+        } }
     }
     internal val appFailures = LauncherFailures()
     internal val appDialog = mutableStateOf<ShelfAppDialog?>(null)
@@ -2181,6 +2355,13 @@ object NativeSessionHost {
                 RuntimeUiChanges.start()
                 if (credentials == null) credentials = CredentialStore(application)
                 identity = checkNotNull(credentials).ensureIdentity()
+                val directory = LauncherConnectionStore(application.noBackupFilesDir, checkNotNull(identity).installation)
+                if (runCatching { directory.finishRemoval { it.purge(application) } }.isFailure) {
+                    launcherConnectionsReadable = false
+                    publishLauncherConnections()
+                    ui.post { launcherConnectionMessage.value = "接続先の削除を完了できません。保存状態から再試行してください。" }
+                    return@safely
+                }
                 profiles = JSONArray()
                 checkNotNull(credentials).profile(checkNotNull(identity))?.let { profiles.put(it) }
                 val linuxLoaded=runCatching {
@@ -2434,6 +2615,10 @@ object NativeSessionHost {
     private fun disconnectExpected(expectedRuntime:Long?,expectedSession:String?,expectedConnectRequest:String?=null) { productWorker.execute { safely {
         if(expectedRuntime!=null && (handle!=expectedRuntime || expectedSession!=null && snapshot().getJSONObject("runtime").getJSONObject("transport").optString("session")!=expectedSession)) return@safely
         if(expectedConnectRequest!=null && lastConnectRequest!=expectedConnectRequest) return@safely
+        disconnectPrimaryOnWorker()
+    } } }
+
+    private fun disconnectPrimaryOnWorker() {
         if (selectedProfileId == LinuxConnectionProfile.ID) {
             ubuntuRetry.stop()
             linuxSessions.filter { it.connection == null }.forEach { it.stop() }
@@ -2445,7 +2630,7 @@ object NativeSessionHost {
         clearTerminalOpen(); terminalAdding=null; terminalError = null
         linuxCredentialCapture?.close();linuxCredentialCapture=null;linuxAction=null;linuxCatalog=null;linuxMessage=null
         resetInput()
-        if (handle == 0L || pendingDisconnect != null) return@safely
+        if (handle == 0L || pendingDisconnect != null) return
         val session = snapshot().getJSONObject("runtime").getJSONObject("transport").optString("session").takeIf { it.toLongOrNull() != null }
         val request = lastConnectRequest
         if (request != null) cancelledThrough = maxOf(cancelledThrough, request.toLong())
@@ -2453,7 +2638,7 @@ object NativeSessionHost {
             pendingDisconnect = PendingDisconnect(request, session)
             pumpDisconnect()
         }
-    } } }
+    }
     private fun pumpDisconnect() {
         val operation = pendingDisconnect ?: return
         if (operation.request != null) return

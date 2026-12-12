@@ -6,6 +6,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConnectionAdmissionTest {
+    @Test fun removalDisconnectRequiresAnActiveSessionOrOwnedConnection() {
+        val transport = JSONObject().put("owned_connections", 0).put("session", "3")
+        for (state in listOf("Idle", "Disconnected", "Failed")) {
+            assertFalse(ConnectionAdmission.hasActiveSession(transport.put("state", state)))
+        }
+        assertTrue(ConnectionAdmission.hasActiveSession(transport.put("state", "Ready")))
+        transport.remove("session")
+        assertFalse(ConnectionAdmission.hasActiveSession(transport.put("state", "Idle")))
+        assertTrue(ConnectionAdmission.hasActiveSession(transport.put("owned_connections", 1)))
+    }
+
     /** 診断実行中。Adapter が診断 Surface を所有し、アプリは未接続。 */
     private fun startup() = JSONObject("""{
         "state":"Ready","scene":"3","app":null,"app_sdk_bindings":0,

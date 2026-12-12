@@ -100,7 +100,7 @@ internal class SpatialLauncher(
     private val visibility = WristVisibility()
     private val press = WristPress()
     private val hands = WristHandTracking()
-    private val handTap = HandTapLauncher(preferences)
+    private val handTap = HandTapLauncher(preferences, NativeSessionHost.handTapAssignments(context))
     private val handTapGrip = HandTapGrip(
         assign = { slot, app -> if (app.host == launcherSourceKey(app.source)) handTap.assign(slot, app) },
         claim = { WristInputOwnership.controller = it },

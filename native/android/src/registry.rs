@@ -38,6 +38,14 @@ impl Default for Registry {
     }
 }
 impl Registry {
+    pub fn is_empty(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runtimes
+            .is_empty()
+    }
+
     pub fn create(&self, config: &str) -> Result<i64, Status> {
         let config = RuntimeConfig::parse(config)?;
         let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
