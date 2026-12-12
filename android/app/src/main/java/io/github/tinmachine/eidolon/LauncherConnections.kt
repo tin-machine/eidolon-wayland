@@ -81,6 +81,34 @@ internal sealed interface LauncherConnection {
 internal class LauncherConnectionStore(root: File, private val installation: String) {
     private val file = AtomicFile(File(root, "launcher-connections.json"))
 
+    private val removal = AtomicFile(File(root, "connection-removal.json"))
+
+    fun beginRemoval(plan: ConnectionRemoval) {
+        check(!removal.baseFile.exists())
+        val data = plan.encode().encodeToByteArray()
+        val output = removal.startWrite()
+        try {
+            output.write(data)
+            removal.finishWrite(output)
+        } catch (failure: Exception) {
+            removal.failWrite(output)
+            throw failure
+        }
+        check(removal.openRead().use { it.readBytes() }.contentEquals(data))
+    }
+
+    fun finishRemoval(purge: (ConnectionRemoval) -> Unit) {
+        val raw = try { removal.openRead().bufferedReader().use { it.readText() } }
+        catch (missing: FileNotFoundException) { if (removal.baseFile.exists()) throw missing else return }
+        val plan = ConnectionRemoval.decode(raw)
+        val rows = load { error("CONNECTION_MIGRATION_PENDING") }
+        val kept = rows.filterNot { it.id == plan.id }
+        if (kept.size != rows.size) save(kept)
+        purge(plan)
+        removal.delete()
+        check(!removal.baseFile.exists())
+    }
+
     fun load(migrate: (List<LauncherConnection>) -> List<LauncherConnection>): List<LauncherConnection> {
         val bytes = try {
             file.openRead().use { it.readNBytes(MaxBytes + 1) }
