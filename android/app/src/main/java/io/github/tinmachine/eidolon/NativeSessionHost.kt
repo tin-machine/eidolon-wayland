@@ -8,6 +8,8 @@ import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -20,6 +22,7 @@ import org.json.JSONArray
 /** Application scopeの所有者。Activity、SDK Entity、Surfaceを保管しない。 */
 object NativeSessionHost {
     private val worker = Executors.newSingleThreadScheduledExecutor { task -> Thread(task, "eidolon-host").apply { isDaemon = true } }
+    private val hostDispatcher = worker.asCoroutineDispatcher()
     private val ui = Handler(Looper.getMainLooper())
     private val scenes = AtomicLong(0)
     private val activityScenes = ActivitySceneOwnership()
@@ -305,6 +308,38 @@ object NativeSessionHost {
         }
     }
 
+    internal data class RemovalStatus(val ready: Boolean, val connections: Map<LauncherSource, Boolean> = emptyMap())
+
+    private fun localRemovalIdle(runtime: JSONObject) = canChangeConnection(runtime) &&
+        termuxShelf.handle == 0L && otherWorkspaceRuntimes().isEmpty()
+
+    // Only the confirmation page observes this. A shelf can be closed while an app still owns a workspace.
+    internal suspend fun removalStatus(target: LauncherConnection): RemovalStatus = withContext(hostDispatcher) {
+        if (!launcherConnectionsReadable) return@withContext RemovalStatus(false)
+        if (target is LauncherConnection.Windows) return@withContext RemovalStatus(true)
+        if (handle == 0L || !runtimeAdmission.open() || debugSdkLease.blocksProduct()) return@withContext RemovalStatus(false)
+        val connections = mutableMapOf<LauncherSource, Boolean>()
+        fun active(source: LauncherSource, stopping: Boolean) {
+            connections[source] = connections[source] != false && stopping
+        }
+        val local = target is LauncherConnection.LocalProfile
+        for (session in linuxSessions) {
+            if (session.handle != 0L && (local || session.slot == (target as? LauncherConnection.Linux)?.slot))
+                active(session.connection?.source ?: LauncherSource.UBUNTU, session.stopping)
+        }
+        if (!local) return@withContext RemovalStatus(connections.isEmpty(), connections)
+        val runtime = snapshot().getJSONObject("runtime")
+        val transport = runtime.getJSONObject("transport")
+        if (connectPending || pendingDisconnect != null || terminalOpen != null || linuxAction != null ||
+            ConnectionAdmission.hasActiveSession(transport)) {
+            active(if (selectedProfileId == LinuxConnectionProfile.ID) LauncherSource.UBUNTU else LauncherSource.TERMUX,
+                pendingDisconnect != null || transport.optString("state") == "Disconnecting")
+        }
+        if (termuxShelf.handle != 0L) active(LauncherSource.TERMUX, termuxShelf.stopping)
+        additionalTermux.filter { it.handle != 0L }.forEach { active(LauncherSource.TERMUX, it.stopping) }
+        RemovalStatus(settingsCanSave() && !settingsSave.active && localRemovalIdle(runtime), connections)
+    }
+
     internal fun removeLauncherConnection(target: LauncherConnection, expectedBinding: String?, unregistered: Boolean,
                                          completed: (Boolean) -> Unit) {
         productWorker.execute {
@@ -331,8 +366,7 @@ object NativeSessionHost {
                         }
                     check(binding.orEmpty() == expectedBinding && settingsCanSave() && !settingsSave.active)
                     // Both local profiles are captured when the primary runtime is created.
-                    check(handle != 0L && canChangeConnection(snapshot().getJSONObject("runtime")) &&
-                        termuxShelf.handle == 0L && otherWorkspaceRuntimes().isEmpty())
+                    check(handle != 0L && localRemovalIdle(snapshot().getJSONObject("runtime")))
                 }
                 val owner = profile?.let(LinuxStorageIdentity::hostUserBinding)
                 val storage = if (target is LauncherConnection.Linux) target.id else linuxSettings?.storageRecord?.profileStorageId?.value
@@ -616,21 +650,25 @@ object NativeSessionHost {
             pendingOpen = null
             launcherPlacementMessage.value = ""
         }
-        if (source == LauncherSource.TERMUX) productWorker.execute {
-            imeReconnect.stop()
-            val primary = termuxShelf.borrowed
-            additionalTermux.forEach { it.stop() }; termuxShelf.stop()
-            if (primary) disconnect()
-        } else if (source == LauncherSource.UBUNTU) {
-            if (launcherUi.value.linux) disconnect()
-            else productWorker.execute {
-                ubuntuRetry.stop()
-                reopenCompanionShelf = false
-                linuxSessions.filter { it.connection == null }.forEach { it.stop() }
+        productWorker.execute { safely {
+            when (source) {
+                LauncherSource.TERMUX -> {
+                    imeReconnect.stop()
+                    termuxShelf.stop()
+                    if (selectedProfileId == source.profile) disconnectPrimaryOnWorker()
+                    else additionalTermux.forEach { it.stop() }
+                }
+                LauncherSource.UBUNTU -> {
+                    reopenCompanionShelf = false
+                    if (selectedProfileId == source.profile) disconnectPrimaryOnWorker()
+                    else {
+                        ubuntuRetry.stop()
+                        linuxSessions.filter { it.connection == null }.forEach { it.stop() }
+                    }
+                }
+                else -> if (source.linux) linuxSessions.firstOrNull { it.connection?.id == source.profile }?.stop()
             }
-        } else if (source.linux) productWorker.execute {
-            linuxSessions.firstOrNull { it.connection?.id == source.profile }?.stop()
-        }
+        } }
     }
     internal val appFailures = LauncherFailures()
     internal val appDialog = mutableStateOf<ShelfAppDialog?>(null)
@@ -2510,6 +2548,10 @@ object NativeSessionHost {
     private fun disconnectExpected(expectedRuntime:Long?,expectedSession:String?,expectedConnectRequest:String?=null) { productWorker.execute { safely {
         if(expectedRuntime!=null && (handle!=expectedRuntime || expectedSession!=null && snapshot().getJSONObject("runtime").getJSONObject("transport").optString("session")!=expectedSession)) return@safely
         if(expectedConnectRequest!=null && lastConnectRequest!=expectedConnectRequest) return@safely
+        disconnectPrimaryOnWorker()
+    } } }
+
+    private fun disconnectPrimaryOnWorker() {
         if (selectedProfileId == LinuxConnectionProfile.ID) {
             ubuntuRetry.stop()
             linuxSessions.filter { it.connection == null }.forEach { it.stop() }
@@ -2521,7 +2563,7 @@ object NativeSessionHost {
         clearTerminalOpen(); terminalAdding=null; terminalError = null
         linuxCredentialCapture?.close();linuxCredentialCapture=null;linuxAction=null;linuxCatalog=null;linuxMessage=null
         resetInput()
-        if (handle == 0L || pendingDisconnect != null) return@safely
+        if (handle == 0L || pendingDisconnect != null) return
         val session = snapshot().getJSONObject("runtime").getJSONObject("transport").optString("session").takeIf { it.toLongOrNull() != null }
         val request = lastConnectRequest
         if (request != null) cancelledThrough = maxOf(cancelledThrough, request.toLong())
@@ -2529,7 +2571,7 @@ object NativeSessionHost {
             pendingDisconnect = PendingDisconnect(request, session)
             pumpDisconnect()
         }
-    } } }
+    }
     private fun pumpDisconnect() {
         val operation = pendingDisconnect ?: return
         if (operation.request != null) return

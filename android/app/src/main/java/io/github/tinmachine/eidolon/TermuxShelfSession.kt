@@ -32,7 +32,8 @@ internal class TermuxShelfSession(
         observation = null
     }
     private var deadline = 0L
-    private var stopping = false
+    var stopping = false
+        private set
     private var retiring = false
     private var helper: String? = null
     private var helperAttempted = false

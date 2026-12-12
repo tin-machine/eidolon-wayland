@@ -20,6 +20,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.key
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -159,7 +161,7 @@ internal fun LauncherConnectionSettings(
                     primary = if (row.source == LauncherSource.UBUNTU) NativeSessionHost.linuxConnectionUi.value else null
                     page = ConnectionPage.RENEW
                 }) { Text("クライアント鍵を更新") }
-                TextButton(enabled = !state.canStop, onClick = { confirmRemoval(row) }) { Text("接続先を削除") }
+                TextButton(onClick = { confirmRemoval(row) }) { Text("接続先を削除") }
             }
             TextButton(onClick = { selected = null; page = ConnectionPage.LIST }) { Text("一覧に戻る") }
             if (row.source == LauncherSource.TERMUX) {
@@ -191,9 +193,27 @@ internal fun LauncherConnectionSettings(
             Text("${target.name} の接続設定をこの Quest から削除しますか？", color = Color.White)
             Text("接続先と認証の設定を削除します。再接続には新規登録が必要です。", color = Color.White)
             Text("この接続先のお気に入りや手の割り当てからは起動できなくなります。", color = Color.White)
+            val status by produceState<NativeSessionHost.RemovalStatus?>(null, target) {
+                while (true) {
+                    value = NativeSessionHost.removalStatus(target)
+                    delay(500)
+                }
+            }
+            val removal = status
+            if (removal == null) Text("接続状態を確認中…")
+            else if (removal.connections.isNotEmpty()) {
+                Text("削除する前に、次の接続を切断してください。切断すると、その接続で実行中のアプリも終了します。")
+                removal.connections.forEach { (source, stopping) ->
+                    val name = rows.firstOrNull { it.id == source.profile }?.name ?:
+                        if (source == target.source) target.name else source.title
+                    OutlinedButton(enabled = !stopping, onClick = { NativeSessionHost.stopShelfHost(source) }) {
+                        Text(if (stopping) "${name} を切断中…" else "${name} を切断")
+                    }
+                }
+            } else if (!removal.ready) Text("接続の終了と回収を待っています。")
             Row {
                 OutlinedButton(onClick = { if (unregistered) page = ConnectionPage.ADD else back() }) { Text("取消") }
-                Button(onClick = { NativeSessionHost.removeLauncherConnection(target, removalBinding, unregistered) { ok ->
+                Button(enabled = removal?.ready == true && removal.connections.isEmpty(), onClick = { NativeSessionHost.removeLauncherConnection(target, removalBinding, unregistered) { ok ->
                     if (ok) { selected = null; page = if (unregistered) ConnectionPage.ADD else ConnectionPage.LIST }
                 } }) { Text("設定を削除する") }
             }

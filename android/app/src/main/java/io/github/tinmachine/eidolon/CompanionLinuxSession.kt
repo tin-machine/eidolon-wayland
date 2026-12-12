@@ -31,7 +31,8 @@ internal class CompanionLinuxSession(
     private var initialConnectSent = false
     private var inspectSent = false
     private var deadline = 0L
-    private var stopping = false
+    var stopping = false
+        private set
     private val recoveryRetry = DesktopRecoveryRetry()
     private var retired = false
     private var launchSent = false
