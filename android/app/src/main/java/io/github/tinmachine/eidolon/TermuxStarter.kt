@@ -19,14 +19,17 @@ object TermuxStarter {
     internal const val LastFailure = "last_failure"
     private val requests = ConcurrentHashMap<String,Request>()
     fun start(context: Context, token: String, complete: (String?) -> Unit): String? =
-        run(context, token, Command.Start, complete)
+        run(context, token, Command.Start, complete = complete)
 
     internal fun readAudio(context: Context, token: String, complete: (TermuxAudioState?) -> Unit): String? =
         run(context, token, Command.Audio) { complete(TermuxAudioState.fromOutput(it)) }
+    internal fun startAudioMeter(context: Context, token: String, port: Int): String? =
+        run(context, token, Command.Audio, arrayOf("meter", port.toString(), token)) { }
     internal fun readPreviousExit(context: Context, token: String, complete: (String) -> Unit): String? =
         run(context, token, Command.History) { complete(it ?: "Android の終了理由を取得できませんでした。") }
 
-    private fun run(context: Context, token: String, command: Command, complete: (String?) -> Unit): String? {
+    private fun run(context: Context, token: String, command: Command, arguments: Array<String> = arrayOf("status"),
+                    complete: (String?) -> Unit): String? {
         val app=context.applicationContext
         if(app.packageManager.getLaunchIntentForPackage("com.termux")==null) return "Termuxが見つかりません"
         if(app.checkSelfPermission(PERMISSION)!=PackageManager.PERMISSION_GRANTED) return "Termuxの実行権限を許可してください"
@@ -41,7 +44,7 @@ object TermuxStarter {
                 .putExtra("com.termux.RUN_COMMAND_BACKGROUND",true)
                 .putExtra("com.termux.RUN_COMMAND_PENDING_INTENT",pending)
                 .apply {
-                    if (command == Command.Audio) putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("status"))
+                    if (command == Command.Audio) putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arguments)
                 })
                 ?: throw IllegalStateException("SERVICE_MISSING")
             null

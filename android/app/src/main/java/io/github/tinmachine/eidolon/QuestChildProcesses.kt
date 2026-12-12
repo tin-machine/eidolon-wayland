@@ -2,7 +2,9 @@ package io.github.tinmachine.eidolon
 
 import java.io.IOException
 
-internal data class QuestChildProcessUsage(val active: Int, val limit: Int)
+internal data class QuestChildProcessUsage(val active: Int, val limit: Int) {
+    val remainingArc: Float get() = remainingHudArc(limit.toDouble() - active, limit.toDouble())
+}
 
 internal object QuestChildProcesses {
     private val limitLine = Regex("""max_phantom_processes=(\d+)""")

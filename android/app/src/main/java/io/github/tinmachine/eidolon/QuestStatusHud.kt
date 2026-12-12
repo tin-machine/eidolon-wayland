@@ -16,8 +16,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -25,11 +25,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.font.FontFamily
@@ -87,7 +92,11 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
     private var activeTheme: HudTheme? = null
     private val builtins = HudPreset.entries.associateWith(HudTheme::builtin)
     private val trackers = mutableMapOf<HudMetric, HudAlertTracker>()
-    private data class HudRow(val metric: HudMetric, val text: String, val rule: HudRule?, val alert: HudAlert)
+    private val phases = mutableMapOf<HudMetric, HudRingPhase>()
+    private val audioHistory = AudioRibbonHistory()
+    private data class HudRow(val metric: HudMetric, val reading: HudValue, val rule: HudRule?, val alert: HudAlert) {
+        val text get() = reading.text
+    }
     private data class Presentation(val theme: HudTheme, val rows: List<HudRow>)
     private val presentation = mutableStateOf<Presentation?>(null)
     private val headFrame = object : Choreographer.FrameCallback {
@@ -130,10 +139,14 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
             val rows = theme.metrics.mapNotNull { metric ->
                 val reading = readings.getValue(metric)
                 val rule = theme.rules[metric]
-                val alert = rule?.let { trackers.getOrPut(metric, ::HudAlertTracker).sample(reading, it, now) }
-                    ?: HudAlert()
+                val alert = when {
+                    rule == null -> HudAlert()
+                    theme.ringStack?.ribbon == true && metric == HudMetric.BATTERY ->
+                        HudAlert(active = reading.value?.let { rule.comparison.matches(it, rule.threshold) } == true)
+                    else -> trackers.getOrPut(metric, ::HudAlertTracker).sample(reading, rule, now)
+                }
                 if (theme.layout == HudLayout.ALERTS && !alert.active) null
-                else HudRow(metric, reading.text, rule, alert)
+                else HudRow(metric, reading, rule, alert)
             }
             val startFollowing = placementChanged || presentation.value?.rows.isNullOrEmpty()
             presentation.value = Presentation(theme, rows)
@@ -152,8 +165,7 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
             setContent { this@QuestStatusHud.DrawHud() }
         }},
         settingsCreator = { UIPanelSettings(
-            // The normal HUD is 230 dp high. Reserve room for the extra debug row and ring stack.
-            shape = QuadShapeOptions(width = .84f, height = if (hasChildProcessHudPermission()) .64f else .59f),
+            shape = QuadShapeOptions(width = .84f, height = if (hasChildProcessHudPermission()) .82f else .63f),
             display = DpPerMeterDisplayOptions(),
             rendering = UIPanelRenderOptions(PanelRenderMode.Mesh()),
             style = object : PanelStyleOptions(R.style.EidolonTheme) {
@@ -340,6 +352,7 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
         val current = presentation.value ?: return
         if (current.rows.isEmpty()) return
         val theme = current.theme
+        val ribbon = theme.layout != HudLayout.BAR && theme.ringStack?.ribbon == true
         val motion = rotation.value && !NativeSessionHost.themeUi.value.reduced
         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center) {
             if (theme.layout == HudLayout.BAR) {
@@ -351,42 +364,46 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
                     }
                 }
             } else {
-                val rowHeight = 23.dp
                 val stack = theme.ringStack
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (stack != null) {
-                        val width = stack.widthDp.dp
-                        val height = stack.heightDp.dp
-                        Box(Modifier.size(width, rowHeight * (current.rows.size - 1) + height)) {
-                            // Draw lower rings first. The same row spacing aligns their centers with the labels.
-                            for (index in current.rows.indices.reversed()) {
-                                val row = current.rows[index]
-                                if (row.rule != null) key(row.metric) {
-                                    Ring(row, theme, rowColor(row, theme), motion,
-                                        Modifier.offset(y = rowHeight * index).size(width, height), stack.strokeDp.dp)
-                                }
-                            }
-                        }
+                val width = stack?.widthDp?.dp ?: 17.dp
+                val height = stack?.heightDp?.dp ?: 17.dp
+                val stroke = stack?.strokeDp?.dp ?: 2.5.dp
+                val normal = Color(theme.normalColor)
+                val meters = ribbon && theme.layout == HudLayout.RINGS
+                val showTemperatures = meters && hasChildProcessHudPermission()
+                val temperatures = remember { mutableStateOf(QuestTemperatures()) }
+                if (showTemperatures) LaunchedEffect(Unit) {
+                    while (true) {
+                        temperatures.value = runInterruptible(Dispatchers.IO) { QuestTemperatures.read() }
+                        delay(5_000)
                     }
-                    Column(Modifier.weight(1f)) {
-                        for (row in current.rows) key(row.metric) {
-                            Row(Modifier.fillMaxWidth().height(rowHeight), verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                val color = rowColor(row, theme)
-                                if (stack == null) {
-                                    if (row.rule != null) Ring(row, theme, color, motion, Modifier.size(17.dp), 2.5.dp)
-                                    else Box(Modifier.size(17.dp))
-                                }
-                                Text(if (row.alert.active) "!" else "", Modifier.size(10.dp, 19.dp), color = color, fontSize = 13.sp)
-                                Text(row.metric.label, Modifier.weight(1f), color = color, fontSize = 15.sp, maxLines = 1)
-                                Text(row.text, color = color, fontSize = 15.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+                }
+                Column(Modifier.padding(vertical = ((height - 23.dp) / 2f).coerceAtLeast(0.dp))) {
+                    current.rows.forEachIndexed { index, row ->
+                        key(row.metric) {
+                            // The upper ribbon passes in front of the one immediately below it.
+                            val layer = 5f * (current.rows.size - index)
+                            val color = rowColor(row, theme)
+                            if (meters && row.metric == HudMetric.BATTERY) ChildProcessLine(normal, stack, layer + 1f)
+                            val thermal = meters && row.metric == HudMetric.THERMAL
+                            if (thermal && showTemperatures && stack != null) {
+                                val sample = temperatures.value
+                                TemperatureLine("Quest CPU 温度", sample.cpu, normal, stack, layer + 3f)
+                                TemperatureLine("Quest GPU 温度", sample.gpu, normal, stack, layer + 2f)
+                                TemperatureLine("電池温度", sample.battery, normal, stack, layer + 1f)
                             }
+                            HudLine(if (thermal) "OS 熱制限" else row.metric.label,
+                                if (thermal && row.text == "NONE") "なし" else row.text, color, width, row.alert.active, layer) {
+                                if (row.rule != null) {
+                                    Ring(row, theme, color, motion, Modifier.requiredSize(width, height), stroke)
+                                }
+                            }
+                            if (meters && row.metric == HudMetric.BATTERY) AudioLine(normal, stack, layer - 1f, motion)
                         }
                     }
                 }
             }
-            if (theme.layout != HudLayout.ALERTS) {
+            if (!ribbon && theme.layout != HudLayout.ALERTS) {
                 val color = Color(theme.normalColor)
                 ChildProcessLine(color)
                 AudioLine(color)
@@ -394,11 +411,32 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
         }
     }
 
+    @Composable
+    private fun HudLine(label: String, value: String, color: Color, ringWidth: Dp, alert: Boolean = false,
+                        layer: Float = 0f, ring: @Composable () -> Unit = {}) {
+        Row(Modifier.fillMaxWidth().height(23.dp).zIndex(layer), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Box(Modifier.size(ringWidth, 23.dp), contentAlignment = Alignment.Center) { ring() }
+            Text(if (alert) "!" else "", Modifier.size(10.dp, 19.dp), color = color, fontSize = 13.sp)
+            Text(label, Modifier.weight(1f), color = color, fontSize = 15.sp, maxLines = 1)
+            Text(value, color = color, fontSize = 15.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+        }
+    }
+
     private fun hasChildProcessHudPermission(): Boolean =
         BuildConfig.DEBUG && app.checkSelfPermission(Manifest.permission.DUMP) == PackageManager.PERMISSION_GRANTED
 
     @Composable
-    private fun ChildProcessLine(color: Color) {
+    private fun TemperatureLine(label: String, value: Double?, color: Color, stack: HudRingStack, layer: Float) {
+        val text = value?.let { String.format(Locale.ROOT, "%.1f°C", it) } ?: "—"
+        HudLine(label, text, color, stack.widthDp.dp, layer = layer) {
+            Ribbon(Modifier.requiredSize(stack.widthDp.dp, stack.heightDp.dp), color, stack.strokeDp.dp,
+                value?.let { remainingHudArc(it, 100.0) } ?: 0f)
+        }
+    }
+
+    @Composable
+    private fun ChildProcessLine(color: Color, stack: HudRingStack? = null, layer: Float = 0f) {
         if (!hasChildProcessHudPermission()) return
         val reading = remember { mutableStateOf<QuestChildProcessUsage?>(null) }
         LaunchedEffect(Unit) {
@@ -413,30 +451,68 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
         }
         val usage = reading.value
         val value = usage?.let { "${it.active} / ${it.limit}" } ?: "—"
-        Text("子プロセス $value", color = color, fontSize = 13.sp, maxLines = 1)
+        if (stack == null) {
+            Text("子プロセス $value", color = color, fontSize = 13.sp, maxLines = 1)
+        } else {
+            HudLine("子プロセス", value, color, stack.widthDp.dp, layer = layer) {
+                val sweep = usage?.remainingArc ?: 0f
+                Ribbon(Modifier.requiredSize(stack.widthDp.dp, stack.heightDp.dp), color, stack.strokeDp.dp, sweep)
+            }
+        }
     }
 
     @Composable
-    private fun AudioLine(color: Color) {
+    private fun AudioLine(color: Color, stack: HudRingStack? = null, layer: Float = 0f, motion: Boolean = false) {
         if (!visible.value) return
-        val mediaVolume = remember { mutableStateOf("—") }
+        val mediaVolume = remember { mutableStateOf<MediaVolume?>(null) }
         val termux = remember { mutableStateOf<TermuxAudioState?>(null) }
+        val level = remember { mutableStateOf<SoundLevel?>(null) }
+        val recordMotion = rememberUpdatedState(motion)
         LaunchedEffect(Unit) {
             while (true) {
                 mediaVolume.value = QuestAudioHud.volume(app)
                 delay(1_000)
             }
         }
-        LaunchedEffect(Unit) {
+        LaunchedEffect(stack) {
             while (true) {
+                if (stack != null) {
+                    val gate = SoundGate()
+                    QuestAudioHud.levels(app).collect { db ->
+                        val now = SystemClock.elapsedRealtime()
+                        val sample = gate.sample(db, now)
+                        if (recordMotion.value && sample.moving) audioHistory.record(sample.strength, now)
+                        level.value = sample
+                    }
+                    level.value = null
+                }
                 val reading = QuestAudioHud.termuxState(app)
                 if (reading != termux.value) Log.d("EidolonAudioHud", "termux_audio=${reading?.wireValue ?: "unavailable"}")
                 termux.value = reading
                 delay(5_000)
             }
         }
-        Text("メディア音量 ${mediaVolume.value}　 Termux 音声 ${termux.value?.label ?: "取得不可"}",
-            color = color, fontSize = 13.sp, maxLines = 1)
+        val sound = level.value
+        val audioState = when {
+            sound == null -> termux.value?.label ?: "取得不可"
+            sound.db != null -> "再生中 ${sound.db} dBFS"
+            sound.moving -> "再生中"
+            else -> "待機"
+        }
+        val volume = mediaVolume.value
+        val volumeText = volume?.text ?: "—"
+        if (stack == null) {
+            Text("メディア音量 $volumeText　 Termux 音声 $audioState",
+                color = color, fontSize = 13.sp, maxLines = 1)
+        } else {
+            val modifier = Modifier.requiredSize(stack.widthDp.dp, stack.heightDp.dp)
+            HudLine("メディア音量", volumeText, color, stack.widthDp.dp, layer = layer) {
+                Ribbon(modifier, color, stack.strokeDp.dp, volume?.sweep ?: 0f)
+            }
+            HudLine("Termux 音声", audioState, color, stack.widthDp.dp, layer = layer - 1f) {
+                AudioRibbon(modifier, color, audioHistory, motion && sound?.moving == true)
+            }
+        }
     }
 
     private fun compactValue(row: HudRow): String = when (row.metric) {
@@ -452,6 +528,17 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
     @Composable
     private fun Ring(row: HudRow, theme: HudTheme, color: Color, motion: Boolean,
                      modifier: Modifier, strokeWidth: Dp) {
+        if (theme.ringStack?.ribbon == true) {
+            if (row.metric == HudMetric.BATTERY) {
+                val sweep = row.reading.value?.let { remainingHudArc(it, 100.0) } ?: 0f
+                Ribbon(modifier, color, strokeWidth, sweep)
+            } else {
+                val phase = phases.getOrPut(row.metric, ::HudRingPhase)
+                val angle = ringAngle(phase, motion && row.rule?.shouldRotate(row.reading.value) == true)
+                Ribbon(modifier, color, strokeWidth, HUD_FULL_ARC) { angle.floatValue }
+            }
+            return
+        }
         val duration = row.rule?.motionMs?.takeIf { motion && row.alert.active } ?: 0
         val angle = remember(row.alert.startedAt, duration) { mutableFloatStateOf(0f) }
         LaunchedEffect(row.alert.startedAt, duration) {
@@ -465,8 +552,60 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
         }
         Canvas(modifier.padding(strokeWidth / 2f)) {
             val start = if (theme.ringStack != null) 104f else -80f
-            drawArc(color, start + angle.floatValue, 315f, false, style = Stroke(
+            drawArc(color, start + angle.floatValue, HUD_FULL_ARC, false, style = Stroke(
                 strokeWidth.toPx(), cap = if (theme.roundedEnds) StrokeCap.Round else StrokeCap.Butt))
         }
     }
+}
+
+@Composable
+private fun ringAngle(phase: HudRingPhase, running: Boolean): androidx.compose.runtime.FloatState {
+    val angle = remember(phase) { mutableFloatStateOf(phase.angleAt(SystemClock.elapsedRealtime())) }
+    LaunchedEffect(phase, running) {
+        if (!running) return@LaunchedEffect
+        phase.start(SystemClock.elapsedRealtime())
+        try {
+            while (true) {
+                angle.floatValue = phase.angleAt(SystemClock.elapsedRealtime())
+                delay(40)
+            }
+        } finally {
+            val now = SystemClock.elapsedRealtime()
+            phase.stop(now)
+            angle.floatValue = phase.angleAt(now)
+        }
+    }
+    return angle
+}
+
+@Composable
+private fun Ribbon(modifier: Modifier, color: Color, bandHeight: Dp, sweep: Float, angle: () -> Float = { 0f }) {
+    val path = remember { Path() }
+    Canvas(modifier) {
+        drawHudRibbon(path, color, (104f + angle()) % 360f, sweep, bandHeight.toPx())
+    }
+}
+
+private fun DrawScope.drawHudRibbon(path: Path, color: Color, start: Float, sweep: Float, bandHeight: Float) {
+    if (size.width <= 0f || size.height <= bandHeight || sweep <= 0f) return
+    val upper = Rect(0f, 0f, size.width, size.height - bandHeight)
+    val lower = upper.translate(0f, bandHeight)
+    val end = start + sweep
+
+    // Split at the two folds so a projected face cannot cancel itself where the edges overlap.
+    fun drawHalf(firstAngle: Float, faceColor: Color) {
+        for (turn in 0..1) {
+            val halfStart = firstAngle + turn * 360f
+            val from = maxOf(start, halfStart)
+            val to = minOf(end, halfStart + 180f)
+            if (from >= to) continue
+            path.reset()
+            path.arcTo(upper, from, to - from, forceMoveTo = true)
+            path.arcTo(lower, to, from - to, forceMoveTo = false)
+            path.close()
+            drawPath(path, faceColor)
+        }
+    }
+    drawHalf(180f, color.copy(alpha = color.alpha * .65f))
+    drawHalf(0f, color)
 }
