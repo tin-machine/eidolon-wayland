@@ -57,7 +57,8 @@ mod tests {
         assert!(!TargetKey::from_raw(2, 1, 1, 2).unwrap().newer_than(a));
         assert!(TargetKey::from_raw(1, 0, 1, 1).is_err());
         assert!(validate_dimensions(1024, 768).is_ok());
-        for size in [(-1, 768), (0, 768), (31, 768), (2049, 768)] {
+        assert!(validate_dimensions(4096, 4096).is_ok());
+        for size in [(-1, 768), (0, 768), (31, 768), (4097, 768), (768, 4097)] {
             assert!(validate_dimensions(size.0, size.1).is_err());
         }
     }

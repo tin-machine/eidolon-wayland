@@ -43,7 +43,7 @@ pub const TOTAL_SHM_BYTES: usize = 384 * 1024 * 1024;
 // These budgets also cover the overlap between the displayed and incoming images.
 pub const PIXEL_BYTES: usize = 384 * 1024 * 1024;
 pub const MIN_PRODUCER_DIMENSION: u32 = 32;
-pub const PRODUCER_DIMENSION: u32 = 2048;
+pub const PRODUCER_DIMENSION: u32 = 4096;
 // 単一foot serverの各窓が別poolを保有する。九窓と一部更新の余地だけを許す。
 pub const CLIENT_SHM_POOLS: usize = 16;
 pub const POSITIONER_COORDINATE: u32 = 32_768;
