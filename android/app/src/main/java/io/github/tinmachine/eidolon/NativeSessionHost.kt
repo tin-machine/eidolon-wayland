@@ -129,6 +129,11 @@ object NativeSessionHost {
     private var launcherConnections = emptyList<LauncherConnection>()
     private var launcherConnectionsReadable = false
     private val additionalShelf = mutableStateOf<Map<String, LauncherUi>>(emptyMap())
+    private var handSlots: HandTapAssignments? = null
+    internal fun handTapAssignments(context: Context): HandTapAssignments = handSlots ?: HandTapAssignments(
+        context.getSharedPreferences("spatial_launcher", Context.MODE_PRIVATE),
+    ).also { handSlots = it }
+
     internal val connectionDirectoryReady = mutableStateOf(false)
     internal val launcherConnectionsUi = mutableStateOf<List<LauncherConnection>>(emptyList())
     internal val launcherConnectionMessage = mutableStateOf("")
@@ -242,9 +247,12 @@ object NativeSessionHost {
     private fun publishLauncherConnections() {
         val rows = launcherConnections
         val ready = launcherConnectionsReadable
+        val app = checkNotNull(application)
         ui.post {
+            val ids = rows.map { it.id }.toSet()
+            handTapAssignments(app).updateConnections(ids.takeIf { ready })
             connectionDirectoryReady.value = ready
-            val removed = launcherConnectionsUi.value.map { it.id }.toSet() - rows.map { it.id }.toSet()
+            val removed = launcherConnectionsUi.value.map { it.id }.toSet() - ids
             removed.forEach { id ->
                 if (id == LauncherSource.UBUNTU.profile) shelfCatalogs.keys.filter { it.startsWith("ubuntu:") }.forEach(shelfCatalogs::remove)
                 else shelfCatalogs.remove(id)

@@ -191,7 +191,7 @@ internal fun LauncherConnectionSettings(
         ConnectionPage.REMOVE -> {
             val target = editTarget ?: return
             Text("${target.name} の接続設定をこの Quest から削除しますか？", color = Color.White)
-            Text("接続先と認証の設定を削除します。再接続には新規登録が必要です。", color = Color.White)
+            Text("この接続先のアプリを手のランチャーから外し、接続先と認証の設定を削除します。再接続には新規登録が必要です。", color = Color.White)
             Text("この接続先のお気に入りや手の割り当てからは起動できなくなります。", color = Color.White)
             val status by produceState<NativeSessionHost.RemovalStatus?>(null, target) {
                 while (true) {

@@ -325,20 +325,11 @@ class HandTapTest {
     }
 
     @Test fun openingSettingsPreviewsByDefaultAndTapCannotLaunchUntilClosed() {
-        val preferences = Proxy.newProxyInstance(
-            SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java),
-        ) { _, method, args ->
-            when (method.name) {
-                "getBoolean" -> if (args[0] == "hand_tap:enabled") true else args[1]
-                "getInt", "getString" -> args[1]
-                else -> error("Unexpected preference call: ${method.name}")
-            }
-        } as SharedPreferences
-        val launcher = HandTapLauncher(preferences, debugLog = {})
-        val launched = mutableListOf<HandTapSlot>()
         val app = HandTapAssignment(LauncherSource.TERMUX, "termux-local", "terminal", false,
             "ターミナル", "builtin:terminal", "Termux")
-        launcher.assignments[center] = app
+        val preferences = handPreferences(mutableMapOf("hand_tap:${center.key}" to app.encode()))
+        val launcher = HandTapLauncher(preferences, HandTapAssignments(preferences), debugLog = {})
+        val launched = mutableListOf<HandTapSlot>()
         fun sample(now: Long, point: HandTapPoint) {
             val left = HandTapPose(hand, null, HandAimState(1))
             val right = HandTapPose(null, HandTapJoint(point, .006f), HandAimState(1))
@@ -370,6 +361,64 @@ class HandTapTest {
         sample(2_100, middle)
         sample(2_125, away)
         assertEquals(listOf(center), launched)
+    }
+
+    @Test fun removingARegistrationClearsItsSlotsOnBothHandsAndRejectsStaleDrops() {
+        val old = LauncherSource("old-id", "Ubuntu Desktop", true)
+        val replacement = LauncherSource("new-id", old.title, true)
+        fun app(source: LauncherSource) = HandTapAssignment(source, source.profile, "same-app", false,
+            "App", "", source.title)
+        val backing = mutableMapOf<String, String>()
+        val preferences = handPreferences(backing)
+        val slots = HandTapAssignments(preferences)
+        slots.updateConnections(setOf(old.profile, replacement.profile, LauncherSource.TERMUX.profile))
+        val other = center.copy(side = WristSide.RIGHT, face = HandTapFace.BACK)
+        val kept = mapOf(finger to app(replacement), other.copy(region = HandTapRegion.FINGERS) to app(LauncherSource.EIDOLON),
+            center.copy(face = HandTapFace.BACK) to app(LauncherSource.TERMUX))
+        for ((slot, value) in kept) assertTrue(slots.assign(slot, value))
+        for (slot in listOf(center, other)) assertTrue(slots.assign(slot, app(old)))
+
+        slots.updateConnections(null)
+        assertEquals(5, slots.assignments.size)
+        slots.updateConnections(setOf(replacement.profile, LauncherSource.TERMUX.profile))
+        assertEquals(kept, slots.assignments)
+        assertFalse(slots.assign(center, app(old)))
+        val restored = HandTapAssignments(preferences)
+        assertEquals(kept.keys, restored.assignments.keys)
+        assertEquals(kept[finger]?.host, restored.assignments[finger]?.host)
+    }
+
+    @Test fun startupRemovesLegacyUbuntuSlotAfterSameNameHostWasRegistered() {
+        val old = HandTapAssignment(LauncherSource.UBUNTU, "ubuntu:old-binding", "app", true, "App", "", "Ubuntu")
+        val kept = HandTapAssignment(LauncherSource.TERMUX, "termux-local", "terminal", false, "Terminal", "", "Termux")
+        val backing = mutableMapOf("hand_tap:${center.key}" to org.json.JSONObject(old.encode()).put("source", "UBUNTU").toString(),
+            "hand_tap:${finger.key}" to org.json.JSONObject(kept.encode()).put("source", "TERMUX").toString())
+        val before = backing.getValue("hand_tap:${finger.key}")
+        val slots = HandTapAssignments(handPreferences(backing))
+        assertEquals(2, slots.assignments.size)
+        slots.updateConnections(setOf("new-ubuntu", LauncherSource.TERMUX.profile))
+        assertEquals(mapOf("hand_tap:${finger.key}" to before), backing)
+    }
+
+    private fun handPreferences(strings: MutableMap<String, String>): SharedPreferences {
+        val editor = Proxy.newProxyInstance(SharedPreferences.Editor::class.java.classLoader,
+            arrayOf(SharedPreferences.Editor::class.java)) { proxy, method, args ->
+            when (method.name) {
+                "remove" -> { strings.remove(args[0]); proxy }
+                "putString" -> { strings[args[0] as String] = args[1] as String; proxy }
+                "apply" -> null
+                else -> error("Unexpected edit: ${method.name}")
+            }
+        }
+        return Proxy.newProxyInstance(SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
+            when (method.name) {
+                "getBoolean" -> if (args[0] == "hand_tap:enabled") true else args[1]
+                "getInt" -> args[1]
+                "getString" -> strings[args[0]] ?: args[1]
+                "edit" -> editor
+                else -> error("Unexpected preference call: ${method.name}")
+            }
+        } as SharedPreferences
     }
 
     @Test fun assignmentRetainsStableDesktopIdentityAndHost() {

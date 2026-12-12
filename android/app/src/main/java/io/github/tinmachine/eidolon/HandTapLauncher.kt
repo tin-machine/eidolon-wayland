@@ -69,8 +69,58 @@ internal data class HandTapProgress(
     val right: HandTapStage = HandTapStage.TRACKING,
 )
 
+/** Main-thread model shared by the connection directory and all launcher scenes. */
+internal class HandTapAssignments(private val preferences: SharedPreferences) {
+    private val values = androidx.compose.runtime.mutableStateMapOf<HandTapSlot, HandTapAssignment>()
+    val assignments: Map<HandTapSlot, HandTapAssignment> get() = values
+    private var registered: Set<String>? = null
+
+    private fun key(slot: HandTapSlot) = "hand_tap:" + slot.key
+
+    init {
+        for (side in WristSide.entries) for (face in HandTapFace.entries) for (region in HandTapRegion.entries) {
+            val slot = HandTapSlot(side, face, region)
+            preferences.getString(key(slot), null)?.let(HandTapAssignment::decode)?.let {
+                values[slot] = it
+            }
+        }
+    }
+
+    private fun available(app: HandTapAssignment) =
+        app.source == LauncherSource.EIDOLON || registered?.contains(app.source.profile) == true
+
+    fun updateConnections(ids: Set<String>?) {
+        registered = ids
+        // An unreadable directory is not evidence that a host was deleted.
+        if (ids == null) return
+        val removed = values.filterValues { !available(it) }.keys
+        if (removed.isEmpty()) return
+        val editor = preferences.edit()
+        for (slot in removed) {
+            values.remove(slot)
+            editor.remove(key(slot))
+        }
+        editor.apply()
+    }
+
+    fun assign(slot: HandTapSlot, app: HandTapAssignment?): Boolean {
+        if (app != null && !available(app)) return false
+        val editor = preferences.edit()
+        if (app == null) {
+            values.remove(slot)
+            editor.remove(key(slot))
+        } else {
+            values[slot] = app
+            editor.putString(key(slot), app.encode())
+        }
+        editor.apply()
+        return true
+    }
+}
+
 internal class HandTapLauncher(
     private val preferences: SharedPreferences,
+    private val slots: HandTapAssignments,
     private val debugLog: (String) -> Unit = { android.util.Log.d("EidolonHandTap", it) },
 ) {
     private val scope = "hand_tap:"
@@ -84,7 +134,7 @@ internal class HandTapLauncher(
     val ringSizePercent = mutableStateOf(
         preferences.getInt("${scope}ring_size_percent", DEFAULT_HAND_TAP_RING_SIZE_PERCENT).coerceIn(handTapRingSizePercentRange),
     )
-    val assignments = androidx.compose.runtime.mutableStateMapOf<HandTapSlot, HandTapAssignment>()
+    val assignments get() = slots.assignments
     val detected = mutableStateOf<HandTapSlot?>(null)
     val confirmed = mutableStateOf<HandTapSlot?>(null)
     private var confirmationUntil = 0L
@@ -98,15 +148,6 @@ internal class HandTapLauncher(
         private set
 
     val needsTracking get() = if (editing) previewing.value else enabled.value
-
-    init {
-        for (side in WristSide.entries) for (face in HandTapFace.entries) for (region in HandTapRegion.entries) {
-            val slot = HandTapSlot(side, face, region)
-            preferences.getString(scope + slot.key, null)?.let(HandTapAssignment::decode)?.let {
-                assignments[slot] = it
-            }
-        }
-    }
 
     fun edit(value: Boolean) {
         editing = value
@@ -148,17 +189,7 @@ internal class HandTapLauncher(
     }
 
     fun assign(slot: HandTapSlot, value: HandTapAssignment?) {
-        if (!editing) return
-        val editor = preferences.edit()
-        if (value == null) {
-            assignments.remove(slot)
-            editor.remove(scope + slot.key)
-        } else {
-            assignments[slot] = value
-            editor.putString(scope + slot.key, value.encode())
-        }
-        editor.apply()
-        reset()
+        if (editing && slots.assign(slot, value)) reset()
     }
 
     fun reset() {
