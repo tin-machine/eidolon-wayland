@@ -469,10 +469,15 @@ mod tests {
     }
     #[test]
     fn large_surface_fits_the_producer_limit() {
+        let terminal = LogicalSize::new(3353, 1984).unwrap();
+        assert_eq!(
+            PanelLayout::for_content(terminal, None).surface_size,
+            terminal
+        );
         let content = LogicalSize::new(6144, 3072).unwrap();
         assert_eq!(
             PanelLayout::for_content(content, None).surface_size,
-            LogicalSize::new(2048, 1024).unwrap(),
+            LogicalSize::new(4096, 2048).unwrap(),
         );
         let decoration = DecorationLayout {
             content,
@@ -481,7 +486,7 @@ mod tests {
         };
         assert_eq!(
             PanelLayout::for_content(content, Some(decoration)).surface_size,
-            LogicalSize::new(2048, 2048).unwrap(),
+            LogicalSize::new(4096, 4096).unwrap(),
         );
     }
     #[test]

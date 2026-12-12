@@ -109,7 +109,7 @@ fixtureのtimeoutはownerへ渡す仮想clockで進め、実機で5秒待った�
 physical sizeは0.25〜3mの有限値で検査し、logical resizeと別commandで管理する。
 SDKの`Scale` componentでパネルを拡大し、producerは実EGLで観測したpixel寸法を報告する。
 producerの寸法は確定した論理サイズに合わせる。装飾がある場合は外周を含む描画範囲を使う。
-長辺が2048ピクセルを超える場合は、縦横比を保ってproducerの上限内に収める。
+長辺が4096ピクセルまでは等倍で描画する。4096ピクセルを超える場合は縦横比を保ち、長辺を4096ピクセルに縮小する。
 描画面の寸法が変わる場合は、旧世代の回収が済んでから新しい面を作る。
 メートルだけの拡大ではWayland configureを送らない。
 
