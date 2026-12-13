@@ -180,6 +180,10 @@ class MainActivity : AppSystemActivity() {
         motionPreview.play(current, systemManager.findSystem<SceneObjectSystem>(), pose, playback)
     }
 
+    private val outlinePanel by lazy { TerminalOutlinePanel(applicationContext,
+        { if (ownsScene()) runCatching { scene.getViewerPose() }.getOrNull() else null },
+        { ownsScene() && resumed && observedXr == "FOCUSED" && xrScene === scene }) }
+
     private val videoPanel = YouTubePanel(
         viewer = {
             if (ownsScene() && resumed && (observedXr == "VISIBLE" || observedXr == "FOCUSED"))
@@ -286,6 +290,7 @@ class MainActivity : AppSystemActivity() {
         TerminalImeController.activity(this)
         BuildHooks.imeProbeActivity(this)
         BuildHooks.accept(intent,nativePanels,applicationContext,{scene},{recreate()})
+        if (savedInstanceState == null) outlinePanel.accept(intent)
         if (savedInstanceState == null) receiveSharedVideo(intent)
         else pendingSharedVideo = YouTubeLink.parseShared(savedInstanceState.getString("pending_shared_video"))
     }
@@ -342,7 +347,7 @@ class MainActivity : AppSystemActivity() {
                             ControlPanel(
                                 ::allowTermux, ::openTermux, mouse.enabled.value,
                                 { if (ownsScene()) mouse.toggle() }, ::openYouTube,
-                                launcherControls = { spatialLauncher.Presets() },
+                                launcherControls = { spatialLauncher.Presets() }, openOutline = outlinePanel::show,
                             ) { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) }
                         }
                     }
@@ -425,7 +430,7 @@ class MainActivity : AppSystemActivity() {
                 }
             } },
         ),
-    ) + videoPanel.registration + hud.registration + spatialLauncher.registrations + nativePanels.registration +
+    ) + outlinePanel.registrations + videoPanel.registration + hud.registration + spatialLauncher.registrations + nativePanels.registration +
         nativePanels.decorationRegistration + nativePanels.candidateRegistration + TerminalImeController.registrations() + BuildHooks.additionalPanels()
 
     override fun onNewIntent(intent: Intent) {
@@ -433,6 +438,7 @@ class MainActivity : AppSystemActivity() {
         TerminalImeController.activity(this)
         BuildHooks.imeProbeActivity(this)
         BuildHooks.accept(intent,nativePanels,applicationContext,{scene},{recreate()})
+        outlinePanel.accept(intent)
         receiveSharedVideo(intent)
     }
 
@@ -507,6 +513,7 @@ class MainActivity : AppSystemActivity() {
         motionPreview.cancel()
         windowTransition.cancel()
         videoPanel.cancelMove()
+        outlinePanel.setVisible(false)
         fixedPanelGrips.values.forEach { it.grip.cancel() }
         deviceMetrics.stop()
         resumed=false
@@ -598,6 +605,7 @@ class MainActivity : AppSystemActivity() {
 
     private fun refreshMouseScene() {
         val focused = ownsScene() && resumed && observedXr == "FOCUSED"
+        outlinePanel.setVisible(focused)
         if (focused && !staticPanelsFaced) {
             val eye = runCatching { scene.getViewerPose().t }.getOrNull()
             if (eye != null && panel != null && launcher != null) {
@@ -631,6 +639,7 @@ class MainActivity : AppSystemActivity() {
         staticPanelsFaced = false
         mousepadAnchor.close()
         hud.close()
+        outlinePanel.close()
         videoPanel.close()
         spatialLauncher.close()
         mouse.setFocusedScene(null)

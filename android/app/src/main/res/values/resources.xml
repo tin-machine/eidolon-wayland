@@ -2,6 +2,7 @@
 <resources>
     <string name="open_shared_youtube">Eidolon の動画ビューアーで開く</string>
     <item name="quest_status_hud" type="id" />
+    <item name="outline_probe_panel" type="id" />
     <item name="native_panel" type="id" />
     <item name="decoration_panel" type="id" />
     <item name="ime_candidate_overflow_panel" type="id" />

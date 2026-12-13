@@ -108,3 +108,5 @@ foot との同時比較は製品体験の参考とし、フォント rasterizer 
 画像の見本だけで性能の結論を出さず、[評価テンプレート](poc-evaluation-template.md)に方式選定の理由を残してから本格実装へ進む。
 
 この計画 PR は文書のみであり、描画方式の採用、Android build 成功、Quest 受入を報告するものではない。
+
+開発版での起動方法と比較条件は[Quest 3 で内側輪郭を比較する](quest-outline-poc.md)を参照。
