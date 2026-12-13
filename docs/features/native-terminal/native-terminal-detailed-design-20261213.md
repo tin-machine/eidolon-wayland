@@ -11,7 +11,7 @@
 
 Eidolon 内に、文字セル・フォント・glyph・入力状態を直接保持する `TerminalWindow` を追加する。Quest 上の Termux またはリモート Linux の SSH PTY に接続し、既存の foot / Waypipe ウィンドウと同じ作業空間へ配置できるようにする。接続先の選択、移動、サイズ変更、フォーカス、最小化、閉じる操作は共通にし、端末の内容を描く部分と入力を届ける部分を backend として分ける。
 
-通常の文字は foreground の色と不透明度を保ったまま、glyph の内側にだけ別の色を置く。外周形状とセル幅は変えない。PoC が決める描画方式・安全な輪郭幅・縮小時の限界を製品へ引き継ぎ、輪郭の有効 / 無効、強さ、色の自動決定または指定をウィンドウごとに選べるようにする。距離に応じた輪郭幅・色・強さ・文字サイズ・atlas 解像度の自動変更は今回の二つのフェーズの対象外とする。手動の表示変更と通常の縮小フィルタは利用できる。
+通常の文字は foreground の色と不透明度を保ったまま、glyph の内側にだけ別の色を置く。外周形状とセル幅は変えない。装着して比較した結果から、本体の描画方式は細線保護 C と FreeType STROKER の組合せを第一候補とし、任意の文字と縮小時の見え方を本体で確認する。窓の設定画面で輪郭のオン / オフ、強さ、輪郭色の自動 / 固定色を選べるようにする。既定は輪郭オン・自動色。製品の自動色は、表示する文字の色ごとに補色を候補とし、文字の芯と縁の明暗差を確保する。無彩色の文字では明るさを基に明色か暗色を選ぶ。PoC の自動色は白または黒を選ぶ方式で、補色の使用感は本体で評価する。距離に応じた輪郭幅・色・強さ・文字サイズ・atlas 解像度の自動変更は今回の二つのフェーズの対象外とする。手動の表示変更と通常の縮小フィルタは利用できる。
 
 最終形で欲しいのは、透過した背景の上で日本語、シェル、Neovim、tmux、Sixel を日常利用できる端末である。画面に配置した native terminal の隣で、従来の foot や Linux GUI アプリも利用できる。既存経路を比較対象・代替経路として残すことで、terminal core や文字描画に未対応があっても作業環境全体を置き換える必要はない。
 
@@ -84,7 +84,7 @@ shell の `TERM` と必要な terminfo は実装と一致させる。起動す�
 
 候補 core の調査版は `unicode_version`、ambiguous width、出力の NFC normalization 等を設定できる。default を無条件に採用せず、使用するフォントと remote の主要アプリで、全角、結合文字、emoji、罫線の列位置を合わせる。入力・copy 内容を見栄えのために勝手に正規化しない。互換性評価には幅の異なる設定や remote 側との不一致がどう見えるかも含める。[W8]
 
-フォントは Latin / 日本語の主フォント、symbols、emoji の fallback を構成できるようにする。PoC と既存 foot の比較では、可能な範囲で現在の Utatane Regular / Bold と Symbols Nerd Font Mono を基準にして、方式差とフォント差を混同しない。native への同梱は license と Android のロード方法を別途確認する。[E1]
+窓の設定画面で本文のフォント、Nerd Font 記号用のフォント、文字サイズを個別に選べるようにする。本文と記号の片方だけを変更でき、カラー emoji には専用の fallback を使う。PoC と既存 foot の比較では、可能な範囲で現在の Utatane Regular / Bold と Symbols Nerd Font Mono を基準にして、方式差とフォント差を混同しない。native への同梱は license と Android のロード方法を別途確認する。[E1]
 
 結合文字・濁点・ZWJ emoji の途中で fallback や run を分けないよう cluster を扱い、shape が必要な文字列には文脈を渡す。ligature は有効 / 無効を評価し、有効時も cursor、選択、Neovim の部分更新が cell と一致する必要がある。italic のはみ出しや全角の左右半分を描画できるよう、cell の所有と glyph の ink bounds を区別する。[F1]
 
@@ -104,7 +104,7 @@ glyph cache のキーには font と face、glyph ID、raster size / hinting、�
 
 PoC は `canvas alpha = 0`、文字 material opacity `= 1` に固定する。antialiasing 端の coverage はそのまま使い、すべての覆われた sample を alpha 1 に二値化しない。最終形でも通常の端末背景の初期値は透明とする。
 
-一方、TUI の SGR 背景色、逆転表示、検索結果、選択範囲は意味を伝える。core には default background と明示 background の違い、および元の属性を保持する。製品の表示 policy として「default background は透明、明示 background は保持する」設定を候補にし、完全透過の設定と比較する。完全透過を選んだ場合も、選択や検索に underline・細枠・cursor 形状など別の手掛かりを用意する。PoC の比較中に背景パネルや自動 backplate を足して輪郭方式の結果を隠さない。
+一方、TUI の SGR 背景色、逆転表示、検索結果、選択範囲は意味を伝える。core には default background と明示 background の違い、および元の属性を保持する。製品の既定は「端末の既定背景は完全に透明、アプリが明示した背景色は表示」とする。Neovim では本文を透かし、差分・選択・ステータス行の明示背景を残せることを確認する。テーマに透過設定があればそれを使い、必要に応じて配色の読込み後に本文のハイライト（Normal、必要なら NormalNC）の背景を NONE にする。PTY から届くセル属性には Neovim のハイライトグループ名が含まれないため、同じ明示色で塗られた本文と装飾を色だけで識別することはできない。テーマでの調整が難しい場合は窓単位の完全透過も選べるようにする。完全透過を選んだ場合も、選択や検索に underline・細枠・cursor 形状など別の手掛かりを用意する。PoC の比較中に背景パネルや自動 backplate を足して輪郭方式の結果を隠さない。
 
 文字 opacity の設定を window 全体へ掛けてしまうと、emoji、Sixel、装飾、選択まで同時に変わる。canvas、monochrome text、image、semantic decoration の opacity は素材側で制御し、premultiplied / straight alpha の規約を renderer から panel まで統一する。色だけを変える内側輪郭は元の glyph coverage を変えない、という確認点を pixel test と HMD 評価で共有する。
 
@@ -134,7 +134,7 @@ pointer の ray hit を terminal の行・列と必要な pixel 座標へ変換�
 
 `Screen` の stable row index や sequence を利用して差分を得られる。選択・検索のアンカーは viewport 上の座標だけでなく、行の識別と論理文字 / grapheme の位置を保持する。ただし reflow / scrollback eviction 後にそれらが自動で正しいとは仮定しない。core の更新前後を基に対応づけるか、維持できない状態を明示して解消する。[W4]
 
-空間内での panel の移動・距離の変更と、terminal の論理行列数の変更を分ける。head pose の変化で毎フレーム PTY resize を送らない。ユーザーが terminal の列数・行数や内容サイズを変えた場合に resize を実行し、ドラッグ中の高頻度イベントは最新状態へ集約する。受理した寸法に sequence を付け、model の resize / reflow と PTY の window-change を同じ順序で進める。SSH へ通知できない状態や、その間に届く旧サイズで描かれた出力も含めて評価する。表示先の再生成でも cell metrics と viewport が一致することを確認する。
+空間内での panel の移動・距離の変更と、terminal の論理行列数の変更を分ける。head pose の変化で毎フレーム PTY resize を送らない。窓の端をドラッグしたときは文字サイズを固定して新しい表示面に収まる行数・列数を求め、その寸法で描き直す。文字の拡大・縮小は設定画面での独立した操作とする。ユーザーが terminal の列数・行数や内容サイズを変えた場合に resize を実行し、ドラッグ中の高頻度イベントは最新状態へ集約する。受理した寸法に sequence を付け、model の resize / reflow と PTY の window-change を同じ順序で進める。SSH へ通知できない状態や、その間に届く旧サイズで描かれた出力も含めて評価する。表示先の再生成でも cell metrics と viewport が一致することを確認する。
 
 Sixel では glyph atlas と画像 cache を分け、画像寸法、decoded bytes、同時数、scrollback に残る量に上限を設ける。上限内の画像を表示できることと、上限超過が無制限の allocation / decode を招かないことを両方確認する。後段の画像 cache 上限だけでは、core 内の一時的な巨大 allocation を防げない。寸法・decoded bytes と入力 command の蓄積上限を decode / allocation 前に適用できるか、フェーズ1の限定した core probe で確認する。必要な hook がなければ adapter または vendor 側を変更し、checked arithmetic と上限超過時の sequence 終端までの処理を確認してから画像対応を有効にする。tmux 内外の Sixel は別の経路なので、それぞれ使用版と設定を残して確認する。upstream の説明が preliminary / incomplete としている箇所は Eidolon の受入結果で範囲を埋める。未検証の Kitty / iTerm2 image protocol は Sixel が動いたことから対応済みとしない。[W5][W6]
 
@@ -150,7 +150,7 @@ panel の surface 再生成、Activity の状態変化、XR focus loss と SSH s
 
 ## 本格実装フェーズの進め方と受入
 
-PoC の結果を受けて、採用する方式と適用条件を決めてから製品の backend へ組み込む。本格実装では、依存の最小 Android build、core と SSH PTY、文字 renderer、入力と IME、Sixel と互換性、lifecycle と複数窓を順に接続する。一度にすべてを実装する必要はなく、各変更を review できる単位の PR にする。これは本格実装フェーズ内の作業順序であり、新しい承認フェーズを増やすものではない。
+PoC の結果を受けて、採用する方式と適用条件を決めてから製品の backend へ組み込む。本格実装では、依存の最小 Android build、core と SSH PTY、文字 renderer、入力と IME、Sixel と互換性、lifecycle と複数窓を順に接続する。最初の実機確認では、既存の foot と並べて専用端末から Quest 内の Termux に接続し、普段のシェルと tmux で入出力・リサイズ・プロンプトの記号を比較する。一度にすべてを実装する必要はなく、各変更を review できる単位の PR にする。これは本格実装フェーズ内の作業順序であり、新しい承認フェーズを増やすものではない。
 
 | 評価 | 確認する結果 |
 | --- | --- |
