@@ -9,6 +9,8 @@ use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct TerminalLaunch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foot_background: Option<crate::catalog::FootBackground>,
     pub terminal_id: TerminalId,
     pub request_id: Option<CommandSeq>,
     pub accepted: Option<bool>,
@@ -153,6 +155,7 @@ mod tests {
     }
     fn receipt(req: i64, id: i64, accepted: Option<bool>) -> TerminalLaunch {
         TerminalLaunch {
+            foot_background: None,
             terminal_id: terminal(id),
             request_id: Some(request(req)),
             accepted,
@@ -329,6 +332,7 @@ mod tests {
     fn initial_terminal_has_no_open_request_and_must_not_match_later_request() {
         let app = terminal_app_id(NONCE, terminal(1)).unwrap();
         let launches = [TerminalLaunch {
+            foot_background: None,
             terminal_id: terminal(1),
             request_id: None,
             accepted: Some(true),

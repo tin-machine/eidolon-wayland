@@ -214,7 +214,7 @@ class SpatialPanelAdapter internal constructor(
         var retirementStartedMs: Long? = null, var lastRetirementBlockers: List<String>? = null,
         var nativeReleaseCode: Int? = null,
         val ownerKey: JSONObject = JSONObject(key.toString()),
-        val role: String = "diagnostic", val commandSeq: String? = null, var destroyCommand: JSONObject? = null,
+        val role: String = "diagnostic", val footSurface: Boolean = false, val commandSeq: String? = null, var destroyCommand: JSONObject? = null,
         var surface: Surface? = null, var sceneObject: SceneObject? = null, var listener: Long? = null,
         val decoration: JSONObject? = null, val surfaceSize: Size = Size(1024, 768),
         var visual: Entity? = null,
@@ -259,7 +259,8 @@ class SpatialPanelAdapter internal constructor(
                     settingsCreator = {
                         val size = owner.binding.surfaceSize
                         MediaPanelSettings(shape = QuadShapeOptions(width = 1.2f, height = 0.9f),
-                            display = PixelDisplayOptions(width = size.width, height = size.height))
+                            display = PixelDisplayOptions(width = size.width, height = size.height),
+                            style = if (owner.binding.footSurface) footPanelStyle else PanelStyleOptions())
                     },
                     panelSetup = { obj, _ ->
                         val tid = Process.myTid()
@@ -280,6 +281,24 @@ class SpatialPanelAdapter internal constructor(
         owner.binding.scope?.post(work) ?: ui.post { work() }
     }
 
+    private fun PanelConfigOptions.enableClientAlpha() {
+        alphaMode = AlphaMode.PREMULTIPLIED
+        enableTransparent = true
+        forceSceneTexture = true
+        layerConfig = LayerConfig(alphaBlend = LayerAlphaBlend(
+            BlendFactor.ONE, BlendFactor.ONE_MINUS_SOURCE_ALPHA,
+            BlendFactor.ONE, BlendFactor.ONE_MINUS_SOURCE_ALPHA,
+        ))
+        layerBlendType = PanelShapeLayerBlendType.ALPHA_BLEND
+    }
+
+    private val footPanelStyle = object : PanelStyleOptions() {
+        override fun applyTo(options: PanelConfigOptions) {
+            super.applyTo(options)
+            options.enableClientAlpha()
+        }
+    }
+
     val decorationRegistration = object : PanelRegistration(R.id.decoration_panel) {
         override fun panelCreator(sdkScene: Scene, spatialContext: SpatialContext): (Entity) -> PanelSceneObject = { entity ->
             val owner = checkNotNull(callbackOwners[SceneEntity(sdkScene,entity.id)]) { "SDK_DECORATION_OWNER_MISSING" }
@@ -289,13 +308,7 @@ class SpatialPanelAdapter internal constructor(
                 val options = PanelConfigOptions().apply {
                     layoutWidthInPx = config.width; layoutHeightInPx = config.height
                     width = 1.2f; height = .9f
-                    alphaMode = AlphaMode.PREMULTIPLIED; enableTransparent = true; forceSceneTexture = true
-                    // Use the same premultiplied canvas for the image and its surrounding decoration.
-                    layerConfig = LayerConfig(alphaBlend = LayerAlphaBlend(
-                        BlendFactor.ONE, BlendFactor.ONE_MINUS_SOURCE_ALPHA,
-                        BlendFactor.ONE, BlendFactor.ONE_MINUS_SOURCE_ALPHA,
-                    ))
-                    layerBlendType = PanelShapeLayerBlendType.ALPHA_BLEND
+                    enableClientAlpha()
                 }
                 PanelSceneObject(sdkScene, entity, options).also { obj ->
                     postCallback(owner) { current ->
@@ -437,7 +450,7 @@ class SpatialPanelAdapter internal constructor(
         .put("generation", generations.incrementAndGet().toString())
     private fun create(handle: Long, plan: JSONObject? = null, initialPose: JSONObject? = null,
         group:WindowGroupPresentation.Selection=WindowGroupPresentation.Unowned,
-        anchorDeferred: Boolean = false) {
+        anchorDeferred: Boolean = false, footSurface: Boolean = false) {
         val initial=(group as? WindowGroupPresentation.Owned)?.pose ?: initialPose
         val pose = if (plan == null) {
             val center = Vector3(MainActivity.CONTROL_X, MainActivity.CONTROL_Y + .95f, MainActivity.CONTROL_Z)
@@ -487,7 +500,7 @@ class SpatialPanelAdapter internal constructor(
             check(reservePanelEntity(sdkScene,createdEntity.id)) { "SDK_PANEL_ENTITY_REUSED" }
             val current = if (plan == null) Binding(createdEntity, handle, ownerKey, sdkScene, scope) else
                 plan.getJSONObject("surface_size").let { size ->
-                    Binding(createdEntity, handle, ownerKey, sdkScene, scope, role="windows",
+                    Binding(createdEntity, handle, ownerKey, sdkScene, scope, role="windows", footSurface=footSurface,
                         commandSeq=plan.getString("command_seq"), decoration=decoration,
                         surfaceSize=Size(size.getInt("width"), size.getInt("height")))
                 }
@@ -1488,7 +1501,7 @@ class SpatialPanelAdapter internal constructor(
                             initial.isNull("pose_command") && group == WindowGroupPresentation.Unowned) {
                             initialDialogArc(runtime, owner, plan, pose)
                         } else null
-                        create(runtime, plan, arcPose ?: pose, group, deferAnchor)
+                        create(runtime, plan, arcPose ?: pose, group, deferAnchor, owner.optJSONObject("app")?.optString("mode") == "foot")
                     }
                 }
             } else if (runtime == handle && !windows && diagnosticRequested && bindings.isEmpty()) create(handle)

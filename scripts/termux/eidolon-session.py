@@ -339,9 +339,16 @@ class LauncherCatalog:
     def launch_definition(self, target):
         if not isinstance(target, dict):
             raise CatalogError('CATALOG_INVALID')
+        background = target.get('foot_background')
+        if 'foot_background' in target:
+            if target.get('kind') != 'registered' or not isinstance(background, str) or background not in FOOT_BACKGROUNDS:
+                raise CatalogError('CATALOG_INVALID')
+            target = {k: v for k, v in target.items() if k != 'foot_background'}
         if target.get('kind') == 'registered' and set(target) in (
                 {'kind', 'revision', 'id'}, {'kind', 'revision', 'id', 'waypipe_compression'}):
             app = self.selected_definition(target['revision'], target['id'])
+            if background is not None and app['mode'] != 'terminal':
+                raise CatalogError('CATALOG_INVALID')
         elif target.get('kind') == 'temporary' and set(target) == {'kind', 'definition'}:
             app = catalog_definition(target['definition'])
         else:
@@ -1632,8 +1639,24 @@ def shell_command(mode):
     return command
 
 
-def terminal_command(directory, mode, terminal=None, *, application=False):
+FOOT_BACKGROUNDS = {
+    'default': ('0.0', 'default'), 'matching': ('0.0', 'matching'),
+    'all': ('0.0', 'all'), 'translucent': ('0.4', 'default'),
+}
+
+
+def foot_overrides(background):
+    if background is None:
+        return []
+    alpha, mode = FOOT_BACKGROUNDS[background]
+    # foot 1.28 refers to colors-dark.alpha-mode for cells even with the light theme.
+    return [f'--override=colors-{section}.{key}={value}'
+            for section in ('dark', 'light') for key, value in (('alpha', alpha), ('alpha-mode', mode))]
+
+
+def terminal_command(directory, mode, terminal=None, *, application=False, background=None):
     command = [str(TERMUX_PREFIX / 'bin/footclient'), '--server-socket=' + str(directory / 'f'), '--no-wait']
+    command += foot_overrides(background)
     if terminal is None:
         if application: raise ValueError('TERMINAL_INVALID')
         return command + shell_command(mode)
@@ -1659,7 +1682,7 @@ class TerminalStarter:
         self.application = False
         self.pending_applications = set()
 
-    def begin(self, request, terminal=None, definition=None):
+    def begin(self, request, terminal=None, definition=None, background=None):
         if self.deadline is not None:
             raise ValueError('CONTROL_INVALID')
         self.prune_applications()
@@ -1671,6 +1694,8 @@ class TerminalStarter:
         self.request = request
         self.terminal = terminal
         self.application = definition is not None
+        self.background = background
+        self.checking_config = background is not None
         self.deadline = time.monotonic() + 5
 
     def prune_applications(self):
@@ -1706,7 +1731,14 @@ class TerminalStarter:
                 try:
                     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
                         raise ValueError('DEPENDENCY_NOT_READY')
-                    command = terminal_command(self.directory, self.mode, self.terminal, application=True) if self.application else terminal_command(self.directory, self.mode, self.terminal)
+                    if self.checking_config:
+                        command = [str(TERMUX_PREFIX / 'bin/foot'), '--check-config', '--config=/dev/null',
+                                   *foot_overrides(self.background)]
+                    elif self.background is not None:
+                        command = terminal_command(self.directory, self.mode, self.terminal,
+                                                   application=self.application, background=self.background)
+                    else:
+                        command = terminal_command(self.directory, self.mode, self.terminal, application=True) if self.application else terminal_command(self.directory, self.mode, self.terminal)
                     self.child = subprocess.Popen(command,
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         start_new_session=True, close_fds=True, env=tool_environment(self.directory))
@@ -1716,6 +1748,14 @@ class TerminalStarter:
             # poll()/wait()より先に、同じgroupを回収してPID再利用を防ぐ。
             status = os.waitid(os.P_PID,self.child.pid,os.WEXITED | os.WNOWAIT)
             success = status.si_code == os.CLD_EXITED and status.si_status == 0
+            if self.checking_config:
+                self.close_child()
+                if success:
+                    self.checking_config = False
+                    return None
+                error = 'FOOT_CONFIG_REJECTED'
+            elif self.background is not None and not success:
+                error = 'FOOT_CLIENT_FAILED'
         elif error is None and time.monotonic() < self.deadline:
             return None
         self.close_child()
@@ -2107,7 +2147,7 @@ def supervise(home, nonce, control_fd, emit, *, lease_seconds=60.0, grace_second
                                         if guis is None:
                                             policy=gui_policy(home);guis=policy.GuiChildren(home,directory,terminal_session,policy.SOURCE_BYTES)
                                         guis.begin(request,terminal,definition)
-                                    else:terminals.begin(request, terminal, definition)
+                                    else:terminals.begin(request, terminal, definition, value['target'].get('foot_background'))
                                     error = None
                                 except CatalogError as failure:
                                     error = str(failure)
@@ -2182,7 +2222,8 @@ def supervise(home, nonce, control_fd, emit, *, lease_seconds=60.0, grace_second
                                 if initial_definition is not None and initial_definition['mode']=='gui':
                                     policy=gui_policy(home);guis=policy.GuiChildren(home,directory,terminal_session,policy.SOURCE_BYTES,allow_initial=True)
                                     guis.begin(None,terminal,initial_definition)
-                                else:terminals.begin(None,terminal,initial_definition)
+                                else:terminals.begin(None, terminal, initial_definition,
+                                                     value['target'].get('foot_background') if initial_definition is not None else None)
                         else:
                             raise ValueError("CONTROL_INVALID")
                     except (KeyError, TypeError, ValueError, OSError, RecursionError) as error:

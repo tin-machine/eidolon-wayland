@@ -114,6 +114,8 @@ pub struct TargetReport {
     pub content_frame: Option<FrameSeq>,
     /// Successful presents with a new app image; excludes redraws of the same content.
     pub content_updates: u64,
+    pub preserve_client_alpha: bool,
+    pub foot_background: Option<eidolon_model::catalog::FootBackground>,
     pub role: RenderMode,
     pub canvas: Option<theme_state::Canvas>,
     pub content_size: Option<eidolon_model::window::LogicalSize>,
@@ -1177,6 +1179,8 @@ fn owner(state: &State) {
                                     player_clock_ms: None,
                                     content_frame: None,
                                     content_updates: 0,
+                                    preserve_client_alpha: false,
+                                    foot_background: None,
                                     role,
                                     canvas: None,
                                     content_size: None,
@@ -1477,6 +1481,8 @@ fn owner(state: &State) {
                 // 装飾の時計はapp由来FrameSeqを増やさず、最終frame/停止も独立して反映する。
                 if mode == RenderMode::Windows
                     && !target.needs_redraw
+                    && target.report.preserve_client_alpha == drawing_semantic.preserve_client_alpha
+                    && target.report.foot_background == drawing_semantic.foot_background
                     && !readback_redraw
                     && drawing
                         .as_ref()
@@ -1509,6 +1515,7 @@ fn owner(state: &State) {
                                     .map(|image| image.probes.as_slice())
                                     .unwrap_or(&[]),
                                 decoration.as_ref(),
+                                drawing_semantic.preserve_client_alpha,
                                 &request.rois,
                             )?,
                         );
@@ -1523,11 +1530,15 @@ fn owner(state: &State) {
                             .map(|image| image.probes.as_slice())
                             .unwrap_or(&[]),
                         decoration.as_ref(),
+                        drawing_semantic.preserve_client_alpha,
                     )
                 }) {
                     Ok(()) => {
                         target.report.frame_timing.record(frame_started.elapsed());
                         target.needs_redraw = false;
+                        target.report.preserve_client_alpha =
+                            drawing_semantic.preserve_client_alpha;
+                        target.report.foot_background = drawing_semantic.foot_background;
                         target.report.canvas = drawing.as_ref().map(|d| d.canvas.clone());
                         target.report.content_size =
                             image.as_ref().map(|i| i.snapshot.logical_size);

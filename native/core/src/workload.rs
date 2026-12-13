@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, time::Duration};
 pub struct WindowWorkload {
     pub window: WindowId,
     pub terminal_id: Option<TerminalId>,
+    pub foot_background: Option<eidolon_model::catalog::FootBackground>,
     pub state: &'static str,
     pub identity: Option<String>,
     pub base_app_id: Option<&'static str>,
@@ -34,6 +35,7 @@ struct Binding {
 pub struct Tracker {
     telemetry: Option<Telemetry>,
     launches: Vec<TerminalLaunch>,
+    background_owners: BTreeMap<TerminalId, (WindowId, eidolon_model::catalog::FootBackground)>,
     windows: BTreeMap<WindowId, Binding>,
     activities: BTreeMap<String, Activity>,
 }
@@ -88,6 +90,9 @@ impl Tracker {
                 .iter()
                 .any(|w| w.window == *id && w.life == WindowLife::Mapped)
         });
+        self.background_owners.retain(|id, (window, _)| {
+            self.windows.contains_key(window) || self.launches.iter().any(|r| r.terminal_id == *id)
+        });
         let telemetry = self
             .telemetry
             .as_ref()
@@ -120,6 +125,21 @@ impl Tracker {
                     .filter(|w| w.life == WindowLife::Mapped && w.app_id == window.app_id)
                     .count()
                     == 1;
+            let foot_background = terminal.filter(|_| unique && connected).and_then(|id| {
+                if let Some(receipt) = self.launches.iter().find(|r| {
+                    r.terminal_id == id
+                        && r.accepted == Some(true)
+                        && r.mode == eidolon_model::catalog::Mode::Terminal
+                }) && let Some(preset) = receipt.foot_background
+                {
+                    self.background_owners
+                        .entry(id)
+                        .or_insert((window.window, preset));
+                }
+                self.background_owners
+                    .get(&id)
+                    .and_then(|&(owner, preset)| (owner == window.window).then_some(preset))
+            });
             if !unique {
                 binding.registration = None;
                 binding.activity.clear();
@@ -197,6 +217,7 @@ impl Tracker {
             reports.push(WindowWorkload {
                 window: window.window,
                 terminal_id: terminal,
+                foot_background,
                 state,
                 identity: binding.identity.clone(),
                 base_app_id: binding.launch_accepted.then_some(FOOT_APP_ID),
@@ -242,6 +263,7 @@ mod tests {
             workload: Some(telemetry),
             terminal_launches: (1..=2)
                 .map(|id| TerminalLaunch {
+                    foot_background: None,
                     terminal_id: TerminalId::new(id).unwrap(),
                     request_id: None,
                     accepted: Some(true),

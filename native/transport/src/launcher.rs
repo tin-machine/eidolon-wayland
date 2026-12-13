@@ -16,6 +16,8 @@ const PYTHON: &str = "/data/data/com.termux/files/usr/bin/python3";
 const SCRIPT_PATH: &str = "/data/data/com.termux/files/home/.local/lib/eidolon/eidolon-session.py";
 const SCRIPT: &[u8] = include_bytes!("../../../scripts/termux/eidolon-session.py");
 const LINE_BYTES: usize = 16384;
+const PRE_FOOT_BACKGROUND_SCRIPT: &str =
+    "51b79d73ff93cdd30b4ee325a4ac8be9a3bd0cddd4c74f76f16d68b53832c47f";
 const PRE_USER_FONT_SCRIPT: &str =
     "3ee3bb20440f41b3eb5fb62c55d8e9643373d11f51caf941bd660b21a0996322";
 const PRE_APP_COMPRESSION_SCRIPT: &str =
@@ -57,7 +59,7 @@ pub(crate) async fn shelf<H: russh::client::Handler>(
     }
     let encoded: String = path.bytes().map(|b| format!("{b:02x}")).collect();
     let command = format!(
-        "exec {PYTHON} -I -B -c '{}' {encoded} {},{PRE_USER_FONT_SCRIPT},{PRE_APP_COMPRESSION_SCRIPT},{PRE_GUI_LEASE_SCRIPT} {} '{}'",
+        "exec {PYTHON} -I -B -c '{}' {encoded} {},{PRE_FOOT_BACKGROUND_SCRIPT},{PRE_USER_FONT_SCRIPT},{PRE_APP_COMPRESSION_SCRIPT},{PRE_GUI_LEASE_SCRIPT} {} '{}'",
         SOURCE.replace(char::from(39), "'\\''"),
         script_hash(),
         u8::from(diagnostics),
@@ -449,6 +451,7 @@ enum Frame {
 pub struct Report {
     pub phase: &'static str,
     pub gui_lease_supported: bool,
+    pub foot_background_supported: bool,
     pub gui_grace_seconds: Option<u32>,
     pub terminal_count: u32,
     pub terminal_pending: Option<CommandSeq>,
@@ -684,9 +687,15 @@ impl Launcher {
         {
             return Err("NOT_READY");
         }
+        let background = target
+            .as_ref()
+            .and_then(crate::catalog::Target::foot_background);
+        if background.is_some() && !self.report.foot_background_supported {
+            return Err("FOOT_PRESET_UNSUPPORTED");
+        }
         self.structured_start = target.is_some();
         if matches!(mode, "foot" | "foot_fixture") {
-            let terminal = self.allocate_terminal(None)?;
+            let terminal = self.allocate_terminal(None, background)?;
             self.terminal_session = Some(session);
             let mut frame = serde_json::json!({"type":"start_terminal_v1","schema":1,"nonce":self.nonce,
                 "mode":mode,"session":session,"terminal_id":terminal});
@@ -731,7 +740,24 @@ impl Launcher {
         {
             return Err("NOT_READY");
         }
-        let terminal = self.allocate_terminal(Some(request))?;
+        let background = target
+            .as_ref()
+            .and_then(crate::catalog::Target::foot_background);
+        let terminal = self.allocate_terminal(Some(request), background)?;
+        if background.is_some() && !self.report.foot_background_supported {
+            self.report.terminal_launches.last_mut().unwrap().accepted = Some(false);
+            self.report.last_terminal = Some(TerminalOpened {
+                schema: 1,
+                nonce: self.nonce.clone(),
+                uid: self.uid,
+                request_id: Some(request),
+                success: false,
+                ordinal: self.report.terminal_count,
+                error: Some(crate::catalog::Error::FootPresetUnsupported),
+                mode: crate::catalog::Mode::Terminal,
+            });
+            return Ok(());
+        }
         let session = self.terminal_session.ok_or("NOT_READY")?;
         let mut frame = serde_json::json!({"type":"open_terminal_v1","schema":1,"nonce":self.nonce,"request_id":request,
                               "session":session,"terminal_id":terminal});
@@ -746,6 +772,7 @@ impl Launcher {
     fn allocate_terminal(
         &mut self,
         request: Option<CommandSeq>,
+        foot_background: Option<crate::catalog::FootBackground>,
     ) -> Result<TerminalId, &'static str> {
         let terminal = self.next_terminal.ok_or("TERMINAL_ID_EXHAUSTED")?;
         self.next_terminal = terminal.checked_next();
@@ -753,6 +780,7 @@ impl Launcher {
             self.report.terminal_launches.remove(0);
         }
         self.report.terminal_launches.push(TerminalLaunch {
+            foot_background,
             terminal_id: terminal,
             request_id: request,
             accepted: None,
@@ -909,6 +937,7 @@ impl Launcher {
                     || value.socket != self.expected_socket
                     || (value.gui_lease_v1
                         && value.launcher_sha256 != script_hash()
+                        && value.launcher_sha256 != PRE_FOOT_BACKGROUND_SCRIPT
                         && value.launcher_sha256 != PRE_USER_FONT_SCRIPT
                         && value.launcher_sha256 != PRE_APP_COMPRESSION_SCRIPT)
                     || (!value.gui_lease_v1 && value.launcher_sha256 != PRE_GUI_LEASE_SCRIPT)
@@ -916,6 +945,7 @@ impl Launcher {
                     return Err("PROTOCOL_ERROR");
                 }
                 self.report.gui_lease_supported = value.gui_lease_v1;
+                self.report.foot_background_supported = value.launcher_sha256 == script_hash();
                 self.report.phase = "prepared";
                 if self.stopping.is_none() {
                     self.deadline = Instant::now() + Duration::from_secs(60);
@@ -1497,7 +1527,7 @@ mod tests {
         let (ssh, mut owner) = fixture("import time;time.sleep(30)", 5.).await;
         prepared(&mut owner).await;
         owner.terminal_session = Some(SessionId::new(17).unwrap());
-        owner.allocate_terminal(None).unwrap();
+        owner.allocate_terminal(None, None).unwrap();
         owner.report.phase = "starting";
         let mut value = serde_json::json!({"type":"workload_v1","schema":1,"nonce":owner.nonce,"uid":owner.uid,"session":"17",
             "epoch":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sequence":"1","sampled_monotonic_ms":1000,

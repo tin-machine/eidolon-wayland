@@ -1054,6 +1054,8 @@ impl Runtime {
                 let mut slots = crate::window_slots::Controller::new(runtime_handle);
                 let mut groups = WindowGroups::new(runtime_handle);
                 let mut slot_refused = Vec::new();
+                let mut black_foot_windows = std::collections::BTreeSet::new();
+                let mut foot_nonce = String::new();
                 // server ACKだけで枠の予約を解かない。新windowがmapするまで追加を直列化する。
                 let mut opening_window: Option<(
                     eidolon_model::ids::SessionId,
@@ -1598,11 +1600,20 @@ impl Runtime {
                                         eidolon_model::workload::IoDisplay::stopped();
                                 }
                             }
+                            if foot_nonce != current.nonce() {
+                                black_foot_windows.clear();
+                                foot_nonce = current.nonce().to_owned();
+                            }
+                            black_foot_windows.retain(|(s, w)| *s == current.session()
+                                && snapshot.windows.iter().any(|v| v.window == *w && v.life != eidolon_model::window::WindowLife::Destroyed));
                             for workload in &snapshot.workloads {
                                 gl.set_semantic_state(
                                     current.session(),
                                     workload.window,
                                     eidolon_render::theme_state::SemanticState {
+                                        foot_background: workload.foot_background,
+                                        preserve_client_alpha: workload.foot_background.is_some() &&
+                                            !black_foot_windows.contains(&(current.session(), workload.window)),
                                         focused: snapshot.input.focus_window
                                             == Some(workload.window),
                                         busy: observation && workload.display.busy,
@@ -2084,6 +2095,15 @@ impl Runtime {
                                     } else {
                                         Status::Stale
                                     }
+                                }
+                                Command::SetFootBackdrop { target, opaque, .. } => {
+                                    if state.panels.accepts(*target) && state.sdk_bindings.contains(target)
+                                        && state.snapshot.app.as_ref().is_some_and(|a| a.session == Some(target.session)
+                                            && a.workloads.iter().any(|w| w.window == target.window && w.foot_background.is_some())) {
+                                        let key = (target.session, target.window);
+                                        if *opaque { black_foot_windows.insert(key); } else { black_foot_windows.remove(&key); }
+                                        Status::Accepted
+                                    } else { Status::Stale }
                                 }
                                 Command::SetWorkloadObservation { enabled, .. } => {
                                     state.workspace.set_workload_observation(*enabled);
@@ -5553,6 +5573,8 @@ mod tests {
                     presentation_paused: false,
                     player_clock_ms: None,
                     content_frame: Some(eidolon_model::ids::FrameSeq::new(1).unwrap()),
+                    preserve_client_alpha: false,
+                    foot_background: None,
                     content_updates: 1,
                     role: eidolon_render::RenderMode::Windows,
                     canvas: None,

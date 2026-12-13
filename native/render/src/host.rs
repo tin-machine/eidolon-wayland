@@ -80,6 +80,7 @@ impl Target {
         _: &eidolon_model::window::WindowSnapshot,
         _: &[super::compositor::Probe],
         _: Option<&crate::decoration::Composition<'_>>,
+        _: bool,
         _: &[crate::HostReadbackRoi],
     ) -> Result<Vec<crate::HostReadbackPixels>, &'static str> {
         // Unit-test bookkeeping may exercise rejection paths, but must never
@@ -113,6 +114,7 @@ impl Target {
         _: Option<&eidolon_model::window::WindowSnapshot>,
         _: &[super::compositor::Probe],
         _: Option<&crate::decoration::Composition<'_>>,
+        _: bool,
     ) -> Result<(), &'static str> {
         #[cfg(test)]
         if let Some(control) = &self.control {

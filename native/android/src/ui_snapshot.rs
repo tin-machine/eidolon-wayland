@@ -14,6 +14,7 @@ pub(crate) fn project(state: &Snapshot, panel: bool) -> Value {
                 "key": target.key, "role": target.role, "frames": target.frames,
                 "content_frame": target.content_frame, "content_updates": target.content_updates,
                 "presentation_paused": target.presentation_paused,
+                "foot_background": target.foot_background, "preserve_client_alpha": target.preserve_client_alpha,
             });
             if panel {
                 row["content_size"] = json!(target.content_size);
@@ -103,6 +104,8 @@ mod tests {
             presentation_paused: true,
             player_clock_ms: None,
             content_frame: Some(FrameSeq::new(8).unwrap()),
+            preserve_client_alpha: false,
+            foot_background: None,
             content_updates: 3,
             role: RenderMode::Windows,
             canvas: None,

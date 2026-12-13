@@ -18,6 +18,8 @@ use std::{
 
 #[derive(Clone, Default, PartialEq)]
 pub struct SemanticState {
+    pub preserve_client_alpha: bool,
+    pub foot_background: Option<eidolon_model::catalog::FootBackground>,
     pub focused: bool,
     pub busy: bool,
     pub cpu_cores: Option<f64>,

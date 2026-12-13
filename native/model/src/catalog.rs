@@ -55,6 +55,15 @@ impl WaypipeCompression {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FootBackground {
+    Default,
+    Matching,
+    All,
+    Translucent,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
@@ -188,6 +197,9 @@ pub enum Error {
     ExecutableDenied,
     CwdUnavailable,
     InterpreterUnavailable,
+    FootConfigRejected,
+    FootClientFailed,
+    FootPresetUnsupported,
     GuiNotVerified,
     TransferModeMismatch,
     AppNotFound,
@@ -263,6 +275,8 @@ impl Reply {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
     Registered {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foot_background: Option<FootBackground>,
         revision: String,
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,6 +287,15 @@ pub enum Target {
     },
 }
 impl Target {
+    pub fn foot_background(&self) -> Option<FootBackground> {
+        match self {
+            Self::Registered {
+                foot_background, ..
+            } => *foot_background,
+            Self::Temporary { .. } => None,
+        }
+    }
+
     pub fn valid(&self) -> bool {
         match self {
             Self::Registered {
@@ -347,6 +370,8 @@ mod tests {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShelfStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foot_background: Option<FootBackground>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waypipe_compression: Option<WaypipeCompression>,
     pub path: String,

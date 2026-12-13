@@ -463,15 +463,20 @@ impl Target {
         snapshot: Option<&WindowSnapshot>,
         probes: &[Probe],
         decoration: Option<&Composition<'_>>,
+        preserve_client_alpha: bool,
     ) -> Result<(), &'static str> {
         if self.epoch != device.epoch {
             return Err("EGL_CONTEXT_LOST");
         }
         let surface = self.surface.as_mut().ok_or("SURFACE_LOST")?;
         if let Some(snapshot) = snapshot {
-            device
-                .compositor
-                .paint_decorated(surface, snapshot, probes, decoration)?;
+            device.compositor.paint_with_backdrop(
+                surface,
+                snapshot,
+                probes,
+                decoration,
+                preserve_client_alpha,
+            )?;
         } else {
             device
                 .compositor
@@ -488,15 +493,21 @@ impl Target {
         snapshot: &WindowSnapshot,
         probes: &[Probe],
         decoration: Option<&Composition<'_>>,
+        preserve_client_alpha: bool,
         rois: &[HostReadbackRoi],
     ) -> Result<Vec<HostReadbackPixels>, &'static str> {
         if self.epoch != device.epoch {
             return Err("EGL_CONTEXT_LOST");
         }
         let surface = self.surface.as_mut().ok_or("SURFACE_LOST")?;
-        let pixels = device
-            .compositor
-            .paint_decorated_readback(surface, snapshot, probes, decoration, rois)?;
+        let pixels = device.compositor.paint_decorated_readback(
+            surface,
+            snapshot,
+            probes,
+            decoration,
+            preserve_client_alpha,
+            rois,
+        )?;
         self.info.readback = true;
         self.info.max_swap_us = device.compositor.report().max_swap_us;
         Ok(pixels)

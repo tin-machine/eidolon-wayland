@@ -151,7 +151,7 @@ internal class TermuxAppObservation(val session: String, val nonce: String, val 
             val code = remote.optJSONObject("last_terminal")?.takeIf(::matches)?.optString("error")
             val reason = when (code) {
                 "GUI_NOT_VERIFIED" -> "Termux が GUI の起動条件を確認できませんでした。"
-                "TRANSFER_MODE_MISMATCH" -> LauncherMessages.error(code)
+                "TRANSFER_MODE_MISMATCH", "FOOT_CONFIG_REJECTED", "FOOT_CLIENT_FAILED", "FOOT_PRESET_UNSUPPORTED" -> LauncherMessages.error(code)
                 else -> "Termux がこのアプリの起動を受け付けませんでした。"
             }
             return AppObservation.Failed(reason, "Termux · terminal_launch.accepted=false")

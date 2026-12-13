@@ -370,11 +370,23 @@ impl Compositor {
         probes: &[Probe],
         decoration: Option<&Composition<'_>>,
     ) -> Result<(), Error> {
+        self.paint_with_backdrop(surface, snapshot, probes, decoration, false)
+    }
+
+    pub fn paint_with_backdrop(
+        &mut self,
+        surface: &mut EGLSurface,
+        snapshot: &WindowSnapshot,
+        probes: &[Probe],
+        decoration: Option<&Composition<'_>>,
+        preserve_client_alpha: bool,
+    ) -> Result<(), Error> {
         self.paint_decorated_inner(
             surface,
             snapshot,
             probes,
             decoration,
+            preserve_client_alpha,
             #[cfg(feature = "host-acceptance")]
             &[],
         )
@@ -388,12 +400,20 @@ impl Compositor {
         snapshot: &WindowSnapshot,
         probes: &[Probe],
         decoration: Option<&Composition<'_>>,
+        preserve_client_alpha: bool,
         rois: &[crate::host_readback::HostReadbackRoi],
     ) -> Result<PaintResult, Error> {
         if rois.is_empty() {
             return Err("INVALID_ARGUMENT");
         }
-        self.paint_decorated_inner(surface, snapshot, probes, decoration, rois)
+        self.paint_decorated_inner(
+            surface,
+            snapshot,
+            probes,
+            decoration,
+            preserve_client_alpha,
+            rois,
+        )
     }
 
     fn paint_decorated_inner(
@@ -402,6 +422,7 @@ impl Compositor {
         snapshot: &WindowSnapshot,
         probes: &[Probe],
         decoration: Option<&Composition<'_>>,
+        preserve_client_alpha: bool,
         #[cfg(feature = "host-acceptance")] rois: &[crate::host_readback::HostReadbackRoi],
     ) -> Result<PaintResult, Error> {
         let size = surface.get_size().ok_or("SURFACE_LOST")?;
@@ -416,7 +437,11 @@ impl Compositor {
         let (back, front) = if let Some(decoration) = decoration {
             self.prepare_theme(Some(decoration.theme))?;
             (
-                decoration.draws(layout.unwrap(), true)?,
+                if preserve_client_alpha {
+                    vec![]
+                } else {
+                    decoration.draws(layout.unwrap(), true)?
+                },
                 decoration.draws(layout.unwrap(), false)?,
             )
         } else {
@@ -543,9 +568,12 @@ impl Compositor {
         self.report.stage = "clear";
         if decoration.is_none() {
             frame
-                .clear([0., 0., 0., 1.].into(), &[Rectangle::from_size(size)])
+                .clear(
+                    [0., 0., 0., if preserve_client_alpha { 0. } else { 1. }].into(),
+                    &[Rectangle::from_size(size)],
+                )
                 .map_err(|error| record_gpu(&mut self.report, error))?;
-        } else {
+        } else if !preserve_client_alpha {
             // 透明なapp pixelの下にも既存の黒背景を維持し、外周だけを透過する。
             let rect = viewport_rect(
                 &viewport,

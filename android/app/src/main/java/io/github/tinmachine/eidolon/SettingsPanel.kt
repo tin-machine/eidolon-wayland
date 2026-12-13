@@ -203,6 +203,11 @@ internal fun SettingsSection(
                 TextButton(enabled = higher.valid, onClick = { NativeSessionHost.setSummonPreferences(higher) }) { Text("上へ") }
                 TextButton(enabled = lower.valid, onClick = { NativeSessionHost.setSummonPreferences(lower) }) { Text("下へ") }
             }
+            for (choice in NativeSessionHost.footBackdropChoices.value) {
+                Button(onClick = { NativeSessionHost.toggleFootBackdrop(choice) }) {
+                    Text("Termux 枠 ${choice.slot + 1} · " + if (choice.transparent) "黒背景に戻す" else "背景透過に戻す")
+                }
+            }
             for (window in NativeSessionHost.windowChoices.value) {
                 Text("ウィンドウ ${window.window} · 初期枠: ${WindowBudget.position(window.slot)}",color=Color.White)
                 if(window.ambiguous) Text("同じアプリを複数開いているため、配置は今回の接続中に保持します",color=Color.White)

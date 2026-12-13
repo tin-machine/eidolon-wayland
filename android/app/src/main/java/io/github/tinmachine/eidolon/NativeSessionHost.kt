@@ -828,13 +828,13 @@ object NativeSessionHost {
         selected.refusal?.let { reason -> refused(selected, reason); return reason }
         guardAppLaunch(selected.source, selected.state, selected.entry, onShelf) {
             openResolvedLauncherApp(target, ::resolveLauncherApp, selected.key) { current ->
-                dispatchShelfApp(current.source, current.state, current.entry)
+                dispatchShelfApp(current.source, current.state, current.entry, target.footBackground)
             }?.let { refused(selected, it) }
         }
         return null
     }
 
-    private fun dispatchShelfApp(source: LauncherSource, state: LauncherUi, entry: LauncherEntry) {
+    private fun dispatchShelfApp(source: LauncherSource, state: LauncherUi, entry: LauncherEntry, background: FootBackground?) {
         if (source == LauncherSource.EIDOLON) {
             SettingsRoute.entries.firstOrNull { it.id == entry.id }?.let(::openSettings)
             return
@@ -851,7 +851,7 @@ object NativeSessionHost {
             return
         }
         if (source == LauncherSource.TERMUX) productWorker.execute { safely {
-            launchTermuxShelfApp(handle, state, entry.id)
+            launchTermuxShelfApp(handle, state, entry.id, background)
         } }
         else if (state.systemd) launchSystemdApp(state, entry)
         else if (state.runtime != 0L && state.runtime == companionLinux.handle)
@@ -874,19 +874,19 @@ object NativeSessionHost {
     }
 
     private fun launchTermuxShelfApp(
-        primary: Long, state: LauncherUi, id: String, skippedWorkspaces: Set<Int> = emptySet(),
+        primary: Long, state: LauncherUi, id: String, background: FootBackground? = null, skippedWorkspaces: Set<Int> = emptySet(),
     ) {
         if (primary == 0L || primary != handle || !runtimeAdmission.open() || !termuxShelf.accepts(state, id)) return
         val capacity = admitLaunch(snapshot().getJSONObject("runtime"), LauncherSource.TERMUX, skippedWorkspaces) ?: return
         if (!termuxShelf.occupiesApp) {
-            termuxShelf.launch(state, id)
+            termuxShelf.launch(state, id, background)
             return
         }
         val number = capacity.nextWorkspace ?: return
         additionalTermux[number - 2].openApp(
-            primary, state, id, currentSceneEpoch(), xrState.get(), activityVisible.get(),
+            primary, state, id, currentSceneEpoch(), xrState.get(), activityVisible.get(), background,
         ) {
-            launchTermuxShelfApp(primary, state, id, skippedWorkspaces + number)
+            launchTermuxShelfApp(primary, state, id, background, skippedWorkspaces + number)
         }
     }
     internal fun ownsWorkspaceRuntime(runtime: Long): Boolean =
@@ -1045,6 +1045,36 @@ object NativeSessionHost {
     val layoutAvailable = mutableStateOf(false)
     data class WindowChoice(val session: String, val scene: String, val window: String, val slot: Int?, val ambiguous: Boolean=false,
         val desktopRuntime: Long = 0, val target: String? = null, val controlsRevision: Long = -1)
+    internal data class FootBackdropChoice(val runtime: Long, val target: String, val slot: Int, val transparent: Boolean)
+    internal val footBackdropChoices = mutableStateOf<List<FootBackdropChoice>>(emptyList())
+    private var lastFootBackdrops = emptyList<FootBackdropChoice>()
+
+    private fun updateFootBackdrops() {
+        val choices = buildList {
+            for (shelf in listOf(termuxShelf) + additionalTermux) {
+                val runtime = shelf.snapshot ?: continue
+                val targets = runtime.optJSONObject("render")?.optJSONArray("targets") ?: continue
+                for (i in 0 until targets.length()) {
+                    val row = targets.getJSONObject(i)
+                    if (!row.isNull("foot_background"))
+                        add(FootBackdropChoice(shelf.handle, row.getJSONObject("key").toString(),
+                            shelf.slot, row.optBoolean("preserve_client_alpha")))
+                }
+            }
+        }
+        if (choices != lastFootBackdrops) {
+            lastFootBackdrops = choices
+            ui.post { footBackdropChoices.value = choices }
+        }
+    }
+
+    internal fun toggleFootBackdrop(choice: FootBackdropChoice) { productWorker.execute { safely {
+        if (!ownsWorkspaceRuntime(choice.runtime) || choice !in lastFootBackdrops) return@safely
+        NativeBridge.nativeCommand(choice.runtime, JSONObject().put("schema", 1).put("type", "set_foot_backdrop")
+            .put("request_id", requests.incrementAndGet().toString()).put("target", JSONObject(choice.target))
+            .put("opaque", choice.transparent).toString())
+    } } }
+
     val windowChoices = mutableStateOf<List<WindowChoice>>(emptyList())
     private data class TerminalAdding(val session: String, val windows: Set<String>, val request: String,
         val deadline: Long = SystemClock.elapsedRealtime()+8000)
@@ -4466,6 +4496,7 @@ object NativeSessionHost {
             additionalTermux.forEach { if (it.handle != 0L) syncWorkspaceScene(it.handle, it.snapshot) }
             syncWorkspaceScene(termuxRuntime(), termuxShelf.snapshot)
         }
+        updateFootBackdrops()
         refreshCompanionInput()
     }
 

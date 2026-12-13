@@ -374,6 +374,8 @@ pub(crate) mod tests {
                 presentation_paused: false,
                 player_clock_ms: None,
                 content_frame: Some(FrameSeq::new(1).unwrap()),
+                preserve_client_alpha: false,
+                foot_background: None,
                 content_updates: 1,
                 role: eidolon_render::RenderMode::Windows,
                 canvas: None,
@@ -384,6 +386,7 @@ pub(crate) mod tests {
                 gpu: Default::default(),
             });
             launches.push(TerminalLaunch {
+                foot_background: None,
                 terminal_id,
                 request_id: Some(request),
                 accepted: Some(true),
