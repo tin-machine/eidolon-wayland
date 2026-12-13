@@ -19,6 +19,7 @@ Eidolon Wayland aims to operate Linux GUI applications as independently controll
 | Curved Workspace detailed design | [D6 CW00–CW25 index](../features/curved-workspace/README.md), [original detailed design](../curved-workspace/README.md) |
 | Spatial Anchor / SA0 proposal | [D6 SA0 feature index](../features/spatial-anchor/README.md), [original design](../features/spatial-anchor/spatial-anchor-linux-design-20261111.md) |
 | Android IME / Japanese input | [D6 feature index](../features/android-ime/README.md), [IME design](../features/android-ime/android-ime-wayland-plan-20261107.md) |
+| foot 背景透過と Quest 可読性（未登録・計画） | [既存 foot の alpha 伝播、装飾あり / なし、画素検証、HMD 比較と通常表示への復帰](../features/wayland/foot-transparency-plan-20261213.md) |
 | User operations | [Usage](../guides/usage.md) |
 | Quest 3 の Termux ブラウザで YouTube を再生した記録 | [画質・CPU・コマ落ちの比較、子プロセスの終了、音声と HUD の実機確認](../evidence/experiments/eidolon-quest-termux-youtube-20261129.md) |
 | Spatial launcher UI (proposed, manual task index) | [Launcher index](../features/launcher/README.md), [host-aware all-apps / wrist radial / detached panels / drag-out / theme experiment plan](../features/launcher/spatial-launcher-experiment-plan-20261121.md), [wrist input settings and implementation steps](../features/launcher/spatial-launcher-implementation-20261121.md), [UI concept images](../features/launcher/spatial-launcher-ui-samples-20261121.md), [Quest evaluation template](../features/launcher/spatial-launcher-evaluation-20261121.md) |
