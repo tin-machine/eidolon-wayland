@@ -1615,7 +1615,7 @@ def child_command(mode, nonce, *, compression='none'):
         user_config = config_home / 'foot/foot.ini'
         if user_config.is_file() and os.access(user_config, os.R_OK):
             # foot自身に既定フォント → 利用者設定 → 固定の起動設定の順で一度だけ読ませる。
-            command += ['--config=/proc/self/fd/0', '--override=include=' + str(user_config.absolute())]
+            command += ['--config=/dev/null', '--override=include=' + str(user_config.absolute())]
         command += ['--app-id=io.github.tinmachine.eidolon.foot', '--title=Eidolon',
                     '--override=resize-by-cells=no',
                     '--override=tweak.max-shm-pool-size-mb=0']
