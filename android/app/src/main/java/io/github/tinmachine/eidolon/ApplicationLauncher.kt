@@ -508,6 +508,14 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
             TextButton(enabled = !placing, onClick = { menu = !menu }, modifier = Modifier.semantics { contentDescription = entry.label + " の操作" }) { Text("⋯") }
         }
         if (menu) Column {
+            if (source == LauncherSource.TERMUX && entry.id == "terminal") {
+                for (preset in FootBackground.entries) {
+                    TextButton(enabled = app.refusal == null, onClick = {
+                        menu = false
+                        NativeSessionHost.openLauncherApp(LauncherTarget.from(source, state, entry, preset), onShelf = true)
+                    }) { Text(preset.label) }
+                }
+            }
             TextButton(onClick = { NativeSessionHost.toggleLauncherFavorite(favorite); menu = false }) {
                 Text(if (favorite in NativeSessionHost.launcherFavorites) "お気に入りを解除" else "お気に入りに追加")
             }

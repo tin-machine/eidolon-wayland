@@ -155,6 +155,7 @@ pub(crate) async fn run<H: client::Handler>(
             }
             remote.start_app_target(mode.as_str(), session, Some(crate::catalog::Target::Registered {
                 revision: choice.revision, id: choice.id, waypipe_compression: choice.waypipe_compression,
+                foot_background: choice.foot_background,
             })).await?;
         } else {
             remote.start_app(mode.as_str(), session).await?;

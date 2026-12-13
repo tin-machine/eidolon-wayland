@@ -342,3 +342,110 @@ fn real_roi_rows_content_frames_and_owner_are_bound_to_successful_presents() {
     ));
     stop(&foreign);
 }
+
+#[test]
+fn foot_premultiplied_cells_and_black_backdrop_redraw_the_same_frame() {
+    use eidolon_model::{ids::*, window::*};
+    use eidolon_render::{
+        HostReadbackPoll, HostReadbackRequest, HostReadbackRoi, theme_state::SemanticState,
+    };
+    use std::num::NonZeroU64;
+    let renderer = Controller::start().unwrap();
+    let key = TargetKey::from_raw(1, 1, 1, 1).unwrap();
+    renderer.use_windows();
+    assert_eq!(
+        renderer.windows(key.session, &[key.window]),
+        Status::Accepted
+    );
+    let size = LogicalSize::new(64, 64).unwrap();
+    let rect = LogicalRect::new(0, 0, 64, 64).unwrap();
+    let frame = FrameSeq::new(1).unwrap();
+    let mut pixels = renderer.pixel_budget().allocate(64, 64).unwrap();
+    let cells = [[0, 0, 0, 0], [128, 0, 0, 128], [0, 255, 0, 255]];
+    for (i, pixel) in pixels.pixels_mut().chunks_exact_mut(4).enumerate() {
+        pixel.copy_from_slice(&cells[(i % 64 / 16).min(2)]);
+    }
+    let snapshot = WindowSnapshot {
+        session: key.session,
+        window: key.window,
+        frame_seq: frame,
+        geometry: rect,
+        logical_size: size,
+        layers: vec![SurfaceLayer {
+            surface_id: SurfaceId::new(1).unwrap(),
+            content_seq: ContentSeq::new(1).unwrap(),
+            offset_logical: LogicalPoint::default(),
+            clip_logical: rect,
+            transform: BufferTransform::Normal,
+            scale: 1,
+            size_px: BufferSizePx::new(64, 64).unwrap(),
+            pixels: Arc::new(pixels),
+        }],
+    };
+    assert_eq!(
+        renderer.submit(Arc::new(snapshot), vec![]),
+        Status::Accepted
+    );
+    assert_eq!(
+        renderer.attach_window(key, PlatformWindow::default(), 64, 64),
+        Status::Accepted
+    );
+    renderer.set_visible(true);
+    let mut previous = 0;
+    for (i, transparent) in [false, true, false].into_iter().enumerate() {
+        assert_eq!(
+            renderer.set_semantic_state(
+                key.session,
+                key.window,
+                SemanticState {
+                    preserve_client_alpha: transparent,
+                    ..Default::default()
+                }
+            ),
+            Status::Accepted
+        );
+        wait(&renderer, |s| {
+            s.targets.iter().any(|t| {
+                t.key == key
+                    && t.content_frame == Some(frame)
+                    && t.preserve_client_alpha == transparent
+                    && t.frames > previous
+            })
+        });
+        let ticket = renderer
+            .request_host_readback(HostReadbackRequest {
+                target: key,
+                min_content_frame: frame,
+                request_seq: NonZeroU64::new(i as u64 + 1).unwrap(),
+                rois: (0..3)
+                    .map(|n| HostReadbackRoi {
+                        id: n + 1,
+                        x: 4 + n * 16,
+                        y: 8,
+                        width: 1,
+                        height: 1,
+                    })
+                    .collect(),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let HostReadbackPoll::Complete(receipt) =
+                renderer.poll_host_readback(&ticket).unwrap()
+            {
+                assert_eq!(receipt.content_frame, frame);
+                for (sample, mut expected) in receipt.rois.iter().zip(cells) {
+                    if !transparent {
+                        expected[3] = 255;
+                    }
+                    assert_eq!(sample.rgba, expected);
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        previous = renderer.snapshot().targets[0].frames;
+    }
+    stop(&renderer);
+}

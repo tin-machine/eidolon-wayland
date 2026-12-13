@@ -339,9 +339,16 @@ class LauncherCatalog:
     def launch_definition(self, target):
         if not isinstance(target, dict):
             raise CatalogError('CATALOG_INVALID')
+        background = target.get('foot_background')
+        if 'foot_background' in target:
+            if target.get('kind') != 'registered' or not isinstance(background, str) or background not in FOOT_BACKGROUNDS:
+                raise CatalogError('CATALOG_INVALID')
+            target = {k: v for k, v in target.items() if k != 'foot_background'}
         if target.get('kind') == 'registered' and set(target) in (
                 {'kind', 'revision', 'id'}, {'kind', 'revision', 'id', 'waypipe_compression'}):
             app = self.selected_definition(target['revision'], target['id'])
+            if background is not None and app['mode'] != 'terminal':
+                raise CatalogError('CATALOG_INVALID')
         elif target.get('kind') == 'temporary' and set(target) == {'kind', 'definition'}:
             app = catalog_definition(target['definition'])
         else:
@@ -1321,7 +1328,8 @@ def remove_session_files(directory, *, probe_sockets=False):
         if match:
             terminal_application_read(directory, match[1])
             applications.append(match[1])
-    if {entry.name for entry in directory.iterdir()} - {"owner.json", "lease.json", "p", "w", "f", "m", "pulse"} - {'a-' + terminal + '.json' for terminal in applications}:
+    base_config = foot_base_config(directory, create=False) if os.path.lexists(directory / 'foot-base.ini') else None
+    if {entry.name for entry in directory.iterdir()} - {"owner.json", "lease.json", "p", "w", "f", "m", "pulse", "foot-base.ini"} - {'a-' + terminal + '.json' for terminal in applications}:
         raise ValueError("DIRECTORY_NOT_EMPTY")
     sockets = []
     for name in ('p', 'w', 'f', 'm'):
@@ -1345,6 +1353,8 @@ def remove_session_files(directory, *, probe_sockets=False):
     if pulse.exists() or pulse.is_symlink():
         checked(pulse)
         pulse.rmdir()
+    if base_config is not None:
+        base_config.unlink()
     for sock in sockets:
         sock.unlink()
     for terminal in applications:
@@ -1589,6 +1599,21 @@ class Tail:
         return {"bytes": self.total, "truncated": self.total > RING_BYTES, "retained": len(self.data)}
 
 
+def foot_base_config(directory, *, create):
+    # A regular, empty file avoids foot 1.28's read error on /dev/null.
+    path = directory / 'foot-base.ini'
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, flags | (os.O_CREAT if create else 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size != 0):
+            raise ValueError('FOOT_CONFIG_REJECTED')
+    finally:
+        os.close(fd)
+    return path
+
+
 def child_command(mode, nonce, *, compression='none'):
     if compression not in ('none', 'lz4', 'zstd') or compression != 'none' and mode != 'foot':
         raise ValueError("CONTROL_INVALID")
@@ -1608,7 +1633,7 @@ def child_command(mode, nonce, *, compression='none'):
         user_config = config_home / 'foot/foot.ini'
         if user_config.is_file() and os.access(user_config, os.R_OK):
             # foot自身に既定フォント → 利用者設定 → 固定の起動設定の順で一度だけ読ませる。
-            command += ['--config=/dev/null', '--override=include=' + str(user_config.absolute())]
+            command += ['--config=' + str(foot_base_config(directory, create=True)), '--override=include=' + str(user_config.absolute())]
         command += ['--app-id=io.github.tinmachine.eidolon.foot', '--title=Eidolon',
                     '--override=resize-by-cells=no',
                     '--override=tweak.max-shm-pool-size-mb=0']
@@ -1632,8 +1657,24 @@ def shell_command(mode):
     return command
 
 
-def terminal_command(directory, mode, terminal=None, *, application=False):
+FOOT_BACKGROUNDS = {
+    'default': ('0.0', 'default'), 'matching': ('0.0', 'matching'),
+    'all': ('0.0', 'all'), 'translucent': ('0.4', 'default'),
+}
+
+
+def foot_overrides(background):
+    if background is None:
+        return []
+    alpha, mode = FOOT_BACKGROUNDS[background]
+    # foot 1.28 refers to colors-dark.alpha-mode for cells even with the light theme.
+    return [f'--override=colors-{section}.{key}={value}'
+            for section in ('dark', 'light') for key, value in (('alpha', alpha), ('alpha-mode', mode))]
+
+
+def terminal_command(directory, mode, terminal=None, *, application=False, background=None):
     command = [str(TERMUX_PREFIX / 'bin/footclient'), '--server-socket=' + str(directory / 'f'), '--no-wait']
+    command += foot_overrides(background)
     if terminal is None:
         if application: raise ValueError('TERMINAL_INVALID')
         return command + shell_command(mode)
@@ -1659,7 +1700,7 @@ class TerminalStarter:
         self.application = False
         self.pending_applications = set()
 
-    def begin(self, request, terminal=None, definition=None):
+    def begin(self, request, terminal=None, definition=None, background=None):
         if self.deadline is not None:
             raise ValueError('CONTROL_INVALID')
         self.prune_applications()
@@ -1671,6 +1712,8 @@ class TerminalStarter:
         self.request = request
         self.terminal = terminal
         self.application = definition is not None
+        self.background = background
+        self.checking_config = background is not None
         self.deadline = time.monotonic() + 5
 
     def prune_applications(self):
@@ -1706,16 +1749,31 @@ class TerminalStarter:
                 try:
                     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
                         raise ValueError('DEPENDENCY_NOT_READY')
-                    command = terminal_command(self.directory, self.mode, self.terminal, application=True) if self.application else terminal_command(self.directory, self.mode, self.terminal)
-                    self.child = subprocess.Popen(command,
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    if self.checking_config:
+                        command = [str(TERMUX_PREFIX / 'bin/foot'), '--check-config', '--config=' + str(foot_base_config(self.directory, create=True)),
+                                   *foot_overrides(self.background)]
+                    elif self.background is not None:
+                        command = terminal_command(self.directory, self.mode, self.terminal,
+                                                   application=self.application, background=self.background)
+                    else:
+                        command = terminal_command(self.directory, self.mode, self.terminal, application=True) if self.application else terminal_command(self.directory, self.mode, self.terminal)
+                    self.child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         start_new_session=True, close_fds=True, env=tool_environment(self.directory))
                 except (OSError, ValueError):
-                    error = 'PATH_UNAVAILABLE'
+                    error = ('FOOT_CONFIG_REJECTED' if self.checking_config else 'FOOT_CLIENT_FAILED') if self.background is not None else 'PATH_UNAVAILABLE'
         if self.child is not None and waitable(self.child):
             # poll()/wait()より先に、同じgroupを回収してPID再利用を防ぐ。
             status = os.waitid(os.P_PID,self.child.pid,os.WEXITED | os.WNOWAIT)
             success = status.si_code == os.CLD_EXITED and status.si_status == 0
+            if self.checking_config:
+                self.close_child()
+                if success:
+                    self.checking_config = False
+                    return None
+                error = 'FOOT_CONFIG_REJECTED'
+            elif self.background is not None and not success:
+                error = 'FOOT_CLIENT_FAILED'
         elif error is None and time.monotonic() < self.deadline:
             return None
         self.close_child()
@@ -2107,7 +2165,7 @@ def supervise(home, nonce, control_fd, emit, *, lease_seconds=60.0, grace_second
                                         if guis is None:
                                             policy=gui_policy(home);guis=policy.GuiChildren(home,directory,terminal_session,policy.SOURCE_BYTES)
                                         guis.begin(request,terminal,definition)
-                                    else:terminals.begin(request, terminal, definition)
+                                    else:terminals.begin(request, terminal, definition, value['target'].get('foot_background'))
                                     error = None
                                 except CatalogError as failure:
                                     error = str(failure)
@@ -2182,7 +2240,8 @@ def supervise(home, nonce, control_fd, emit, *, lease_seconds=60.0, grace_second
                                 if initial_definition is not None and initial_definition['mode']=='gui':
                                     policy=gui_policy(home);guis=policy.GuiChildren(home,directory,terminal_session,policy.SOURCE_BYTES,allow_initial=True)
                                     guis.begin(None,terminal,initial_definition)
-                                else:terminals.begin(None,terminal,initial_definition)
+                                else:terminals.begin(None, terminal, initial_definition,
+                                                     value['target'].get('foot_background') if initial_definition is not None else None)
                         else:
                             raise ValueError("CONTROL_INVALID")
                     except (KeyError, TypeError, ValueError, OSError, RecursionError) as error:

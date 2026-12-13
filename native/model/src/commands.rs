@@ -398,6 +398,12 @@ pub enum Command {
         request_id: CommandSeq,
         target: crate::surface::TargetKey,
     },
+    SetFootBackdrop {
+        schema: u32,
+        request_id: CommandSeq,
+        target: crate::surface::TargetKey,
+        opaque: bool,
+    },
     SetWorkloadObservation {
         schema: u32,
         request_id: CommandSeq,
@@ -854,6 +860,7 @@ impl Command {
             | Self::SdkBindingEvidence { schema, .. }
             | Self::SceneClosing { schema, .. }
             | Self::ReleaseSdkBinding { schema, .. }
+            | Self::SetFootBackdrop { schema, .. }
             | Self::SetWorkloadObservation { schema, .. }
             | Self::SetTheme { schema, .. }
             | Self::BeginThemeImport { schema, .. }
@@ -1075,6 +1082,7 @@ impl Command {
             | Self::SdkBindingEvidence { request_id, .. }
             | Self::SceneClosing { request_id, .. }
             | Self::ReleaseSdkBinding { request_id, .. }
+            | Self::SetFootBackdrop { request_id, .. }
             | Self::SetWorkloadObservation { request_id, .. }
             | Self::SetTheme { request_id, .. }
             | Self::BeginThemeImport { request_id, .. }

@@ -1,9 +1,16 @@
 package io.github.tinmachine.eidolon
 
+internal enum class FootBackground(val wire: String, val label: String) {
+    Default("default", "既定背景を透明にして開く"),
+    Matching("matching", "同じ背景色も透明にして開く"),
+    All("all", "すべてのセル背景を透明にして開く"),
+    Translucent("translucent", "既定背景を半透明で開く（40% 不透明）"),
+}
+
 /** The selected identity and its last displayed metadata. No runtime or catalog revision is retained. */
 internal class LauncherTarget(
     val ref: AppRef, val source: LauncherSource, val hostLabel: String, val fallback: LauncherEntry,
-    val termuxBinding: String? = null, val catalogPath: String? = null,
+    val termuxBinding: String? = null, val catalogPath: String? = null, val footBackground: FootBackground? = null,
 ) {
     fun matches(entry: LauncherEntry): Boolean =
         (fallback.desktopId == null) == (entry.desktopId == null) &&
@@ -13,10 +20,10 @@ internal class LauncherTarget(
             }
 
     companion object {
-        fun from(source: LauncherSource, state: LauncherUi, entry: LauncherEntry) =
+        fun from(source: LauncherSource, state: LauncherUi, entry: LauncherEntry, background: FootBackground? = null) =
             LauncherTarget(AppRef.forEntry(source, entry), source, hostName(source), entry,
                 if (source == LauncherSource.TERMUX) NativeSessionHost.connectionUi.value.savedToken else null,
-                state.path.takeIf { source == LauncherSource.TERMUX })
+                state.path.takeIf { source == LauncherSource.TERMUX }, background)
     }
 }
 

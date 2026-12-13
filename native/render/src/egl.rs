@@ -173,9 +173,15 @@ impl Device {
         snapshot: &WindowSnapshot,
         probes: &[Probe],
         decoration: Option<&crate::decoration::Composition<'_>>,
+        preserve_client_alpha: bool,
     ) -> Result<u64, &'static str> {
-        self.compositor
-            .paint_decorated(surface, snapshot, probes, decoration)?;
+        self.compositor.paint_with_backdrop(
+            surface,
+            snapshot,
+            probes,
+            decoration,
+            preserve_client_alpha,
+        )?;
         Ok(self.compositor.report().max_swap_us)
     }
     pub fn prepare_theme(

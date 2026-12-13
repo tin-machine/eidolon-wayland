@@ -296,6 +296,10 @@ fn composite_probe(
             pixels.pixels_mut()[(y * 32 + x) * 4..(y * 32 + x + 1) * 4].copy_from_slice(
                 if x < 16 {
                     &[0, 0, 255, 255]
+                } else if x >= 28 {
+                    &[128, 0, 0, 128]
+                } else if x >= 24 {
+                    &[0, 0, 0, 0]
                 } else {
                     &[255, 255, 0, 255]
                 },
@@ -380,6 +384,38 @@ fn composite_probe(
     assert_eq!(report.updates, 0);
     assert_eq!(report.decoration_uploads, 2);
     assert_eq!(report.decoration_presents, 3);
+    for preserve in [true, false] {
+        let background = if preserve { 0 } else { 255 };
+        let checks = [
+            Probe {
+                x: 86,
+                y: 24,
+                rgba: [0, 0, 0, background],
+            },
+            Probe {
+                x: 92,
+                y: 24,
+                rgba: [128, 0, 0, if preserve { 128 } else { 255 }],
+            },
+            Probe {
+                x: 6,
+                y: 6,
+                rgba: [0, 255, 0, 255],
+            },
+            Probe {
+                x: 60,
+                y: 30,
+                rgba: [128, 0, 127, 255],
+            },
+        ];
+        compositor.paint_with_backdrop(
+            surface,
+            &snapshot,
+            &checks,
+            Some(&composition),
+            preserve,
+        )?;
+    }
     // 無効化後の同じapp imageは再uploadせず、通常letterboxと不透明背景へ戻る。
     compositor.paint(
         surface,
@@ -392,5 +428,5 @@ fn composite_probe(
     )?;
     assert_eq!(compositor.report().decoration_texture_bytes, 0);
     assert_eq!(compositor.report().uploads, 2);
-    Ok(report.readback_samples)
+    Ok(compositor.report().readback_samples)
 }

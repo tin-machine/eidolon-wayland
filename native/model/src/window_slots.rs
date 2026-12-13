@@ -237,7 +237,7 @@ impl Board {
         self.allocate(Origin::Unrequested(window), Phase::Bound { window })
             .map(Reserved::New)
     }
-    fn window_owner(&self, window: WindowId) -> Option<Entry> {
+    pub fn window_owner(&self, window: WindowId) -> Option<Entry> {
         self.slots
             .iter()
             .flatten()

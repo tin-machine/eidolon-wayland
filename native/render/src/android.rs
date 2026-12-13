@@ -51,10 +51,11 @@ impl Target {
         snapshot: Option<&WindowSnapshot>,
         probes: &[Probe],
         decoration: Option<&crate::decoration::Composition<'_>>,
+        preserve_client_alpha: bool,
     ) -> Result<(), &'static str> {
         let surface = self.surface.as_mut().ok_or("SURFACE_LOST")?;
         let elapsed = if let Some(snapshot) = snapshot {
-            device.paint(surface, snapshot, probes, decoration)?
+            device.paint(surface, snapshot, probes, decoration, preserve_client_alpha)?
         } else {
             device.pattern(surface, frame, !self.info.readback)?
         };

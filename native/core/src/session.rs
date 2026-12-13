@@ -1490,6 +1490,8 @@ mod tests {
             presentation_paused: false,
             player_clock_ms: None,
             content_frame,
+            preserve_client_alpha: false,
+            foot_background: None,
             content_updates: u64::from(content_frame.is_some()),
             role: eidolon_render::RenderMode::Windows,
             canvas: None,
