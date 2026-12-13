@@ -1397,6 +1397,60 @@ mod tests {
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_helper_rejects_only_the_requested_transparent_client_locally() {
+        let (ssh, mut owner) = fixture("raise RuntimeError('must not execute')", 10.).await;
+        prepared(&mut owner).await;
+        owner.report.foot_background_supported = false;
+        owner.report.tools = Some(Tools {
+            schema: 1,
+            nonce: owner.nonce.clone(),
+            uid: owner.uid,
+            mode: "foot".into(),
+            waypipe: WaypipeTools {
+                version: "0.11.3".into(),
+                features: vec![],
+                unavailable: vec![],
+            },
+            fixture: None,
+            foot: Some(FootTools {
+                version: "1.28.0".into(),
+            }),
+        });
+        let session = SessionId::new(1).unwrap();
+        let target = crate::catalog::Target::Registered {
+            revision: "a".repeat(64),
+            id: "terminal".into(),
+            waypipe_compression: None,
+            foot_background: Some(crate::catalog::FootBackground::Default),
+        };
+        assert_eq!(
+            owner
+                .start_app_target("foot", session, Some(target.clone()))
+                .await,
+            Err("FOOT_PRESET_UNSUPPORTED")
+        );
+        assert!(owner.report.terminal_launches.is_empty());
+        owner.report.phase = "running";
+        owner.report.terminal_count = 1;
+        owner.terminal_session = Some(session);
+        let request = CommandSeq::new(2).unwrap();
+        owner.launch_terminal(request, Some(target)).await.unwrap();
+        let rejected = owner.report.terminal_launches.last().unwrap();
+        assert_eq!(
+            (rejected.request_id, rejected.accepted),
+            (Some(request), Some(false))
+        );
+        assert_eq!(owner.report.terminal_count, 1);
+        assert!(owner.report.terminal_pending.is_none());
+        assert_eq!(
+            owner.report.last_terminal.as_ref().unwrap().error,
+            Some(crate::catalog::Error::FootPresetUnsupported)
+        );
+        owner.request_stop().await.unwrap();
+        assert!(!owner.finish().await.unwrap().cleanup_pending);
+        ssh.close().await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_ssh_catalog_save_uses_revision_and_preserves_other_registrations() {
         use crate::catalog::{Definition, Error, Operation};
         let (ssh, mut owner) = fixture("raise RuntimeError('must not execute')", 10.).await;

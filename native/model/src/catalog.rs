@@ -385,6 +385,9 @@ pub struct ShelfStart {
 
 impl ShelfStart {
     pub fn valid(&self) -> bool {
-        text(&self.path, 1024) && hash(&self.revision) && id(&self.id)
+        text(&self.path, 1024)
+            && hash(&self.revision)
+            && id(&self.id)
+            && (self.foot_background.is_none() || self.id == "terminal")
     }
 }
