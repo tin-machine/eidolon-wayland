@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/python3
 """固定mode/nonceだけを扱い、prepare作成者がleaseと子processを所有する。"""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import concurrent.futures
 import errno
 import hashlib
@@ -1615,7 +1615,7 @@ def child_command(mode, nonce, *, compression='none'):
         user_config = config_home / 'foot/foot.ini'
         if user_config.is_file() and os.access(user_config, os.R_OK):
             # foot自身に既定フォント → 利用者設定 → 固定の起動設定の順で一度だけ読ませる。
-            command += ['--config=/dev/null', '--override=include=' + str(user_config.absolute())]
+            command += ['--config=/proc/self/fd/0', '--override=include=' + str(user_config.absolute())]
         command += ['--app-id=io.github.tinmachine.eidolon.foot', '--title=Eidolon',
                     '--override=resize-by-cells=no',
                     '--override=tweak.max-shm-pool-size-mb=0']
@@ -1732,18 +1732,24 @@ class TerminalStarter:
                     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
                         raise ValueError('DEPENDENCY_NOT_READY')
                     if self.checking_config:
-                        command = [str(TERMUX_PREFIX / 'bin/foot'), '--check-config', '--config=/dev/null',
+                        command = [str(TERMUX_PREFIX / 'bin/foot'), '--check-config', '--config=/proc/self/fd/0',
                                    *foot_overrides(self.background)]
                     elif self.background is not None:
                         command = terminal_command(self.directory, self.mode, self.terminal,
                                                    application=self.application, background=self.background)
                     else:
                         command = terminal_command(self.directory, self.mode, self.terminal, application=True) if self.application else terminal_command(self.directory, self.mode, self.terminal)
-                    self.child = subprocess.Popen(command,
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        start_new_session=True, close_fds=True, env=tool_environment(self.directory))
+                    # foot 1.28 reads a regular config file. Isolate the preset from the user's config.
+                    source = tempfile.TemporaryFile(dir=self.directory) if self.checking_config else nullcontext(subprocess.DEVNULL)
+                    with source as input_file:
+                        if self.checking_config:
+                            input_file.write(b'[main]\n')
+                            input_file.seek(0)
+                        self.child = subprocess.Popen(command, stdin=input_file,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True, env=tool_environment(self.directory))
                 except (OSError, ValueError):
-                    error = 'PATH_UNAVAILABLE'
+                    error = ('FOOT_CONFIG_REJECTED' if self.checking_config else 'FOOT_CLIENT_FAILED') if self.background is not None else 'PATH_UNAVAILABLE'
         if self.child is not None and waitable(self.child):
             # poll()/wait()より先に、同じgroupを回収してPID再利用を防ぐ。
             status = os.waitid(os.P_PID,self.child.pid,os.WEXITED | os.WNOWAIT)
