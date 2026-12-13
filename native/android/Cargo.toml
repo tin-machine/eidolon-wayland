@@ -17,7 +17,10 @@ eidolon-core.workspace = true
 eidolon-render.workspace = true
 eidolon-transport.workspace = true
 serde_json.workspace = true
+wezterm-term = "=0.1.0"
+wezterm-surface = "=0.1.0"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "=0.22.4"
+freetype-rs = { version = "=0.38.0", features = ["bundled"] }
 eidolon-spatial-anchor = { path = "../spatial-anchor" }

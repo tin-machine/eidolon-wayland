@@ -150,7 +150,7 @@ class MainActivity : AppSystemActivity() {
         SpatialLauncher(applicationContext, ::ownsScene, { view, window ->
             mouse.track(view)
             PanelKeyboardBridge(view, window, linuxKeys = true) { event ->
-                ownsScene() && (mouse.key(event) || keyboard.dispatch(event, "spatial-launcher"))
+                ownsScene() && (terminalPanel.key(event) || mouse.key(event) || keyboard.dispatch(event, "spatial-launcher"))
             }
         }, { handExtensions }, nativePanels::wantsResizeHands, nativePanels::sampleResizeHands,
             nativePanels::cancelPhysicalResize, ::openYouTube)
@@ -179,6 +179,10 @@ class MainActivity : AppSystemActivity() {
         val pose = ViewerPanelPlacement.facing(eye.t, center) ?: return
         motionPreview.play(current, systemManager.findSystem<SceneObjectSystem>(), pose, playback)
     }
+
+    private val terminalPanel by lazy { NativeTerminalPanel(applicationContext,
+        { if (ownsScene()) runCatching { scene.getViewerPose() }.getOrNull() else null },
+        { ownsScene() && resumed && observedXr == "FOCUSED" && xrScene === scene }, ::chooseTerminalFont) }
 
     private val outlinePanel by lazy { TerminalOutlinePanel(applicationContext,
         { if (ownsScene()) runCatching { scene.getViewerPose() }.getOrNull() else null },
@@ -290,6 +294,7 @@ class MainActivity : AppSystemActivity() {
         TerminalImeController.activity(this)
         BuildHooks.imeProbeActivity(this)
         BuildHooks.accept(intent,nativePanels,applicationContext,{scene},{recreate()})
+        if (savedInstanceState == null && BuildConfig.DEBUG && intent?.action == "$packageName.NATIVE_TERMINAL") terminalPanel.show()
         if (savedInstanceState == null) outlinePanel.accept(intent)
         if (savedInstanceState == null) receiveSharedVideo(intent)
         else pendingSharedVideo = YouTubeLink.parseShared(savedInstanceState.getString("pending_shared_video"))
@@ -347,7 +352,7 @@ class MainActivity : AppSystemActivity() {
                             ControlPanel(
                                 ::allowTermux, ::openTermux, mouse.enabled.value,
                                 { if (ownsScene()) mouse.toggle() }, ::openYouTube,
-                                launcherControls = { spatialLauncher.Presets() }, openOutline = outlinePanel::show,
+                                launcherControls = { spatialLauncher.Presets() }, openOutline = outlinePanel::show, openNativeTerminal = terminalPanel::show,
                             ) { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) }
                         }
                     }
@@ -364,7 +369,7 @@ class MainActivity : AppSystemActivity() {
                 if(ownsScene()) obj.display?.presentation?.window?.let { window ->
                     bindGrip(R.id.phase0_panel, obj)
                     mouse.track(view)
-                    keyboardPanels.add(PanelKeyboardBridge(view,window, linuxKeys = true) {event -> ownsScene() && (mouse.key(event) || keyboard.dispatch(event,"control"))})
+                    keyboardPanels.add(PanelKeyboardBridge(view,window, linuxKeys = true) {event -> ownsScene() && (terminalPanel.key(event) || mouse.key(event) || keyboard.dispatch(event,"control"))})
                 }
             } },
         ),
@@ -426,11 +431,11 @@ class MainActivity : AppSystemActivity() {
                 if(ownsScene()) obj.display?.presentation?.window?.let { window ->
                     bindGrip(R.id.terminal_launcher_panel, obj)
                     mouse.track(view)
-                    keyboardPanels.add(PanelKeyboardBridge(view,window, linuxKeys = true) {event -> ownsScene() && (mouse.key(event) || keyboard.dispatch(event,"launcher"))})
+                    keyboardPanels.add(PanelKeyboardBridge(view,window, linuxKeys = true) {event -> ownsScene() && (terminalPanel.key(event) || mouse.key(event) || keyboard.dispatch(event,"launcher"))})
                 }
             } },
         ),
-    ) + outlinePanel.registrations + videoPanel.registration + hud.registration + spatialLauncher.registrations + nativePanels.registration +
+    ) + terminalPanel.registration + outlinePanel.registrations + videoPanel.registration + hud.registration + spatialLauncher.registrations + nativePanels.registration +
         nativePanels.decorationRegistration + nativePanels.candidateRegistration + TerminalImeController.registrations() + BuildHooks.additionalPanels()
 
     override fun onNewIntent(intent: Intent) {
@@ -438,8 +443,21 @@ class MainActivity : AppSystemActivity() {
         TerminalImeController.activity(this)
         BuildHooks.imeProbeActivity(this)
         BuildHooks.accept(intent,nativePanels,applicationContext,{scene},{recreate()})
+        if (BuildConfig.DEBUG && intent?.action == "$packageName.NATIVE_TERMINAL") terminalPanel.show()
         outlinePanel.accept(intent)
         receiveSharedVideo(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun chooseTerminalFont(slot: Int) {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }, if (slot == 4) 4202 else 4203)
+        } catch (_: android.content.ActivityNotFoundException) {
+            android.widget.Toast.makeText(this, "ファイル選択を開けませんでした", android.widget.Toast.LENGTH_SHORT).show()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -466,6 +484,10 @@ class MainActivity : AppSystemActivity() {
     @Deprecated("Activity result bridge required by Spatial activity")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode in 4202..4203) {
+            if (resultCode == RESULT_OK) data?.data?.let { terminalPanel.importFont(requestCode - 4198, it) }
+            return
+        }
         if (requestCode != THEME_PICKER) return
         val token = themePickerToken ?: return
         themePickerToken = null
@@ -513,6 +535,7 @@ class MainActivity : AppSystemActivity() {
         motionPreview.cancel()
         windowTransition.cancel()
         videoPanel.cancelMove()
+        terminalPanel.setActive(false)
         outlinePanel.setVisible(false)
         fixedPanelGrips.values.forEach { it.grip.cancel() }
         deviceMetrics.stop()
@@ -534,7 +557,7 @@ class MainActivity : AppSystemActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.repeatCount == 0) InputDebugLog.record { "keyboard action=${event.action}" }
-        return (ownsScene() && (mouse.key(event) || keyboard.dispatch(event))) || super.dispatchKeyEvent(event)
+        return (ownsScene() && (terminalPanel.key(event) || mouse.key(event) || keyboard.dispatch(event))) || super.dispatchKeyEvent(event)
     }
 
     override fun onPointerCaptureChanged(hasCapture: Boolean) {
@@ -605,6 +628,7 @@ class MainActivity : AppSystemActivity() {
 
     private fun refreshMouseScene() {
         val focused = ownsScene() && resumed && observedXr == "FOCUSED"
+        terminalPanel.setActive(focused)
         outlinePanel.setVisible(focused)
         if (focused && !staticPanelsFaced) {
             val eye = runCatching { scene.getViewerPose().t }.getOrNull()
@@ -639,6 +663,7 @@ class MainActivity : AppSystemActivity() {
         staticPanelsFaced = false
         mousepadAnchor.close()
         hud.close()
+        terminalPanel.close()
         outlinePanel.close()
         videoPanel.close()
         spatialLauncher.close()

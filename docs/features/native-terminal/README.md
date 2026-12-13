@@ -1,7 +1,7 @@
 # Eidolon 専用ターミナル — 内側輪郭 PoC と本格実装計画
 
 - 作成日: 2026-12-13 JST
-- 状態: **描画 PoC は開発版で実装。専用ターミナル本体は設計提案。**
+- 状態: **描画 PoC と専用端末の最初の Termux シェルを実装。** [設定と操作](termux-shell.md)。日本語 IME・Sixel・リモート Linux は後続の範囲。
 - 調査基準: [main `1f2782f4581a596a25e42d5866512ce26c430482`](https://github.com/tin-machine/eidolon-wayland/commit/1f2782f4581a596a25e42d5866512ce26c430482)
 - この計画は既存の Phase 0–6 / Linux Desktop v3 の task ID、契約、受入結果を変更しない。以下の二つのフェーズは本機能内の作業区分である。
 

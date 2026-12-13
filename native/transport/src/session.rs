@@ -181,6 +181,7 @@ struct PendingApp {
 }
 struct Shared {
     ime_endpoint: Option<crate::input_method::Endpoint>,
+    pty_endpoint: Option<crate::pty::Endpoint>,
     report: Snapshot,
     connect: Option<PendingConnect>,
     credential: Option<PrivateKey>,
@@ -404,6 +405,7 @@ impl Controller {
         let signals = Arc::new(Signals {
             shared: Mutex::new(Shared {
                 ime_endpoint: None,
+                pty_endpoint: None,
                 report: Snapshot {
                     workers: 1,
                     journal_ready: root.is_none(),
@@ -790,6 +792,7 @@ impl Controller {
         s.busy = true;
         s.active_connect_request = Some(request);
         s.ime_endpoint = None;
+        s.pty_endpoint = None;
         s.report = Snapshot {
             state: State::Connecting,
             session: None,
@@ -998,6 +1001,17 @@ impl Controller {
         s.report.state = State::Disconnecting;
         self.signals.notify.notify_one();
         Status::Accepted
+    }
+    pub fn termux_pty_endpoint(&self) -> Option<crate::pty::Endpoint> {
+        let s = self
+            .signals
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        s.pty_endpoint
+            .as_ref()
+            .filter(|_| s.report.authenticated_termux)
+            .cloned()
     }
     pub fn termux_ime_endpoint(&self) -> Option<crate::input_method::Endpoint> {
         let s = self
@@ -2500,9 +2514,13 @@ async fn connection(
     }
 
     let (ime_endpoint, mut ime_requests) = crate::input_method::Endpoint::channel(&connect.cancel);
+    let (pty_endpoint, mut pty_requests) = crate::pty::Endpoint::channel(&connect.cancel);
     let ime_enabled = connect.profile.helper_supported;
     if ime_enabled {
-        signals.update(|s| s.ime_endpoint = Some(ime_endpoint.clone()));
+        signals.update(|s| {
+            s.ime_endpoint = Some(ime_endpoint.clone());
+            s.pty_endpoint = Some(pty_endpoint);
+        });
     }
     loop {
         if connect.cancel.is_cancelled() {
@@ -3035,7 +3053,13 @@ async fn connection(
                         crate::input_method::start(&client, request).await;
                     }
                 };
-                tokio::select! { value = forward_app => value, _ = refresh => unreachable!(), _ = ime, if ime_enabled => unreachable!() }
+                let pty = async {
+                    while let Some(request) = pty_requests.recv().await {
+                        crate::pty::start(&client, request).await;
+                    }
+                };
+                tokio::select! { value = forward_app => value, _ = refresh => unreachable!(),
+                _ = ime, if ime_enabled => unreachable!(), _ = pty, if ime_enabled => unreachable!() }
             };
             signals.update(|s| {
                 s.forward_busy = false;
@@ -3084,6 +3108,9 @@ async fn connection(
         } else {
             tokio::select! { biased;
                 _=connect.cancel.cancelled()=>return Err("CANCELLED"),
+                request = pty_requests.recv(), if ime_enabled => {
+                    if let Some(request) = request { crate::pty::start(&client, request).await; }
+                }
                 request = ime_requests.recv(), if ime_enabled => {
                     if let Some(request) = request { crate::input_method::start(&client, request).await; }
                 }

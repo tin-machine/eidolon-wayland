@@ -631,6 +631,23 @@ object NativeSessionHost {
         ui.post { launcherPlacementMessage.value = message }
         return null
     }
+    internal fun openPty(grid: TerminalGrid, ready: (Long) -> Unit) {
+        productWorker.execute {
+            val sourceHandles = listOf(handle, termuxRuntime()) + additionalTermux.map { it.handle }
+            val id = if (runtimeAdmission.open()) sourceHandles.distinct().filter { it > 0 }.firstNotNullOfOrNull {
+                NativeBridge.nativePtyOpen(it, grid.cols, grid.rows, grid.width, grid.height).takeIf { shell -> shell > 0 }
+            } else null
+            ui.post { ready(id ?: 0L) }
+        }
+    }
+    internal fun claimTerminalKeys(): Long = inputIntents.serial {
+        resetInputLocked()
+        inputIntents.get()
+    }
+    internal fun ownsTerminalKeys(epoch: Long): Boolean = inputIntents.serial {
+        epoch == inputIntents.get() && activityVisible.get() && xrState.get() == "FOCUSED" &&
+            runtimeAdmission.open() && !editing.get() && panelTextInputs.isEmpty() && !debugSdkLease.blocksProduct()
+    }
     internal fun termuxRuntime(): Long = termuxShelf.handle.takeUnless { it == handle } ?: 0L
     internal fun otherWorkspaceRuntimes() = (linuxSessions.map { it.handle } +
         additionalTermux.map { it.handle } + termuxRuntime()).filter { it > 0 }
