@@ -301,8 +301,11 @@ impl Target {
             Self::Registered {
                 revision,
                 id: app_id,
+                foot_background,
                 ..
-            } => hash(revision) && id(app_id),
+            } => {
+                hash(revision) && id(app_id) && (foot_background.is_none() || app_id == "terminal")
+            }
             Self::Temporary { definition } => {
                 definition.valid()
                     && (definition.mode == Mode::Terminal || definition.execution_profile.is_some())
