@@ -35,8 +35,13 @@ void main() {
     if (mode==0 || width==0.) f=a;
     else if (mode==2) f=max(f,m.a*a);
     if (a<=0.) { pixel=vec4(0.); return; }
-    vec3 fill=linear(mix(fg,foreground.rgb,foreground.a));
+    vec3 textColor = foreground.a>0. ? foreground.rgb : fg;
+    if (f>=a || (outline.a>0. && all(equal(outline.rgb,textColor)))) {
+        pixel=vec4(textColor*a,a);
+        return;
+    }
+    vec3 fill=linear(textColor);
     vec3 edge=vec3(dot(fill,vec3(.2126,.7152,.0722))>.3 ? 0. : 1.);
     edge=mix(edge,linear(outline.rgb),outline.a);
-    pixel=vec4(a*srgb((fill*f+edge*(a-f))/a),a);
+    pixel=vec4(a*srgb(fill+(edge-fill)*((a-f)/a)),a);
 }

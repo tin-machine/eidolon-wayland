@@ -3,7 +3,7 @@
 [計画入口](README.md) / [フェーズ1の PoC](inner-outline-poc-plan-20261213.md) / [評価記録テンプレート](poc-evaluation-template.md)
 
 - 作成日: 2026-12-13 JST
-- 状態: **未登録の設計提案。本格実装・Android 組込み・Quest 受入は未実施。**
+- 状態: **専用ターミナル本体の設計提案。** 固定入力の core probe は Android arm64 でビルドし、Quest 3 で VT 文字と Sixel のセル付着を確認した。SSH PTY を接続する製品実装と装着受入は今後の範囲。
 
 > 設計提案。Eidolon の調査基準は `1f2782f4581a596a25e42d5866512ce26c430482`、外部 terminal core の調査基準は WezTerm `520c8a7daa3a112b63eb8ddf4f32c747c6f23167`。依存の採用、Android ビルド、実機動作、装着した状態での受入はこの文書によって完了とはならない。以下の型名・配置は責務を説明する仮名であり、実装者は現行コードに合わせて変更できる。
 

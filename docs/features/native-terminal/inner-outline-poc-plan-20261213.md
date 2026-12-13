@@ -3,7 +3,7 @@
 [計画入口と最終形](README.md) / [フェーズ2の詳細設計](native-terminal-detailed-design-20261213.md) / [評価記録テンプレート](poc-evaluation-template.md)
 
 - 作成日: 2026-12-13 JST
-- 状態: **未実装・未測定の計画**。軽量な候補についての記述は仮説であり、Quest の測定結果ではない。
+- 状態: **固定 fixture の描画 PoC を実装**。[実機での操作と計測方法](quest-outline-poc.md)。以下の候補順位は試験前の仮説。
 - 調査基準: [main `1f2782f4581a596a25e42d5866512ce26c430482`](https://github.com/tin-machine/eidolon-wayland/commit/1f2782f4581a596a25e42d5866512ce26c430482)。最新 main との差分を実装開始時に確認する。
 
 ## この PoC で決めること

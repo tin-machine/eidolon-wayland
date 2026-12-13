@@ -24,6 +24,7 @@ internal class OutlineRenderer(private val assets: AssetManager) : AutoCloseable
     private var display = EGL.EGL_NO_DISPLAY
     private var context = EGL.EGL_NO_CONTEXT
     private var window = EGL.EGL_NO_SURFACE
+    private lateinit var gpuTimer: OutlineGpuTimer
     private var program = 0
     private val textures = IntArray(3)
     private val buffers = IntArray(2)
@@ -32,6 +33,7 @@ internal class OutlineRenderer(private val assets: AssetManager) : AutoCloseable
     private var chars = ""
     private var extent = 0
     private var period = 0f
+    private var readbackBuffer: ByteBuffer? = null
     private var textVertices = 0
     private var barVertices = 0
     private var last: OutlineSample? = null
@@ -96,6 +98,7 @@ internal class OutlineRenderer(private val assets: AssetManager) : AutoCloseable
         GL.glUniform2f(uniform("viewport"),w.toFloat(),h.toFloat())
         GL.glEnable(GL.GL_BLEND)
         GL.glBlendFunc(GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+        gpuTimer = OutlineGpuTimer()
         check(GL.glGetError()==GL.GL_NO_ERROR)
         Log.i(TAG,"ready size=${w}x$h atlasBytes=${textures.size*16*56*extent*4} coldMs=${(SystemClock.elapsedRealtimeNanos()-started)/1000000}")
     }
@@ -174,7 +177,10 @@ internal class OutlineRenderer(private val assets: AssetManager) : AutoCloseable
         GL.glUniform1f(uniform("offsetY"), if (s.scroll) (scrollTimeMs*.055f % period) else 0f)
         GL.glEnable(GL.GL_SCISSOR_TEST)
         GL.glScissor(0,(h*.15f).toInt(),w,(h*.83f).toInt())
+        val measure = s.scroll && !readback
+        if (measure) gpuTimer.begin(s)
         drawBatch(0,textVertices)
+        if (measure) gpuTimer.end()
         GL.glDisable(GL.GL_SCISSOR_TEST)
         GL.glUniform1f(uniform("offsetY"),0f); GL.glUniform1i(uniform("mode"),0)
         color("foreground", null)
@@ -185,19 +191,24 @@ internal class OutlineRenderer(private val assets: AssetManager) : AutoCloseable
     private fun measurePixels(s: OutlineSample) {
         val start = (h*.16f).toInt()
         val size = w*((h*.98f).toInt()-start)
-        val pixels = ByteBuffer.allocateDirect(size*4)
+        val pixels = readbackBuffer ?: ByteBuffer.allocateDirect(size*4).also { readbackBuffer=it }
+        pixels.clear()
         GL.glReadPixels(0,start,w,size/w,GL.GL_RGBA,GL.GL_UNSIGNED_BYTE,pixels)
         check(GL.glGetError()==GL.GL_NO_ERROR)
-        val alpha = CRC32(); val rgb = CRC32()
+        val alphaChannel = ByteArray(size)
+        val colorChannels = ByteArray(size*3)
         var ink=0; var aa=0; var emptyColor=0; var marginInk=0
         repeat(size) { i ->
             val r=pixels.get().toInt() and 255; val g=pixels.get().toInt() and 255
             val b=pixels.get().toInt() and 255; val a=pixels.get().toInt() and 255
-            alpha.update(a); rgb.update(r); rgb.update(g); rgb.update(b)
+            alphaChannel[i]=a.toByte()
+            colorChannels[3*i]=r.toByte(); colorChannels[3*i+1]=g.toByte(); colorChannels[3*i+2]=b.toByte()
             if (a>0) ink++ else if (r+g+b>0) emptyColor++
             if (a in 1..254) aa++
             if (i%w < w/100 && a!=0) marginInk++
         }
+        val alpha=CRC32().apply { update(alphaChannel) }
+        val rgb=CRC32().apply { update(colorChannels) }
         Log.i(TAG,"pixels backend=${s.backend} mode=${s.mode} alpha=${alpha.value} rgb=${rgb.value} ink=$ink aa=$aa emptyColor=$emptyColor marginInk=$marginInk")
     }
     override fun close() {

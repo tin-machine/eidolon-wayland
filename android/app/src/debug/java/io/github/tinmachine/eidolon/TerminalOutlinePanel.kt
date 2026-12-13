@@ -26,6 +26,7 @@ internal class TerminalOutlinePanel(
     private val ui = Handler(Looper.getMainLooper())
     private class Window(val entity: Entity) {
         var output: Output? = null
+        var verification: OutlineSample? = null
         var grip: PanelGrip? = null
         var obj: SceneObject? = null
         val inputs = mutableListOf<Long>()
@@ -45,6 +46,7 @@ internal class TerminalOutlinePanel(
                 w.output = Output(context,surface)
             }
             w.output?.update(sample,visible)
+            w.verification?.let { w.output?.verify(it); w.verification=null }
         } },
         settingsCreator = { MediaPanelSettings(shape=QuadShapeOptions(width=1.30f,height=.80f),
             display=PixelDisplayOptions(width=1024,height=640), style=ClientAlphaPanelStyle) },
@@ -58,9 +60,9 @@ internal class TerminalOutlinePanel(
             w.inputs.add(obj.addInputListener(grip))
             w.inputs.add(obj.addInputListener(object : InputListener {
                 override fun onInput(receiver: SceneObject, hitInfo: HitInfo, sourceOfInput: Entity,
-                                     changed: Int, state: Int, downTime: Long): Boolean {
+                                     changed: Int, buttonState: Int, downTime: Long): Boolean {
                     val trigger=ButtonBits.ButtonTriggerL or ButtonBits.ButtonTriggerR
-                    if (changed and state and trigger==0 || hitInfo.entity?.id!=entity.id || !focused()) return false
+                    if (changed and buttonState and trigger==0 || hitInfo.entity?.id!=entity.id || !focused()) return false
                     val uv=hitInfo.textureCoordinate
                     ui.post { if (windows[entity.id]===w && focused()) touch(uv.x,uv.y) }
                     return true
@@ -98,7 +100,7 @@ internal class TerminalOutlinePanel(
     private fun refresh() {
         val op=pending ?: return
         if (op=="close") { close(); return }
-        if (!focused()) return
+        if (!visible || !focused()) return
         val eye=viewer() ?: return
         while (windows.size>targetCount) remove(windows.values.last())
         while (windows.size<targetCount) {
@@ -112,14 +114,8 @@ internal class TerminalOutlinePanel(
         for (w in windows.values) {
             w.output?.update(sample,visible)
             if (op=="verify") {
-                // Surface delivery can follow an intent-created entity by several frames.
-                fun verify(attempt: Int) {
-                    if (windows[w.entity.id]!==w) return
-                    val out=w.output
-                    if (out!=null) out.verify(sample)
-                    else if (attempt<50) ui.postDelayed({verify(attempt+1)},100)
-                }
-                verify(0)
+                val output=w.output
+                if (output==null) w.verification=sample else output.verify(sample)
             }
         }
         Log.i(OutlineRenderer.TAG,"applied windows=${windows.size} ${sample}")
@@ -185,6 +181,7 @@ internal class TerminalOutlinePanel(
         private var ready=false
         private var state=OutlineSample()
         private var running=false
+        private var pendingVerification: OutlineSample? = null
         private var start=0L
         private var frames=0
         private val timings=LongArray(120)
@@ -204,6 +201,7 @@ internal class TerminalOutlinePanel(
                         frames=0
                     }
                     start=now
+                    verifyIfReady()
                     if (state.scroll) worker.postDelayed(this,16)
                 } catch (e: RuntimeException) { ready=false; Log.e(OutlineRenderer.TAG,"draw failed",e) }
             }
@@ -219,14 +217,20 @@ internal class TerminalOutlinePanel(
             if (active) draw.run()
         } }
         fun verify(s: OutlineSample) { worker.post {
-            if (ready && running) {
-                try {
-                    for (backend in OutlineBackend.entries) for (mode in 0..2)
-                        renderer.frame(s.copy(mode=mode,backend=backend,scroll=false),0,true)
-                    renderer.frame(state,timeMs,false)
-                } catch (e: RuntimeException) { Log.e(OutlineRenderer.TAG,"verification failed",e) }
-            }
+            pendingVerification=s
+            verifyIfReady()
         } }
+        private fun verifyIfReady() {
+            val s=pendingVerification ?: return
+            if (!ready || !running) return
+            pendingVerification=null
+            try {
+                for (backend in OutlineBackend.entries) for (mode in 0..2)
+                    renderer.frame(s.copy(mode=mode,backend=backend,scroll=false),0,true)
+                renderer.frame(state,timeMs,false)
+                Log.i(OutlineRenderer.TAG,"verification complete")
+            } catch (e: RuntimeException) { Log.e(OutlineRenderer.TAG,"verification failed",e) }
+        }
         fun close() { worker.post {
             ready=false; worker.removeCallbacks(draw); renderer.close(); thread.quitSafely()
         } }
