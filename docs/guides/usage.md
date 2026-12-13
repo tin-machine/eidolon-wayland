@@ -119,6 +119,35 @@ GUI workerとownerも同じ配布物に含め、主helperが固定SHAを照合�
 固定Freedoom GUIは別途engine/asset/runtimeの照合と明示登録が必要で、この初回手順だけではゲームを起動しない。
 bootstrapはSSH/serviceの設定用であり、通常更新では再実行せず、接続を閉じて上の3fileを更新する。
 
+### Termux の foot で Utatane と Nerd Fonts を使う
+
+Eidolon のターミナルで英数字・日本語を Utatane、アイコンを Symbols Nerd Font Mono で表示する例。上の手順でフォント設定に対応した APK と Termux helper を導入し、以下は Quest の Termux で行う。
+
+1. [Utatane v1.2.1](https://github.com/nv-h/Utatane/releases/tag/Utatane_v1.2.1) の `Utatane_v1.2.1.7z` と [Nerd Fonts v3.5.1](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1) の `NerdFontsSymbolsOnly.zip` を同じ作業ディレクトリに展開する。そこから次を実行する。
+
+   ```sh
+   fonts="${XDG_DATA_HOME:-$HOME/.local/share}/fonts"
+   install -Dm644 Utatane_v1.2.1/Utatane-Regular.ttf "$fonts/Utatane/Utatane-Regular.ttf"
+   install -Dm644 Utatane_v1.2.1/Utatane-Bold.ttf "$fonts/Utatane/Utatane-Bold.ttf"
+   install -Dm644 SymbolsNerdFontMono-Regular.ttf "$fonts/NerdFontsSymbolsOnly/SymbolsNerdFontMono-Regular.ttf"
+   fc-cache -f "$fonts"
+   ```
+
+2. `~/.config/foot/foot.ini` の `[main]` に次の `font=` を設定する。初回は `mkdir -p ~/.config/foot` で親ディレクトリを作る。`XDG_CONFIG_HOME` を設定している場合は `$XDG_CONFIG_HOME/foot/foot.ini` を編集する。既に色やキー設定があれば、同じファイルのフォント指定だけを編集する。
+
+   ```ini
+   [main]
+   font=Utatane:size=14, Symbols Nerd Font Mono:size=14
+   ```
+
+   先頭が本文用で、そこにない字形を後続のフォントから探す。太字には Utatane Bold が選ばれる。アイコンだけ大きくしたい場合は2番目の `size=14` を調整する。Eidolon で本文の `font=` を省略したときは従来の DejaVu Sans Mono 14 pt を使う。
+
+3. `foot --check-config` で設定を検査する。作業を保存して Eidolon で「このQuestのTermux」の接続を閉じ、再接続して「ターミナル」を開く。新しい foot サーバーが設定を読む。次の例で日本語、太字、歯車・フォルダー・GitHub の各アイコンを見比べられる。
+
+   ```sh
+   printf 'ABC 123  日本語 あいう\n\033[1m太字 Bold\033[0m  \uf013 \uf07b \uf09b\n'
+   ```
+
 ### Termux の音声と CAVA
 
 上の同一ビルドの Termux helper と SSH サービスを準備した後、Termux で一度実行する。

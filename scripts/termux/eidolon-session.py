@@ -1603,8 +1603,13 @@ def child_command(mode, nonce, *, compression='none'):
     if mode == 'pattern':
         command += [str(TERMUX_HOME / '.local/lib/eidolon/eidolon-shm-fixture'), '--pattern']
     else:
-        command += [str(TERMUX_PREFIX / 'bin/foot'), '--app-id=io.github.tinmachine.eidolon.foot',
-                    '--title=Eidolon', '--font=DejaVu Sans Mono:size=14',
+        command += [str(TERMUX_PREFIX / 'bin/foot'), '--font=DejaVu Sans Mono:size=14']
+        config_home = Path(os.environ.get('XDG_CONFIG_HOME') or TERMUX_HOME / '.config')
+        user_config = config_home / 'foot/foot.ini'
+        if user_config.is_file() and os.access(user_config, os.R_OK):
+            # foot自身に既定フォント → 利用者設定 → 固定の起動設定の順で一度だけ読ませる。
+            command += ['--config=/dev/null', '--override=include=' + str(user_config.absolute())]
+        command += ['--app-id=io.github.tinmachine.eidolon.foot', '--title=Eidolon',
                     '--override=resize-by-cells=no',
                     '--override=tweak.max-shm-pool-size-mb=0']
         command += ['--server=' + str(directory / 'f')]

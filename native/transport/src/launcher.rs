@@ -16,6 +16,8 @@ const PYTHON: &str = "/data/data/com.termux/files/usr/bin/python3";
 const SCRIPT_PATH: &str = "/data/data/com.termux/files/home/.local/lib/eidolon/eidolon-session.py";
 const SCRIPT: &[u8] = include_bytes!("../../../scripts/termux/eidolon-session.py");
 const LINE_BYTES: usize = 16384;
+const PRE_USER_FONT_SCRIPT: &str =
+    "3ee3bb20440f41b3eb5fb62c55d8e9643373d11f51caf941bd660b21a0996322";
 const PRE_APP_COMPRESSION_SCRIPT: &str =
     "fcf925114a39df528df96c6348dbf6d2b30419d3ab4d31676b0393225c064a6b";
 const PRE_GUI_LEASE_SCRIPT: &str =
@@ -55,7 +57,7 @@ pub(crate) async fn shelf<H: russh::client::Handler>(
     }
     let encoded: String = path.bytes().map(|b| format!("{b:02x}")).collect();
     let command = format!(
-        "exec {PYTHON} -I -B -c '{}' {encoded} {},{PRE_APP_COMPRESSION_SCRIPT},{PRE_GUI_LEASE_SCRIPT} {} '{}'",
+        "exec {PYTHON} -I -B -c '{}' {encoded} {},{PRE_USER_FONT_SCRIPT},{PRE_APP_COMPRESSION_SCRIPT},{PRE_GUI_LEASE_SCRIPT} {} '{}'",
         SOURCE.replace(char::from(39), "'\\''"),
         script_hash(),
         u8::from(diagnostics),
@@ -907,6 +909,7 @@ impl Launcher {
                     || value.socket != self.expected_socket
                     || (value.gui_lease_v1
                         && value.launcher_sha256 != script_hash()
+                        && value.launcher_sha256 != PRE_USER_FONT_SCRIPT
                         && value.launcher_sha256 != PRE_APP_COMPRESSION_SCRIPT)
                     || (!value.gui_lease_v1 && value.launcher_sha256 != PRE_GUI_LEASE_SCRIPT)
                 {

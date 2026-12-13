@@ -209,6 +209,28 @@ class ApplicationLaunchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             launcher.child_command('foot', self.nonce, compression='unsupported')
 
+    def test_foot_user_config_layers_over_font_default_before_fixed_options(self):
+        self.prepare()
+        default_font = '--font=DejaVu Sans Mono:size=14'
+        with patch.object(launcher, 'TERMUX_HOME', self.home), patch.dict(os.environ, XDG_CONFIG_HOME=''):
+            args = launcher.child_command('foot', self.nonce)
+            self.assertIn(default_font, args)
+            self.assertNotIn('--config=/dev/null', args)
+            for config_home in (self.home / '.config', self.home / 'custom settings'):
+                config = config_home / 'foot/foot.ini'
+                config.parent.mkdir(parents=True)
+                config.write_text('[main]\ninclude=~/theme.ini\n')
+                if config_home != self.home / '.config':
+                    os.environ['XDG_CONFIG_HOME'] = str(config_home)
+                for mode in ('foot', 'foot_fixture'):
+                    args = launcher.child_command(mode, self.nonce)
+                    include = '--override=include=' + str(config)
+                    self.assertIn('--config=/dev/null', args)
+                    self.assertEqual(args.count(include), 1)
+                    self.assertLess(args.index(default_font), args.index(include))
+                    self.assertLess(args.index(include), args.index('--override=resize-by-cells=no'))
+                    self.assertLess(args.index(include), args.index('--override=tweak.max-shm-pool-size-mb=0'))
+
     def test_footclient_spawn_failure_is_nonfatal_and_reclaims_definition(self):
         results = self.supervise(spawn_fails=True)
         self.assertFalse(results[-1]['success'])
