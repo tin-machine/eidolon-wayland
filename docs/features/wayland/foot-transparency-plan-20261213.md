@@ -1,7 +1,9 @@
 # foot の背景透過と Quest 3 での可読性確認計画
 
+[実装版の開き方・黒背景への復帰・Quest 3 の検証記録](../../evidence/experiments/foot-transparency-quest-20261213.md)
+
 - 作成日: 2026-12-13 JST
-- 状態: **実装・評価の計画。透過機能の実装、Android/Quest 検証、HMD 可読性評価は未実施。**
+- 計画作成時点の状態: **実装・評価の計画。** その後の実装と検証結果は上記の実機記録に記載する。
 - 調査基準: [main `f88c1b31257c6d9d51343e4ab4c28fdc22c5613d`](https://github.com/tin-machine/eidolon-wayland/commit/f88c1b31257c6d9d51343e4ab4c28fdc22c5613d)
 - 文書登録: 未登録の提案。[文書入口](../../overview/README.md)から手動で参照する。既存 Phase、task ID、受入結果は変更しない。
 
