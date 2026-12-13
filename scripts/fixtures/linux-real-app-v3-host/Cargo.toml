@@ -19,6 +19,8 @@ libc = "0.2"
 
 [patch.crates-io]
 smithay = { path = "../../../native/generated/smithay" }
+wezterm-term = { path = "../../../native/generated/wezterm/term" }
+wezterm-surface = { path = "../../../native/generated/wezterm/wezterm-surface" }
 
 [profile.dev]
 debug = 1

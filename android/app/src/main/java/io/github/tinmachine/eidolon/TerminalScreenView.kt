@@ -294,8 +294,12 @@ internal class TerminalScreenView(
                     paint.typeface =
                         Typeface.create(
                             Typeface.MONOSPACE,
-                            (if (c.flags and 1 != 0) Typeface.BOLD else 0) or
-                                (if (c.flags and 4 != 0) Typeface.ITALIC else 0),
+                            when (c.flags and 5) {
+                                1 -> Typeface.BOLD
+                                4 -> Typeface.ITALIC
+                                5 -> Typeface.BOLD_ITALIC
+                                else -> Typeface.NORMAL
+                            },
                         )
                     canvas.drawText(c.text, x, baseline, paint)
                 }
