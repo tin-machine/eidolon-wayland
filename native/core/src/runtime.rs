@@ -1606,7 +1606,10 @@ impl Runtime {
                             }
                             black_foot_windows.retain(|(s, w)| *s == current.session()
                                 && snapshot.windows.iter().any(|v| v.window == *w && v.life != eidolon_model::window::WindowLife::Destroyed));
-                            for workload in &snapshot.workloads {
+                            for workload in &mut snapshot.workloads {
+                                if workload.foot_background.is_some() && !slots.owns_foot_launch(current.session(), workload.window, workload.background_request) {
+                                    workload.foot_background = None;
+                                }
                                 gl.set_semantic_state(
                                     current.session(),
                                     workload.window,

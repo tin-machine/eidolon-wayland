@@ -48,6 +48,49 @@ internal class TermuxShelfSession(
 
     private var queuedApp: QueuedApp? = null
     private var retryAfterRetirement: (() -> Unit)? = null
+    private var comparison: TermuxAppObservation? = null
+    var comparisonWindows: Set<String>? = null
+        private set
+    private var comparisonDeadline = 0L
+    private var initialTerminal = false
+    private var initialBackground: FootBackground? = null
+
+    // An additional footclient has its own receipt. Keep observing the first app on this runtime.
+    fun openComparison(expected: LauncherUi, id: String, background: FootBackground?): Boolean {
+        if (!accepts(expected, id) || !presentedApp || !initialTerminal || id != "terminal" ||
+            background == null && initialBackground == null || comparison != null) return false
+        val app = snapshot?.optJSONObject("app") ?: return false
+        val windows = app.optJSONArray("windows") ?: return false
+        if (app.optString("state") != "running" || windows.length() != 1) return false
+        val target = JSONObject().put("kind", "registered").put("revision", expected.revision).put("id", id)
+        background?.let { target.put("foot_background", it.wire) }
+        val request = send("launch_terminal", JSONObject().put("session", expected.session).put("target", target))
+        if (request == null) {
+            update(view.copy(message = "比較用ターミナルを起動できませんでした"))
+        } else {
+            comparison = TermuxAppObservation(expected.session, app.getString("nonce"), request)
+            comparisonWindows = setOf(windows.getJSONObject(0).getString("window"))
+            comparisonDeadline = SystemClock.elapsedRealtime() + 45_000
+            update(view.copy(message = "比較用ターミナルを起動中", busy = true))
+        }
+        return true
+    }
+
+    private fun observeComparison(state: JSONObject, session: String) {
+        val pending = comparison ?: return
+        val message = when (val result = pending.read(state)) {
+            AppObservation.Displayed -> "比較用ターミナルを開きました"
+            is AppObservation.Failed -> result.reason
+            AppObservation.Completed, AppObservation.Cancelled -> "比較用ターミナルは終了しました"
+            null -> if (session == pending.session && SystemClock.elapsedRealtime() < comparisonDeadline &&
+                state.optJSONObject("transport")?.optString("state") == "Ready") return
+                else "比較用ターミナルの起動を確認できませんでした"
+        }
+        comparison = null
+        comparisonWindows = null
+        update(view.copy(message = message, busy = false))
+    }
+
     private var presentedApp = false
     private var stoppingApp = false
     val occupiesApp get() = handle != 0L && (slot > 0 || stoppingApp || presentedApp || launchRequest != null ||
@@ -127,6 +170,7 @@ internal class TermuxShelfSession(
         val args = JSONObject().put("session", view.session)
         val target = JSONObject().put("revision", view.revision).put("id", id)
         background?.let { target.put("foot_background", it.wire) }
+        if (!running) { initialTerminal = id == "terminal"; initialBackground = background }
         val type = if (running) {
             args.put("target", target.put("kind", "registered"))
             "launch_terminal"
@@ -199,6 +243,7 @@ internal class TermuxShelfSession(
         val phase = tx.optString("state")
         val session = tx.optString("session")
         val running = state.optJSONObject("app")?.optString("state")
+        if (!stopping) observeComparison(state, session)
         val active = attempt
         if (!stopping && active != null) {
             if (active.event == null) observation?.event(state)?.let { failures.bind(active, it) }
@@ -331,7 +376,7 @@ internal class TermuxShelfSession(
         if (launchRequest != null) {
             val app = state.optJSONObject("app")
             if (app != null && app.opt("nonce") == observation?.nonce && !app.isNull("error"))
-                fail("Termux がアプリの起動を完了できませんでした", "Termux · app.error")
+                fail(if (app.optString("error") == "FOOT_PRESET_UNSUPPORTED") LauncherMessages.error("FOOT_PRESET_UNSUPPORTED") else "Termux がアプリの起動を完了できませんでした", "Termux · app.error")
         }
     }
     fun diagnostics(): JSONObject = JSONObject().apply {
@@ -346,7 +391,19 @@ internal class TermuxShelfSession(
         put("scene", state.optLong("scene"))
         put("xr", state.optString("xr_state"))
         put("app_windows", state.optJSONObject("app")?.optJSONArray("windows")?.length() ?: 0)
-        put("render_mode", state.optJSONObject("render")?.optString("mode"))
+        val render = state.optJSONObject("render")
+        put("render_mode", render?.optString("mode"))
+        val targets = render?.optJSONArray("targets")
+        put("terminal_backdrops", org.json.JSONArray().apply {
+            for (i in 0 until (targets?.length() ?: 0)) {
+                val row = targets!!.getJSONObject(i)
+                val key = row.getJSONObject("key")
+                if (row.optString("role") == "windows") put(JSONObject()
+                    .put("window", key.getString("window")).put("generation", key.getString("generation"))
+                    .put("content_frame", row.opt("content_frame")).put("preset", row.opt("foot_background"))
+                    .put("preserve_client_alpha", row.optBoolean("preserve_client_alpha")))
+            }
+        })
         put("panels", state.optJSONArray("panels")?.length() ?: 0)
         put("sdk_bindings", state.optInt("app_sdk_bindings"))
     }
@@ -354,6 +411,7 @@ internal class TermuxShelfSession(
     private fun clear() {
         endObservation()
         retryAfterRetirement = null
+        comparison = null; comparisonWindows = null; initialTerminal = false; initialBackground = null
         queuedApp = null; presentedApp = false; launchRequest = null; wantMenu = false; request = null
         handle = 0; stoppingApp = false; borrowed = false; snapshot = null; retiring = false; stopping = false
         connectSent = null; update(LauncherUi(message = "Termux は未接続です"))

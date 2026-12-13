@@ -601,12 +601,15 @@ object NativeSessionHost {
         } else {
             val windows = primary.optJSONObject("app")?.optJSONArray("windows")
             LauncherCapacity.terminalApps(windows, terminalOpen != null || termuxShelf.borrowed && termuxShelf.occupiesApp ||
-                LauncherCapacity.appOccupiesRuntime(primary), terminalAdding?.windows)
+                LauncherCapacity.appOccupiesRuntime(primary), terminalAdding?.windows ?: termuxShelf.comparisonWindows.takeIf { termuxShelf.borrowed })
         }
         val ubuntuNeedsWorkspace = if (ubuntuPrimary) {
             (linuxV3Active() || linuxSystemdActive()) && state == "running"
         } else companionLinux.occupiesApp
-        return LauncherCapacity.observe(main, !termuxShelf.borrowed && termuxShelf.occupiesApp,
+        val companionRoots = if (!termuxShelf.borrowed && termuxShelf.occupiesApp)
+            LauncherCapacity.terminalApps(termuxShelf.snapshot?.optJSONObject("app")?.optJSONArray("windows"),
+                true, termuxShelf.comparisonWindows) else 0
+        return LauncherCapacity.observe(main + companionRoots, false,
             ubuntuPrimary, ubuntuNeedsWorkspace, termuxShelf.occupiesApp, skippedWorkspaces) { number ->
             val linux = linuxSessions[number - 2]
             when {
@@ -878,6 +881,7 @@ object NativeSessionHost {
     ) {
         if (primary == 0L || primary != handle || !runtimeAdmission.open() || !termuxShelf.accepts(state, id)) return
         val capacity = admitLaunch(snapshot().getJSONObject("runtime"), LauncherSource.TERMUX, skippedWorkspaces) ?: return
+        if (termuxShelf.openComparison(state, id, background)) return
         if (!termuxShelf.occupiesApp) {
             termuxShelf.launch(state, id, background)
             return

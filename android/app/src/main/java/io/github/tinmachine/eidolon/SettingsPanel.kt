@@ -205,7 +205,7 @@ internal fun SettingsSection(
             }
             for (choice in NativeSessionHost.footBackdropChoices.value) {
                 Button(onClick = { NativeSessionHost.toggleFootBackdrop(choice) }) {
-                    Text("Termux 枠 ${choice.slot + 1} · " + if (choice.transparent) "黒背景に戻す" else "背景透過に戻す")
+                    Text("Termux ${if (choice.slot == 0) 1 else choice.slot} · 窓 ${org.json.JSONObject(choice.target).getString("window")} · " + if (choice.transparent) "黒背景に戻す" else "背景透過に戻す")
                 }
             }
             for (window in NativeSessionHost.windowChoices.value) {

@@ -104,6 +104,23 @@ impl Controller {
             initial_window_seen: self.initial_window_seen,
         }
     }
+    pub fn owns_foot_launch(
+        &self,
+        session: SessionId,
+        window: WindowId,
+        request: Option<CommandSeq>,
+    ) -> bool {
+        self.session == Some(session)
+            && self
+                .board
+                .as_ref()
+                .and_then(|b| b.window_owner(window))
+                .is_some_and(|entry| {
+                    matches!(entry.state, Phase::Bound { .. })
+                        && entry.lease.origin()
+                            == request.map_or(Origin::Unrequested(window), Origin::Launch)
+                })
+    }
     pub fn has_mapped_initial(&self, session: SessionId) -> bool {
         self.session == Some(session) && self.initial_window_seen
     }
@@ -351,6 +368,11 @@ mod tests {
             [(0, session(), id(1)), (1, session(), id(2))]
         );
         assert_eq!(c.report().occupied, 2);
+
+        assert!(c.owns_foot_launch(session(), id(1), None));
+        assert!(c.owns_foot_launch(session(), id(2), Some(req(10))));
+        assert!(!c.owns_foot_launch(session(), id(1), Some(req(10))));
+        assert!(!c.owns_foot_launch(session(), id(2), None));
 
         let expired = c.reserve(session(), req(20)).unwrap();
         c.not_enqueued(expired);

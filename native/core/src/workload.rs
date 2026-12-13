@@ -16,6 +16,8 @@ pub struct WindowWorkload {
     pub window: WindowId,
     pub terminal_id: Option<TerminalId>,
     pub foot_background: Option<eidolon_model::catalog::FootBackground>,
+    #[serde(skip)]
+    pub(crate) background_request: Option<eidolon_model::ids::CommandSeq>,
     pub state: &'static str,
     pub identity: Option<String>,
     pub base_app_id: Option<&'static str>,
@@ -35,7 +37,14 @@ struct Binding {
 pub struct Tracker {
     telemetry: Option<Telemetry>,
     launches: Vec<TerminalLaunch>,
-    background_owners: BTreeMap<TerminalId, (WindowId, eidolon_model::catalog::FootBackground)>,
+    background_owners: BTreeMap<
+        TerminalId,
+        (
+            WindowId,
+            eidolon_model::catalog::FootBackground,
+            Option<eidolon_model::ids::CommandSeq>,
+        ),
+    >,
     windows: BTreeMap<WindowId, Binding>,
     activities: BTreeMap<String, Activity>,
 }
@@ -90,7 +99,7 @@ impl Tracker {
                 .iter()
                 .any(|w| w.window == *id && w.life == WindowLife::Mapped)
         });
-        self.background_owners.retain(|id, (window, _)| {
+        self.background_owners.retain(|id, (window, _, _)| {
             self.windows.contains_key(window) || self.launches.iter().any(|r| r.terminal_id == *id)
         });
         let telemetry = self
@@ -132,13 +141,17 @@ impl Tracker {
                         && r.mode == eidolon_model::catalog::Mode::Terminal
                 }) && let Some(preset) = receipt.foot_background
                 {
-                    self.background_owners
-                        .entry(id)
-                        .or_insert((window.window, preset));
+                    self.background_owners.entry(id).or_insert((
+                        window.window,
+                        preset,
+                        receipt.request_id,
+                    ));
                 }
                 self.background_owners
                     .get(&id)
-                    .and_then(|&(owner, preset)| (owner == window.window).then_some(preset))
+                    .and_then(|&(owner, preset, request)| {
+                        (owner == window.window).then_some((preset, request))
+                    })
             });
             if !unique {
                 binding.registration = None;
@@ -217,7 +230,8 @@ impl Tracker {
             reports.push(WindowWorkload {
                 window: window.window,
                 terminal_id: terminal,
-                foot_background,
+                foot_background: foot_background.map(|(preset, _)| preset),
+                background_request: foot_background.and_then(|(_, request)| request),
                 state,
                 identity: binding.identity.clone(),
                 base_app_id: binding.launch_accepted.then_some(FOOT_APP_ID),
@@ -271,6 +285,36 @@ mod tests {
                 })
                 .collect(),
             ..Default::default()
+        }
+    }
+    #[test]
+    fn transparent_client_binds_only_to_its_unique_accepted_window() {
+        use eidolon_model::catalog::FootBackground::Matching;
+        let mut report = remote(1);
+        let mut tracker = Tracker::default();
+        let nonce = "aaaaaaaaaaaaaaaa";
+        let windows = [window(10, 1), window(20, 2)];
+        report.terminal_launches[1].foot_background = Some(Matching);
+        report.terminal_launches[1].accepted = Some(false);
+        tracker.ingest(&report, Duration::ZERO);
+        assert!(
+            tracker
+                .sync(session(), nonce, &windows, Duration::ZERO, true)
+                .iter()
+                .all(|w| w.foot_background.is_none())
+        );
+        report.terminal_launches[1].accepted = Some(true);
+        tracker.ingest(&report, Duration::ZERO);
+        let admitted = tracker.sync(session(), nonce, &windows, Duration::ZERO, true);
+        assert_eq!(admitted[0].foot_background, None);
+        assert_eq!(admitted[1].foot_background, Some(Matching));
+        for ambiguous in [vec![window(20, 2), window(30, 2)], vec![window(30, 2)]] {
+            assert!(
+                tracker
+                    .sync(session(), nonce, &ambiguous, Duration::ZERO, true)
+                    .iter()
+                    .all(|w| w.foot_background.is_none())
+            );
         }
     }
     #[test]
