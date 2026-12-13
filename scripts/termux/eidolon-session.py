@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/python3
 """固定mode/nonceだけを扱い、prepare作成者がleaseと子processを所有する。"""
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import concurrent.futures
 import errno
 import hashlib
@@ -1328,7 +1328,8 @@ def remove_session_files(directory, *, probe_sockets=False):
         if match:
             terminal_application_read(directory, match[1])
             applications.append(match[1])
-    if {entry.name for entry in directory.iterdir()} - {"owner.json", "lease.json", "p", "w", "f", "m", "pulse"} - {'a-' + terminal + '.json' for terminal in applications}:
+    base_config = foot_base_config(directory, create=False) if os.path.lexists(directory / 'foot-base.ini') else None
+    if {entry.name for entry in directory.iterdir()} - {"owner.json", "lease.json", "p", "w", "f", "m", "pulse", "foot-base.ini"} - {'a-' + terminal + '.json' for terminal in applications}:
         raise ValueError("DIRECTORY_NOT_EMPTY")
     sockets = []
     for name in ('p', 'w', 'f', 'm'):
@@ -1352,6 +1353,8 @@ def remove_session_files(directory, *, probe_sockets=False):
     if pulse.exists() or pulse.is_symlink():
         checked(pulse)
         pulse.rmdir()
+    if base_config is not None:
+        base_config.unlink()
     for sock in sockets:
         sock.unlink()
     for terminal in applications:
@@ -1596,6 +1599,21 @@ class Tail:
         return {"bytes": self.total, "truncated": self.total > RING_BYTES, "retained": len(self.data)}
 
 
+def foot_base_config(directory, *, create):
+    # A regular, empty file avoids foot 1.28's read error on /dev/null.
+    path = directory / 'foot-base.ini'
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, flags | (os.O_CREAT if create else 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size != 0):
+            raise ValueError('FOOT_CONFIG_REJECTED')
+    finally:
+        os.close(fd)
+    return path
+
+
 def child_command(mode, nonce, *, compression='none'):
     if compression not in ('none', 'lz4', 'zstd') or compression != 'none' and mode != 'foot':
         raise ValueError("CONTROL_INVALID")
@@ -1615,7 +1633,7 @@ def child_command(mode, nonce, *, compression='none'):
         user_config = config_home / 'foot/foot.ini'
         if user_config.is_file() and os.access(user_config, os.R_OK):
             # foot自身に既定フォント → 利用者設定 → 固定の起動設定の順で一度だけ読ませる。
-            command += ['--config=/dev/null', '--override=include=' + str(user_config.absolute())]
+            command += ['--config=' + str(foot_base_config(directory, create=True)), '--override=include=' + str(user_config.absolute())]
         command += ['--app-id=io.github.tinmachine.eidolon.foot', '--title=Eidolon',
                     '--override=resize-by-cells=no',
                     '--override=tweak.max-shm-pool-size-mb=0']
@@ -1732,22 +1750,16 @@ class TerminalStarter:
                     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
                         raise ValueError('DEPENDENCY_NOT_READY')
                     if self.checking_config:
-                        command = [str(TERMUX_PREFIX / 'bin/foot'), '--check-config', '--config=/proc/self/fd/0',
+                        command = [str(TERMUX_PREFIX / 'bin/foot'), '--check-config', '--config=' + str(foot_base_config(self.directory, create=True)),
                                    *foot_overrides(self.background)]
                     elif self.background is not None:
                         command = terminal_command(self.directory, self.mode, self.terminal,
                                                    application=self.application, background=self.background)
                     else:
                         command = terminal_command(self.directory, self.mode, self.terminal, application=True) if self.application else terminal_command(self.directory, self.mode, self.terminal)
-                    # foot 1.28 reads a regular config file. Isolate the preset from the user's config.
-                    source = tempfile.TemporaryFile(dir=self.directory) if self.checking_config else nullcontext(subprocess.DEVNULL)
-                    with source as input_file:
-                        if self.checking_config:
-                            input_file.write(b'[main]\n')
-                            input_file.seek(0)
-                        self.child = subprocess.Popen(command, stdin=input_file,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            start_new_session=True, close_fds=True, env=tool_environment(self.directory))
+                    self.child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        start_new_session=True, close_fds=True, env=tool_environment(self.directory))
                 except (OSError, ValueError):
                     error = ('FOOT_CONFIG_REJECTED' if self.checking_config else 'FOOT_CLIENT_FAILED') if self.background is not None else 'PATH_UNAVAILABLE'
         if self.child is not None and waitable(self.child):

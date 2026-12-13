@@ -225,11 +225,16 @@ class ApplicationLaunchTests(unittest.TestCase):
                 for mode in ('foot', 'foot_fixture'):
                     args = launcher.child_command(mode, self.nonce)
                     include = '--override=include=' + str(config)
-                    self.assertIn('--config=/dev/null', args)
+                    base = self.home / '.eidolon' / ('s-' + self.nonce) / 'foot-base.ini'
+                    self.assertIn('--config=' + str(base), args)
+                    self.assertEqual(base.read_bytes(), b'')
+                    self.assertEqual(base.stat().st_mode & 0o777, 0o600)
                     self.assertEqual(args.count(include), 1)
                     self.assertLess(args.index(default_font), args.index(include))
                     self.assertLess(args.index(include), args.index('--override=resize-by-cells=no'))
                     self.assertLess(args.index(include), args.index('--override=tweak.max-shm-pool-size-mb=0'))
+
+        self.assertTrue(launcher.cleanup(self.home, self.nonce, creator=True)['cleaned'])
 
     def test_foot_background_is_a_typed_per_client_override_for_both_palettes(self):
         directory = self.home / ('s-' + self.nonce)

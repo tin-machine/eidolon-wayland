@@ -16,6 +16,8 @@ const PYTHON: &str = "/data/data/com.termux/files/usr/bin/python3";
 const SCRIPT_PATH: &str = "/data/data/com.termux/files/home/.local/lib/eidolon/eidolon-session.py";
 const SCRIPT: &[u8] = include_bytes!("../../../scripts/termux/eidolon-session.py");
 const LINE_BYTES: usize = 16384;
+const FIRST_FOOT_BACKGROUND_SCRIPT: &str =
+    "5ed045564c33cffefb12da41e355b0ce26b024dde2668a7049aa59651e7c49ff";
 const PRE_FOOT_BACKGROUND_SCRIPT: &str =
     "51b79d73ff93cdd30b4ee325a4ac8be9a3bd0cddd4c74f76f16d68b53832c47f";
 const PRE_USER_FONT_SCRIPT: &str =
@@ -59,7 +61,7 @@ pub(crate) async fn shelf<H: russh::client::Handler>(
     }
     let encoded: String = path.bytes().map(|b| format!("{b:02x}")).collect();
     let command = format!(
-        "exec {PYTHON} -I -B -c '{}' {encoded} {},{PRE_FOOT_BACKGROUND_SCRIPT},{PRE_USER_FONT_SCRIPT},{PRE_APP_COMPRESSION_SCRIPT},{PRE_GUI_LEASE_SCRIPT} {} '{}'",
+        "exec {PYTHON} -I -B -c '{}' {encoded} {},{FIRST_FOOT_BACKGROUND_SCRIPT},{PRE_FOOT_BACKGROUND_SCRIPT},{PRE_USER_FONT_SCRIPT},{PRE_APP_COMPRESSION_SCRIPT},{PRE_GUI_LEASE_SCRIPT} {} '{}'",
         SOURCE.replace(char::from(39), "'\\''"),
         script_hash(),
         u8::from(diagnostics),
@@ -937,6 +939,7 @@ impl Launcher {
                     || value.socket != self.expected_socket
                     || (value.gui_lease_v1
                         && value.launcher_sha256 != script_hash()
+                        && value.launcher_sha256 != FIRST_FOOT_BACKGROUND_SCRIPT
                         && value.launcher_sha256 != PRE_FOOT_BACKGROUND_SCRIPT
                         && value.launcher_sha256 != PRE_USER_FONT_SCRIPT
                         && value.launcher_sha256 != PRE_APP_COMPRESSION_SCRIPT)
@@ -945,7 +948,8 @@ impl Launcher {
                     return Err("PROTOCOL_ERROR");
                 }
                 self.report.gui_lease_supported = value.gui_lease_v1;
-                self.report.foot_background_supported = value.launcher_sha256 == script_hash();
+                self.report.foot_background_supported = value.launcher_sha256 == script_hash()
+                    || value.launcher_sha256 == FIRST_FOOT_BACKGROUND_SCRIPT;
                 self.report.phase = "prepared";
                 if self.stopping.is_none() {
                     self.deadline = Instant::now() + Duration::from_secs(60);
