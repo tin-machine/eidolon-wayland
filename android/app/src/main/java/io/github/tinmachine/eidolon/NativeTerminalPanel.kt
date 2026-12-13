@@ -68,6 +68,7 @@ internal class NativeTerminalPanel(
     private var historyMode by mutableStateOf(false)
     private var historyText by mutableStateOf<String?>(null)
     private var historyRequest = 0L
+    private var returnFocusToSession = 0L
     private var composing by mutableStateOf(false)
     private var editor: ImeEditorView? = null
     private var modelHandler: Handler? = null
@@ -243,6 +244,7 @@ internal class NativeTerminalPanel(
                                 .also {
                                     screen = it
                                     it.frame = latest
+                                    restoreRawFocus(it)
                                 }
                         },
                         update = { it.appearance = appearance },
@@ -440,6 +442,7 @@ internal class NativeTerminalPanel(
     }
 
     fun releaseInput() {
+        returnFocusToSession = 0L
         endIme()
         inputEpoch = null
     }
@@ -580,11 +583,41 @@ internal class NativeTerminalPanel(
         }
     }
 
+    private fun restoreRawFocus(view: TerminalScreenView) {
+        val id = returnFocusToSession
+        if (id == 0L) return
+        view.post {
+            if (
+                id != session ||
+                    returnFocusToSession != id ||
+                    composing ||
+                    historyMode ||
+                    screen !== view ||
+                    !view.isAttachedToWindow ||
+                    !active ||
+                    !focused()
+            )
+                return@post
+            if (view.requestFocus()) {
+                view.context
+                    .getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                    ?.hideSoftInputFromWindow(view.windowToken, 0)
+                inputEpoch = NativeSessionHost.claimTerminalKeys()
+                returnFocusToSession = 0L
+            }
+        }
+    }
+
+    private fun requestRawFocus() {
+        returnFocusToSession = session
+        screen?.let(::restoreRawFocus)
+    }
+
     private fun leaveHistory() {
         ++historyRequest
         historyMode = false
         historyText = null
-        if (active && focused()) inputEpoch = NativeSessionHost.claimTerminalKeys()
+        requestRawFocus()
     }
 
     private fun endIme() {
@@ -598,6 +631,7 @@ internal class NativeTerminalPanel(
     private fun toggleIme() {
         if (composing) {
             endIme()
+            requestRawFocus()
             return
         }
         if (status != "接続済み" || !focused() || !active) return
@@ -649,8 +683,7 @@ internal class NativeTerminalPanel(
             return
         }
         endIme()
-        if (historyMode) leaveHistory()
-        inputEpoch = NativeSessionHost.claimTerminalKeys()
+        if (historyMode) leaveHistory() else requestRawFocus()
         if (!submitText(session, text.toString(), true)) notice("貼り付けられませんでした（上限16 KiB）")
     }
 
@@ -689,6 +722,7 @@ internal class NativeTerminalPanel(
     fun setActive(value: Boolean) {
         active = value
         if (!value) {
+            returnFocusToSession = 0L
             endIme()
             inputEpoch = null
             grip?.cancel()
@@ -710,6 +744,7 @@ internal class NativeTerminalPanel(
 
     private fun endSession() {
         generation++
+        returnFocusToSession = 0L
         openPending = false
         val id = session
         session = 0
