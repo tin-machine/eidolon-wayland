@@ -1,7 +1,6 @@
 package io.github.tinmachine.eidolon
 
 import android.content.Context
-import android.graphics.Color as AndroidColor
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -34,6 +33,7 @@ internal class NativeTerminalPanel(
     private val viewer: () -> Pose?,
     private val focused: () -> Boolean,
     private val pickFont: (Int) -> Unit,
+    private val scene: () -> com.meta.spatial.runtime.Scene?,
 ) {
     private val ui = Handler(Looper.getMainLooper())
     private val prefs = context.getSharedPreferences("native-terminal", Context.MODE_PRIVATE)
@@ -46,10 +46,12 @@ internal class NativeTerminalPanel(
                 prefs.getInt("textFont", 0),
                 prefs.getInt("symbols", 2),
                 prefs.getBoolean("transparentCells", false),
+                prefs.getBoolean("shadow", false),
+                prefs.getInt("shadowColor", 0).takeIf { prefs.contains("shadowColor") },
             )
         )
     private var entity: Entity? = null
-    private var grip: PanelGrip? = null
+    private var grip: NativeTerminalGrip? = null
     private var listener: Pair<SceneObject, Long>? = null
     private var width = 1024
     private var height = 640
@@ -63,7 +65,16 @@ internal class NativeTerminalPanel(
     private var latest: TerminalFrame? = null
     private var screen: TerminalScreenView? = null
     private var status by mutableStateOf("接続中")
-    private var editing by mutableStateOf(false)
+    private var historyMode by mutableStateOf(false)
+    private var historyText by mutableStateOf<String?>(null)
+    private var historyRequest = 0L
+    private var composing by mutableStateOf(false)
+    private var editor: ImeEditorView? = null
+    private var modelHandler: Handler? = null
+    private val queuedInputs = java.util.concurrent.atomic.AtomicInteger()
+    private var resizePending = false
+    private var panelKeys: PanelKeyboardBridge? = null
+    private val fontRequests = LongArray(2)
     private var inputEpoch: Long? = null
     private var active = false
 
@@ -100,12 +111,27 @@ internal class NativeTerminalPanel(
                     val panel = entity ?: return@post
                     if (obj.entity?.id != panel.id) return@post
                     detach()
+                    val presentation = obj.display?.presentation
+                    // Android Dialog cancels a Presentation on Escape/Back by default. Only
+                    // the spatial owner may remove this window (including during a resize).
+                    presentation?.setCancelable(false)
+                    presentation?.setCanceledOnTouchOutside(false)
+                    presentation?.window?.let { window ->
+                        panelKeys =
+                            PanelKeyboardBridge(view, window) { event ->
+                                if (!composing && !historyMode && entity?.id == panel.id) key(event)
+                                else false
+                            }
+                    }
                     val g =
-                        PanelGrip(
+                        NativeTerminalGrip(
                             panel,
+                            width,
+                            height,
                             { viewer()?.t },
-                            { entity === panel && focused() },
-                            depthScale = ViewerPanelPlacement.DepthScale.WINDOW,
+                            scene,
+                            { entity === panel && active && focused() },
+                            { w, h -> resizePanel(w - width, h - height, centered = true) },
                         )
                     grip = g
                     listener = obj to obj.addInputListener(g)
@@ -122,6 +148,11 @@ internal class NativeTerminalPanel(
             .putInt("textFont", a.textFont)
             .putInt("symbols", a.symbols)
             .putBoolean("transparentCells", a.transparentCells)
+            .putBoolean("shadow", a.shadow)
+            .apply {
+                if (a.shadowColor == null) remove("shadowColor")
+                else putInt("shadowColor", a.shadowColor)
+            }
             .apply { if (a.fixedColor == null) remove("color") else putInt("color", a.fixedColor) }
             .apply()
     }
@@ -141,17 +172,54 @@ internal class NativeTerminalPanel(
                 if (status == "接続できません" || status.startsWith("終了") || status == "切断") {
                     TextButton(onClick = { restart() }) { Text("再接続") }
                 }
-                TextButton(
-                    onClick = {
-                        inputEpoch = null
-                        editing = !editing
-                    }
-                ) {
-                    Text(if (editing) "本文へ" else "表示設定")
+                TextButton(enabled = session != 0L, onClick = { toggleIme() }) {
+                    Text(if (composing) "IMEを閉じる" else "日本語入力")
                 }
+                TextButton(
+                    enabled = session != 0L,
+                    onClick = { if (historyMode) leaveHistory() else openHistory() },
+                ) {
+                    Text(if (historyMode) "本文へ" else "履歴・検索")
+                }
+                if (!historyMode)
+                    TextButton(enabled = status == "接続済み", onClick = ::pasteClipboard) {
+                        Text("貼り付け")
+                    }
                 TextButton(onClick = { close() }) { Text("閉じる") }
             }
-            if (editing) Settings()
+            if (composing) {
+                AndroidView(
+                    factory = { ctx ->
+                        val id = session
+                        val epoch = inputEpoch
+                        val view =
+                            ImeEditorView(
+                                ctx,
+                                onTransaction = { tx ->
+                                    val accepted =
+                                        acceptsIme(id, epoch) &&
+                                            (tx.commit?.let { submitText(id, it, false) } ?: true)
+                                    if (accepted) screen?.preedit = tx.preedit?.text.orEmpty()
+                                    accepted
+                                },
+                                onInvalidated = { _, _ ->
+                                    if (inputEpoch == epoch) screen?.preedit = ""
+                                },
+                                onKeyEvent = { e -> acceptsIme(id, epoch) && sendKey(id, e) },
+                                canEditGeneration = { acceptsIme(id, epoch) },
+                                onEditorAction = {
+                                    acceptsIme(id, epoch) && submitText(id, "\r", false)
+                                },
+                            )
+                        editor = view
+                        view.contentDescription = "専用端末の日本語入力"
+                        view.post { if (acceptsIme(id, epoch)) view.performClick() }
+                        view
+                    },
+                    modifier = Modifier.fillMaxWidth().height(54.dp),
+                )
+            }
+            if (historyMode) TerminalHistory(historyText, ::openHistory, ::pasteClipboard)
             else
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     AndroidView(
@@ -165,8 +233,10 @@ internal class NativeTerminalPanel(
                                         }
                                     },
                                     {
-                                        if (focused() && entity?.id == owner.id)
+                                        if (focused() && entity?.id == owner.id) {
+                                            endIme()
                                             inputEpoch = NativeSessionHost.claimTerminalKeys()
+                                        }
                                     },
                                     ::key,
                                 )
@@ -209,36 +279,23 @@ internal class NativeTerminalPanel(
     }
 
     @Composable
-    private fun Settings() {
-        var color by remember {
-            mutableStateOf("%06X".format((appearance.fixedColor ?: 0xc8ff00) and 0xffffff))
-        }
-        Column(Modifier.fillMaxSize().background(Color(0xff25292e)).padding(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("内側輪郭", color = Color.White)
-                Switch(appearance.outline, { save(appearance.copy(outline = it)) })
-                TextButton(onClick = { save(appearance.copy(fixedColor = null)) }) {
-                    Text(if (appearance.fixedColor == null) "自動色 ✓" else "自動色")
-                }
-                OutlinedTextField(
-                    color,
-                    {
-                        if (it.length <= 6 && it.all { c -> c.digitToIntOrNull(16) != null })
-                            color = it
-                    },
-                    Modifier.width(140.dp),
-                    singleLine = true,
-                    label = { Text("輪郭色 RGB") },
-                )
-                TextButton(
-                    enabled = color.length == 6,
-                    onClick = {
-                        save(appearance.copy(fixedColor = color.toInt(16) or AndroidColor.BLACK))
-                    },
-                ) {
-                    Text("固定色を適用")
-                }
-            }
+    fun Settings() {
+        Column(Modifier.fillMaxWidth().padding(8.dp)) {
+            Text("専用ターミナル", style = MaterialTheme.typography.titleMedium, color = Color.White)
+            TerminalColorSetting(
+                "内側輪郭",
+                appearance.outline,
+                appearance.fixedColor,
+                { save(appearance.copy(outline = it)) },
+                { save(appearance.copy(fixedColor = it)) },
+            )
+            TerminalColorSetting(
+                "文字の影",
+                appearance.shadow,
+                appearance.shadowColor,
+                { save(appearance.copy(shadow = it)) },
+                { save(appearance.copy(shadowColor = it)) },
+            )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("本文フォント", color = Color.White)
                 TextButton(
@@ -312,7 +369,7 @@ internal class NativeTerminalPanel(
 
     fun importFont(slot: Int, uri: android.net.Uri) {
         if (slot !in 4..5) return
-        val gen = generation
+        val request = ++fontRequests[slot - 4]
         Thread {
                 val temp = java.io.File.createTempFile("terminal-font-", null, context.cacheDir)
                 try {
@@ -331,7 +388,7 @@ internal class NativeTerminalPanel(
                     }
                     ui.post {
                         try {
-                            if (gen != generation || entity == null) return@post
+                            if (request != fontRequests[slot - 4]) return@post
                             require(NativeBridge.nativeTerminalSetFont(slot, temp.path) == 1)
                             java.nio.file.Files.move(
                                 temp.toPath(),
@@ -382,13 +439,31 @@ internal class NativeTerminalPanel(
         NativeSessionHost.refreshShelfHost(LauncherSource.TERMUX)
     }
 
-    private fun resizePanel(dx: Int, dy: Int) {
+    fun releaseInput() {
+        endIme()
+        inputEpoch = null
+    }
+
+    fun wantsResizeHands() = active && grip != null
+
+    fun sampleResizeHands(sdk: com.meta.spatial.runtime.Scene, pair: WristHandTracking.Pair) {
+        grip?.hands(sdk, pair)
+    }
+
+    fun cancelResizeHands() {
+        grip?.cancelHands()
+    }
+
+    private fun resizePanel(dx: Int, dy: Int, centered: Boolean = false) {
         val old = entity ?: return
-        val w = (width + dx).coerceIn(480, 1920)
-        val h = (height + dy).coerceIn(320, 1280)
+        val w = (width + dx).coerceIn(480, 4096)
+        val h = (height + dy).coerceIn(320, 4096)
         if (w == width && h == height) return
         val pose =
-            getAbsoluteTransform(old) * Pose(Vector3((w - width) / 1600f, (height - h) / 1600f, 0f))
+            if (centered) getAbsoluteTransform(old)
+            else
+                getAbsoluteTransform(old) *
+                    Pose(Vector3((w - width) / 1600f, (height - h) / 1600f, 0f))
         detach()
         screen = null
         width = w
@@ -409,12 +484,23 @@ internal class NativeTerminalPanel(
         val g = grid ?: return
         if (entity == null || !active) return
         if (session != 0L) {
-            if (
-                g != applied &&
-                    NativeBridge.nativePtyResize(session, g.cols, g.rows, g.width, g.height) == 1
-            ) {
-                applied = g
-                Log.i(TAG, "PTY resize ${g.cols}x${g.rows}")
+            val id = session
+            val bg = modelHandler
+            if (g != applied && !resizePending && bg != null) {
+                resizePending = true
+                bg.post {
+                    val sent =
+                        NativeBridge.nativePtyResize(id, g.cols, g.rows, g.width, g.height) == 1
+                    ui.post {
+                        if (session == id) {
+                            resizePending = false
+                            if (sent) {
+                                applied = g
+                                Log.i(TAG, "PTY resize ${g.cols}x${g.rows}")
+                            }
+                        }
+                    }
+                }
             }
             return
         }
@@ -426,7 +512,10 @@ internal class NativeTerminalPanel(
         val gen = generation
         NativeSessionHost.openPty(g) { id ->
             if (generation != gen || entity == null) {
-                if (id != 0L) NativeBridge.nativePtyClose(id)
+                if (id != 0L && modelHandler?.post { NativeBridge.nativePtyClose(id) } != true) {
+                    NativeBridge.nativePtyClose(id)
+                }
+                resizePending = false
                 return@openPty
             }
             openPending = false
@@ -438,7 +527,9 @@ internal class NativeTerminalPanel(
             applied = g
             val thread = HandlerThread("TerminalModel").apply { start() }
             worker = thread
-            poll(id, Handler(thread.looper))
+            val bg = Handler(thread.looper)
+            modelHandler = bg
+            poll(id, bg)
             Log.i(TAG, "PTY opened ${g.cols}x${g.rows}")
         }
     }
@@ -473,21 +564,132 @@ internal class NativeTerminalPanel(
         }
     }
 
+    private fun openHistory() {
+        val id = session
+        val bg = modelHandler ?: return
+        endIme()
+        inputEpoch = null
+        historyMode = true
+        val request = ++historyRequest
+        bg.post {
+            val value = NativeBridge.nativePtyHistory(id)
+            ui.post {
+                if (session == id && historyMode && request == historyRequest)
+                    historyText = value.orEmpty()
+            }
+        }
+    }
+
+    private fun leaveHistory() {
+        ++historyRequest
+        historyMode = false
+        historyText = null
+        if (active && focused()) inputEpoch = NativeSessionHost.claimTerminalKeys()
+    }
+
+    private fun endIme() {
+        screen?.preedit = ""
+        composing = false
+        val old = editor
+        editor = null
+        old?.closeEditor()
+    }
+
+    private fun toggleIme() {
+        if (composing) {
+            endIme()
+            return
+        }
+        if (status != "接続済み" || !focused() || !active) return
+        if (historyMode) leaveHistory()
+        inputEpoch = NativeSessionHost.claimTerminalKeys()
+        composing = true
+    }
+
+    private fun acceptsIme(id: Long, epoch: Long?) =
+        composing &&
+            session == id &&
+            id != 0L &&
+            active &&
+            focused() &&
+            epoch != null &&
+            inputEpoch == epoch &&
+            NativeSessionHost.ownsTerminalKeys(epoch)
+
+    // Keep key dispatch and the Android InputConnection off the model mutex. The
+    // Handler orders accepted input and poll/resize work on this PTY's single worker.
+    private fun enqueueInput(id: Long, send: () -> Boolean): Boolean {
+        val bg = modelHandler ?: return false
+        if (id == 0L || session != id || status != "接続済み" || queuedInputs.get() >= 128) return false
+        queuedInputs.incrementAndGet()
+        val accepted =
+            bg.post {
+                try {
+                    if (!send()) ui.post { if (session == id) notice("入力を送信できませんでした") }
+                } finally {
+                    queuedInputs.decrementAndGet()
+                }
+            }
+        if (!accepted) queuedInputs.decrementAndGet()
+        return accepted
+    }
+
+    private fun submitText(id: Long, value: String, paste: Boolean): Boolean {
+        if (value.isEmpty()) return true
+        if (value.length > 16384 || value.toByteArray(Charsets.UTF_8).size > 16384) return false
+        return enqueueInput(id) { NativeBridge.nativePtyText(id, value, if (paste) 1 else 0) == 1 }
+    }
+
+    private fun pasteClipboard() {
+        if (!active || !focused() || status != "接続済み") return
+        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+        val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
+        if (text.isNullOrEmpty() || text.length > 16384) {
+            notice(if (text.isNullOrEmpty()) "貼り付けるテキストがありません" else "貼り付け上限は16 KiBです")
+            return
+        }
+        endIme()
+        if (historyMode) leaveHistory()
+        inputEpoch = NativeSessionHost.claimTerminalKeys()
+        if (!submitText(session, text.toString(), true)) notice("貼り付けられませんでした（上限16 KiB）")
+    }
+
+    private fun notice(text: String) =
+        android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
+
+    private fun sendKey(id: Long, event: KeyEvent) =
+        terminalKey(event) { code, mods ->
+            enqueueInput(id) { NativeBridge.nativePtyKey(id, code, mods) == 1 }
+        }
+
     fun key(event: KeyEvent): Boolean {
         val epoch = inputEpoch ?: return false
-        if (editing || !active || !focused() || !NativeSessionHost.ownsTerminalKeys(epoch)) {
+        if (historyMode || !active || !focused() || !NativeSessionHost.ownsTerminalKeys(epoch)) {
             inputEpoch = null
             return false
         }
-        if (session == 0L || status != "接続済み") return false
-        return terminalKey(event) { code, mods ->
-            NativeBridge.nativePtyKey(session, code, mods) == 1
+        if (session == 0L || status != "接続済み" || composing) return false
+        if (event.isShiftPressed && event.keyCode == KeyEvent.KEYCODE_SPACE) {
+            if (event.action == KeyEvent.ACTION_UP) toggleIme()
+            return true
         }
+        if (
+            event.isCtrlPressed &&
+                event.isShiftPressed &&
+                event.keyCode in listOf(KeyEvent.KEYCODE_V, KeyEvent.KEYCODE_F)
+        ) {
+            if (event.action == KeyEvent.ACTION_UP) {
+                if (event.keyCode == KeyEvent.KEYCODE_V) pasteClipboard() else openHistory()
+            }
+            return true
+        }
+        return sendKey(session, event)
     }
 
     fun setActive(value: Boolean) {
         active = value
         if (!value) {
+            endIme()
             inputEpoch = null
             grip?.cancel()
         } else {
@@ -497,6 +699,9 @@ internal class NativeTerminalPanel(
     }
 
     private fun detach() {
+        panelKeys?.close()
+        panelKeys = null
+        endIme()
         grip?.dispose()
         grip = null
         listener?.let { it.first.removeInputListener(it.second) }
@@ -508,9 +713,16 @@ internal class NativeTerminalPanel(
         openPending = false
         val id = session
         session = 0
-        if (id != 0L) NativeBridge.nativePtyClose(id)
+        if (id != 0L && modelHandler?.post { NativeBridge.nativePtyClose(id) } != true) {
+            NativeBridge.nativePtyClose(id)
+        }
+        resizePending = false
         worker?.quitSafely()
         worker = null
+        modelHandler = null
+        ++historyRequest
+        historyMode = false
+        historyText = null
         latest = null
         screen?.frame = null
         applied = null
@@ -526,7 +738,6 @@ internal class NativeTerminalPanel(
         old?.destroy()
         screen = null
         grid = null
-        editing = false
         status = "接続中"
     }
 

@@ -6,13 +6,15 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.util.JsonReader
+import android.util.JsonToken
 import android.util.LruCache
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
+import java.io.StringReader
 import kotlin.math.max
-import org.json.JSONObject
 
 internal data class TerminalAppearance(
     val px: Int = 24,
@@ -21,6 +23,8 @@ internal data class TerminalAppearance(
     val textFont: Int = 0,
     val symbols: Int = 2,
     val transparentCells: Boolean = false,
+    val shadow: Boolean = false,
+    val shadowColor: Int? = null,
 )
 
 internal data class TerminalCell(
@@ -40,27 +44,44 @@ internal data class TerminalFrame(
 ) {
     companion object {
         fun decode(json: String): TerminalFrame {
-            val root = JSONObject(json)
-            val raw = root.getJSONArray("cells")
-            val cells =
-                List(raw.length()) { i ->
-                    val a = raw.getJSONArray(i)
-                    TerminalCell(
-                        a.getInt(0),
-                        a.getInt(1),
-                        a.getInt(2),
-                        a.getString(3),
-                        a.getInt(4) or Color.BLACK,
-                        if (a.isNull(5)) null else a.getInt(5) or Color.BLACK,
-                        a.getInt(6),
-                    )
+            var status = ""
+            var cursor: Pair<Int, Int>? = null
+            val cells = ArrayList<TerminalCell>()
+            JsonReader(StringReader(json)).use { reader ->
+                reader.beginObject()
+                while (reader.hasNext()) when (reader.nextName()) {
+                    "status" -> status = reader.nextString()
+                    "cursor" ->
+                        if (reader.peek() == JsonToken.NULL) reader.nextNull()
+                        else {
+                            reader.beginArray()
+                            cursor = reader.nextInt() to reader.nextInt()
+                            reader.endArray()
+                        }
+                    "cells" -> {
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            reader.beginArray()
+                            val x = reader.nextInt()
+                            val y = reader.nextInt()
+                            val w = reader.nextInt()
+                            val text = reader.nextString()
+                            val color = reader.nextInt() or Color.BLACK
+                            val bg =
+                                if (reader.peek() == JsonToken.NULL) {
+                                    reader.nextNull()
+                                    null
+                                } else reader.nextInt() or Color.BLACK
+                            cells.add(TerminalCell(x, y, w, text, color, bg, reader.nextInt()))
+                            reader.endArray()
+                        }
+                        reader.endArray()
+                    }
+                    else -> reader.skipValue()
                 }
-            val c = root.optJSONArray("cursor")
-            return TerminalFrame(
-                root.getString("status"),
-                cells,
-                c?.let { it.getInt(0) to it.getInt(1) },
-            )
+                reader.endObject()
+            }
+            return TerminalFrame(status, cells, cursor)
         }
     }
 }
@@ -69,7 +90,7 @@ internal data class TerminalGrid(val cols: Int, val rows: Int, val width: Int, v
 
 internal fun terminalGrid(width: Int, height: Int, px: Int) =
     TerminalGrid(
-        (width / ((px + 1) / 2)).coerceIn(2, 512),
+        (width / ((px + 1) / 2)).coerceIn(2, 683),
         (height / (px + 4)).coerceIn(1, 256),
         width.coerceAtLeast(1),
         height.coerceAtLeast(1),
@@ -118,6 +139,14 @@ internal class TerminalScreenView(
         object : LruCache<GlyphKey, Glyph>(4 * 1024 * 1024) {
             override fun sizeOf(key: GlyphKey, value: Glyph) = value.image.allocationByteCount
         }
+    var preedit: String = ""
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
     var frame: TerminalFrame? = null
         set(value) {
             field = value
@@ -264,58 +293,85 @@ internal class TerminalScreenView(
                 )
             }
         }
-        for (c in state.cells) {
-            val x = (c.x * cw).toFloat()
-            val baseline = (c.y * ch + px * .88f + 2)
-            if (c.text.isNotBlank()) {
-                val cp = c.text.codePointAt(0)
-                val body =
-                    if (appearance.textFont == 0 && c.flags and 1 != 0) 1 else appearance.textFont
-                val slot = if (symbol(cp) && appearance.symbols >= 0) appearance.symbols else body
-                val edge =
-                    if (appearance.outline) appearance.fixedColor ?: autoColors.get(c.color)
-                    else c.color
-                val glyph =
-                    if (c.text.length == Character.charCount(cp))
-                        raster(GlyphKey(slot, cp, px, c.color, edge))
-                            ?: run {
-                                val fallback = if (slot == body) appearance.symbols else body
-                                if (fallback >= 0 && fallback != slot)
-                                    raster(GlyphKey(fallback, cp, px, c.color, edge))
-                                else null
-                            }
-                    else null
-                if (glyph != null) {
-                    paint.color = Color.WHITE
-                    canvas.drawBitmap(glyph.image, x + glyph.left, baseline - glyph.top, paint)
-                } else {
+        // Draw every shadow before any foreground so a neighbouring cell can never cover a thin
+        // stroke.
+        fun drawGlyphs(shadows: Boolean) {
+            val delta = if (shadows) max(1, (px + 8) / 12).toFloat() else 0f
+            for (c in state.cells) {
+                val x = (c.x * cw).toFloat() + delta
+                val baseline = (c.y * ch + px * .88f + 2) + delta
+                if (c.text.isNotBlank()) {
+                    val cp = c.text.codePointAt(0)
+                    val body =
+                        if (appearance.textFont == 0 && c.flags and 1 != 0) 1
+                        else appearance.textFont
+                    val slot =
+                        if (symbol(cp) && appearance.symbols >= 0) appearance.symbols else body
+                    val ink =
+                        if (shadows) appearance.shadowColor ?: autoColors.get(c.color) else c.color
+                    val edge =
+                        if (!shadows && appearance.outline)
+                            appearance.fixedColor ?: autoColors.get(c.color)
+                        else ink
+                    val glyph =
+                        if (c.text.length == Character.charCount(cp))
+                            raster(GlyphKey(slot, cp, px, ink, edge))
+                                ?: run {
+                                    val fallback = if (slot == body) appearance.symbols else body
+                                    if (fallback >= 0 && fallback != slot)
+                                        raster(GlyphKey(fallback, cp, px, ink, edge))
+                                    else null
+                                }
+                        else null
+                    if (glyph != null) {
+                        paint.color = Color.WHITE
+                        canvas.drawBitmap(glyph.image, x + glyph.left, baseline - glyph.top, paint)
+                    } else {
+                        paint.color = ink
+                        paint.textSize = px.toFloat()
+                        paint.typeface =
+                            Typeface.create(
+                                Typeface.MONOSPACE,
+                                when (c.flags and 5) {
+                                    1 -> Typeface.BOLD
+                                    4 -> Typeface.ITALIC
+                                    5 -> Typeface.BOLD_ITALIC
+                                    else -> Typeface.NORMAL
+                                },
+                            )
+                        canvas.drawText(c.text, x, baseline, paint)
+                    }
+                }
+                if (!shadows && c.flags and 2 != 0) {
                     paint.color = c.color
-                    paint.textSize = px.toFloat()
-                    paint.typeface =
-                        Typeface.create(
-                            Typeface.MONOSPACE,
-                            when (c.flags and 5) {
-                                1 -> Typeface.BOLD
-                                4 -> Typeface.ITALIC
-                                5 -> Typeface.BOLD_ITALIC
-                                else -> Typeface.NORMAL
-                            },
-                        )
-                    canvas.drawText(c.text, x, baseline, paint)
+                    canvas.drawRect(
+                        x,
+                        baseline + 1,
+                        x + c.width * cw,
+                        baseline + max(2, px / 12),
+                        paint,
+                    )
                 }
             }
-            if (c.flags and 2 != 0) {
-                paint.color = c.color
-                canvas.drawRect(
-                    x,
-                    baseline + 1,
-                    x + c.width * cw,
-                    baseline + max(2, px / 12),
-                    paint,
-                )
-            }
         }
+        if (appearance.shadow) drawGlyphs(true)
+        drawGlyphs(false)
         state.cursor?.let { (x, y) ->
+            if (preedit.isNotEmpty()) {
+                paint.typeface = Typeface.MONOSPACE
+                paint.textSize = px.toFloat()
+                val left =
+                    (x * cw)
+                        .toFloat()
+                        .coerceAtMost((width - paint.measureText(preedit)).coerceAtLeast(0f))
+                val top = (y * ch).toFloat()
+                paint.color = Color.rgb(32, 40, 48)
+                canvas.drawRect(left, top, left + paint.measureText(preedit), top + ch, paint)
+                paint.color = Color.WHITE
+                paint.isUnderlineText = true
+                canvas.drawText(preedit, left, top + px * .88f + 2, paint)
+                paint.isUnderlineText = false
+            }
             paint.color = Color.WHITE
             canvas.drawRect(
                 (x * cw).toFloat(),

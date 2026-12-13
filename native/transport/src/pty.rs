@@ -15,7 +15,7 @@ pub struct Size {
 
 impl Size {
     pub fn valid(self) -> bool {
-        (2..=512).contains(&self.cols)
+        (2..=683).contains(&self.cols)
             && (1..=256).contains(&self.rows)
             && (1..=8192).contains(&self.width)
             && (1..=8192).contains(&self.height)

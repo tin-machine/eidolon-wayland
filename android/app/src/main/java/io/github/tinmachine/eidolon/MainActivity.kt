@@ -152,8 +152,9 @@ class MainActivity : AppSystemActivity() {
             PanelKeyboardBridge(view, window, linuxKeys = true) { event ->
                 ownsScene() && (terminalPanel.key(event) || mouse.key(event) || keyboard.dispatch(event, "spatial-launcher"))
             }
-        }, { handExtensions }, nativePanels::wantsResizeHands, nativePanels::sampleResizeHands,
-            nativePanels::cancelPhysicalResize, ::openYouTube)
+        }, { handExtensions }, {nativePanels.wantsResizeHands() || terminalPanel.wantsResizeHands()}, {sdk,pair ->
+            nativePanels.sampleResizeHands(sdk,pair);terminalPanel.sampleResizeHands(sdk,pair) },
+            {nativePanels.cancelPhysicalResize();terminalPanel.cancelResizeHands()}, ::openYouTube)
     }
     private fun motionAllowed(): Boolean =
         ownsScene() && resumed && observedXr == "FOCUSED" && !NativeSessionHost.themeUi.value.reduced
@@ -182,7 +183,7 @@ class MainActivity : AppSystemActivity() {
 
     private val terminalPanel by lazy { NativeTerminalPanel(applicationContext,
         { if (ownsScene()) runCatching { scene.getViewerPose() }.getOrNull() else null },
-        { ownsScene() && resumed && observedXr == "FOCUSED" && xrScene === scene }, ::chooseTerminalFont) }
+        { ownsScene() && resumed && observedXr == "FOCUSED" && xrScene === scene }, ::chooseTerminalFont, {xrScene}) }
 
     private val outlinePanel by lazy { TerminalOutlinePanel(applicationContext,
         { if (ownsScene()) runCatching { scene.getViewerPose() }.getOrNull() else null },
@@ -387,6 +388,7 @@ class MainActivity : AppSystemActivity() {
                             onPage = { if (ownsScene() && settingsWindow?.id == owner.id) settingsRoute.value = it },
                             onClose = close,
                         ) { section ->
+                            if(section==SettingsRoute.APPEARANCE) terminalPanel.Settings()
                             SettingsSection(section, ::chooseTheme, ::allowTermux,
                                 { TermuxServiceSettings(this@MainActivity, settingsResumeCount.intValue, ::openTermux) },
                                 hud, windowMotion, ::playMotionPreview, motionPreview::cancel,
@@ -604,6 +606,7 @@ class MainActivity : AppSystemActivity() {
             val center = (viewer * Pose(Vector3(.18f, -.085f, 1.8f))).t
             val pose = ViewerPanelPlacement.facing(viewer.t, center) ?: return
             spatialLauncher.openSettingsRoute(route)
+            terminalPanel.releaseInput()
             settingsRoute.value = route
             val existing = settingsWindow
             if (existing == null) {

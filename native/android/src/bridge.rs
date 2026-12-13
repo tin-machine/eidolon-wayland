@@ -809,6 +809,36 @@ pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyK
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyHistory<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    id: jlong,
+) -> JString<'a> {
+    env.with_env(|env| match crate::terminal::history(id) {
+        Some(text) => JString::from_str(env, text),
+        None => Ok(JString::null()),
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyText(
+    mut env: EnvUnowned<'_>,
+    _: JClass<'_>,
+    id: jlong,
+    text: JString<'_>,
+    paste: jint,
+) -> jint {
+    env.with_env(|env| -> jni::errors::Result<i32> {
+        if text.as_char_sequence().length(env)? > 16384 {
+            return Ok(0);
+        }
+        Ok(crate::terminal::input_text(id, &text.try_to_string(env)?, paste != 0) as i32)
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyClose(
     mut env: EnvUnowned<'_>,
     _: JClass<'_>,

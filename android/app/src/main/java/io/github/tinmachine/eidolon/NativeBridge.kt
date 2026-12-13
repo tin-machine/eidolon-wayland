@@ -50,6 +50,8 @@ object NativeBridge {
     @JvmStatic external fun nativePtyPoll(id: Long): String?
     @JvmStatic external fun nativePtyResize(id: Long, cols: Int, rows: Int, width: Int, height: Int): Int
     @JvmStatic external fun nativePtyKey(id: Long, code: Int, mods: Int): Int
+    @JvmStatic external fun nativePtyText(id: Long, text: String, paste: Int): Int
+    @JvmStatic external fun nativePtyHistory(id: Long): String?
     @JvmStatic external fun nativePtyClose(id: Long)
     @JvmStatic external fun nativeRouteTermuxIme(handle: Long, source: Long, session: Long, window: Long, token: Long, epoch: Long): Int
     @JvmStatic external fun nativeImeUi(handle: Long): String

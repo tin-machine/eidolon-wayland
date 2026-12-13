@@ -1,6 +1,6 @@
 //! One interactive model per panel. Credentials and the SSH connection stay with the transport owner.
 use eidolon_transport::pty::{Endpoint, Event, Pty, Size};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use wezterm_term::color::{ColorAttribute, ColorPalette, SrgbaTuple};
@@ -54,44 +54,102 @@ fn rgb(color: SrgbaTuple) -> u32 {
     let (r, g, b, _) = color.as_rgba_u8();
     u32::from_be_bytes([0, r, g, b])
 }
-fn content(model: &Terminal) -> Value {
+fn frame_json(model: &Terminal, status: &str) -> String {
     let screen = model.screen();
     let range = screen.phys_range(&(0..screen.physical_rows as i64));
     let palette = model.palette();
-    let mut cells = Vec::new();
-    for (y, line) in screen.lines_in_phys_range(range).iter().enumerate() {
-        for cell in line.visible_cells() {
-            let a = cell.attrs();
-            let fg = rgb(palette.resolve_fg(a.foreground()));
-            let bg = rgb(palette.resolve_bg(a.background()));
-            let (foreground, background) = if a.reverse() ^ model.get_reverse_video() {
-                (bg, Some(fg))
-            } else {
-                (
-                    fg,
-                    (a.background() != ColorAttribute::Default).then_some(bg),
-                )
-            };
-            let text = if a.invisible() { " " } else { cell.str() };
-            let flags = u8::from(a.intensity() == Intensity::Bold)
-                | (u8::from(a.underline() != Underline::None) << 1)
-                | (u8::from(a.italic()) << 2);
-            if text != " " || background.is_some() || flags & 2 != 0 {
-                cells.push(json!([
-                    cell.cell_index(),
-                    y,
-                    cell.width(),
-                    text,
-                    foreground,
-                    background,
-                    flags
-                ]));
+    let cursor = model.cursor_pos();
+    let mut out = json!({"status":status, "cursor":(cursor.visibility==wezterm_surface::CursorVisibility::Visible)
+             .then_some((cursor.x,cursor.y)), "cols":screen.physical_cols,"rows":screen.physical_rows}).to_string().into_bytes();
+    out.pop();
+    out.extend_from_slice(b",\"cells\":[");
+    let start = out.len();
+    screen.with_phys_lines(range, |lines| {
+        for (y, line) in lines.iter().enumerate() {
+            for cell in line.visible_cells() {
+                let a = cell.attrs();
+                let fg = rgb(palette.resolve_fg(a.foreground()));
+                let bg = rgb(palette.resolve_bg(a.background()));
+                let (foreground, background) = if a.reverse() ^ model.get_reverse_video() {
+                    (bg, Some(fg))
+                } else {
+                    (
+                        fg,
+                        (a.background() != ColorAttribute::Default).then_some(bg),
+                    )
+                };
+                let text = if a.invisible() { " " } else { cell.str() };
+                let flags = u8::from(a.intensity() == Intensity::Bold)
+                    | (u8::from(a.underline() != Underline::None) << 1)
+                    | (u8::from(a.italic()) << 2);
+                if text != " " || background.is_some() || flags & 2 != 0 {
+                    if out.len() != start {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(
+                        &mut out,
+                        &(
+                            cell.cell_index(),
+                            y,
+                            cell.width(),
+                            text,
+                            foreground,
+                            background,
+                            flags,
+                        ),
+                    )
+                    .expect("writing into memory");
+                }
             }
         }
+    });
+    out.extend_from_slice(b"]}");
+    String::from_utf8(out).expect("JSON is UTF-8")
+}
+
+#[cfg(test)]
+fn content(model: &Terminal) -> serde_json::Value {
+    serde_json::from_str(&frame_json(model, "ready")).unwrap()
+}
+
+// The history viewer takes one immutable text snapshot on demand. Keep the newest
+// complete rows within the byte budget and join soft wraps before Android selection.
+fn history_text(model: &Terminal) -> String {
+    const MAX_BYTES: usize = 1024 * 1024;
+    let screen = model.screen();
+    let mut rows = std::collections::VecDeque::new();
+    let mut bytes = 0;
+    screen.with_phys_lines(0..screen.scrollback_rows(), |lines| {
+        for line in lines {
+            let mut row = String::new();
+            for cell in line.visible_cells() {
+                if cell.attrs().invisible() {
+                    for _ in 0..cell.width() {
+                        row.push(' ');
+                    }
+                } else {
+                    row.push_str(cell.str());
+                }
+            }
+            if !line.last_cell_was_wrapped() {
+                row.truncate(row.trim_end_matches(' ').len());
+                row.push('\n');
+            }
+            bytes += row.len();
+            rows.push_back(row);
+            while bytes > MAX_BYTES {
+                bytes -= rows.pop_front().unwrap().len();
+            }
+        }
+    });
+    let mut text = String::with_capacity(bytes);
+    for row in rows {
+        text.push_str(&row);
     }
-    let cursor = model.cursor_pos();
-    json!({"cells":cells,"cursor":(cursor.visibility==wezterm_surface::CursorVisibility::Visible)
-             .then_some((cursor.x,cursor.y)), "cols":screen.physical_cols,"rows":screen.physical_rows})
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    text
 }
 
 struct Session {
@@ -169,9 +227,7 @@ impl Session {
         if !std::mem::take(&mut self.dirty) {
             return None;
         }
-        let mut frame = content(&self.model);
-        frame["status"] = json!(self.status);
-        Some(frame.to_string())
+        Some(frame_json(&self.model, &self.status))
     }
     fn resize(&mut self, size: Size) -> bool {
         if !self.pty.as_ref().is_some_and(|p| p.resize(size)) {
@@ -181,6 +237,24 @@ impl Session {
         self.dirty = true;
         true
     }
+    fn input_text(&mut self, text: &str, paste: bool) -> bool {
+        // Reserve enough space for bracket markers and newline canonicalization.
+        if self.status != "ready" || self.pty.is_none() || text.is_empty() || text.len() > 16384 {
+            return false;
+        }
+        self.drain();
+        if self.send.0.lock().unwrap().bytes.len() + text.len() * 2 + 12 > 65536 {
+            return false;
+        }
+        let accepted = if paste {
+            self.model.send_paste(text).is_ok()
+        } else {
+            self.send.write_all(text.as_bytes()).is_ok()
+        };
+        self.drain();
+        accepted
+    }
+
     fn key(&mut self, code: i32, mods: i32) -> bool {
         if self.status != "ready" || self.pty.is_none() {
             return false;
@@ -262,6 +336,12 @@ pub(super) fn poll(id: i64) -> Option<String> {
 pub(super) fn key(id: i64, code: i32, mods: i32) -> bool {
     with(id, |s| s.key(code, mods))
 }
+pub(super) fn history(id: i64) -> Option<String> {
+    with(id, |s| Some(history_text(&s.model)))
+}
+pub(super) fn input_text(id: i64, text: &str, paste: bool) -> bool {
+    with(id, |s| s.input_text(text, paste))
+}
 pub(super) fn resize(id: i64, size: Size) -> bool {
     with(id, |s| s.resize(size))
 }
@@ -297,6 +377,25 @@ mod tests {
         assert_eq!(cells[1][0], 2);
         assert_eq!(cells[1][5], 0x112233);
         assert!(cells[2][5].is_null());
+    }
+
+    #[test]
+    fn history_joins_soft_wraps_keeps_invisible_cells_private_and_isolates_the_alternate_screen() {
+        let size = TerminalSize {
+            cols: 5,
+            rows: 2,
+            ..TerminalSize::default()
+        };
+        let mut model = Terminal::new(size, Arc::new(Config), "test", "1", Box::new(io::sink()));
+        model.advance_bytes("1234日本\r\nline2\r\nend".as_bytes());
+        let primary = history_text(&model);
+        assert!(primary.contains("日本"));
+        assert!(primary.contains("line2\nend"), "{primary:?}");
+        model.advance_bytes(b"\x1b[?1049h\x1b[2J\x1b[HALT\x1b[8mX");
+        let alt = history_text(&model);
+        assert!(alt.contains("ALT") && !alt.contains('X') && !alt.contains("line2"));
+        model.advance_bytes(b"\x1b[?1049l");
+        assert_eq!(primary, history_text(&model));
     }
 
     #[test]
