@@ -39,6 +39,7 @@
 
 main の [透過対応](../../evidence/experiments/foot-transparency-quest-20261213.md)を基準に、既知のグリフマスクを描く専用 source を追加する。
 [SpatialPanelAdapter](../../../android/app/src/main/java/io/github/tinmachine/eidolon/SpatialPanelAdapter.kt) の `enableClientAlpha` と、[renderer](../../../native/render/src/compositor.rs) の `preserve_client_alpha` に対応する透明合成条件を利用する。
+現行の `preserve_client_alpha` と通常 SDK panel の透過判定は foot の起動所有に結びついている。PoC には固有の panel 登録を与え、透明な描画先と premultiplied alpha の SDK style をその登録だけに割り当てる。既存 foot の起動判定を流用しない。初回試験では空白部の alpha と Quest 上の背景、隣接する通常窓の描画、および閉じて開き直したときの描画先を確認する。
 本格実装と共有できる小さな glyph renderer 境界を作り、既存の window 配置・Surface 世代・render owner・回収経路へ接続する。
 
 Wayland が受信した foot の完成 RGBA 画像から文字を推定して輪郭を付ける方式は、この PoC の方式比較に混ぜない。

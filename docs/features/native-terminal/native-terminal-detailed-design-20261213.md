@@ -72,7 +72,11 @@ SSH は既存の profile、credential、host-key policy、接続の所有・回�
 
 `std::io::Write` adapter は user input と terminal answerback の両方を扱う。同期 API を async SSH に橋渡しする際、renderer を待たせず、キュー満杯時の挙動と上流 core の write error 処理を確認する。専用 model worker が容量を待つ方式などを選べるが、I/O owner が受信キューへの送信待ちで送信側も止まる循環待ちは作らない。受理できなかった送信を成功扱いして落とさない。サイズや負荷の上限に達したときの挙動も端末エラーとして観測可能にする。[W3]
 
+固定版の [ThreadedWriter](https://github.com/wezterm/wezterm/blob/520c8a7daa3a112b63eb8ddf4f32c747c6f23167/term/src/terminalstate/mod.rs#L469-L521) は無制限の channel を挟み、下流の部分書込みの残りを再送しない。採用試験では送信待ちの総バイト数に上限を設けた writer と、完了・失敗を所有者へ通知する経路を用意する。遅い受信先と部分書込みで paste / 自動応答が順番どおり末尾まで届き、close が完了することを製品接続前に確認する。
+
 shell の `TERM` と必要な terminfo は実装と一致させる。起動する shell、作業ディレクトリ、locale、必要な環境変数は接続 profile と remote の shell 起動規則に従わせ、Quest アプリ側の環境をそのまま持ち込まない。Sixel、mouse、bracketed paste、truecolor、keyboard extension などは、実際に通る機能だけを広告する。remote 側への terminfo 配置や tmux 設定が必要なら通常のセットアップ手順で説明する。tmux control mode を必須にせず、通常の PTY 内で tmux / Neovim を使えることを目標にする。[W6][W7]
+
+固定版の [DA1 応答](https://github.com/wezterm/wezterm/blob/520c8a7daa3a112b63eb8ddf4f32c747c6f23167/term/src/terminalstate/mod.rs#L1411-L1422) は Sixel と clipboard を常に広告する。端末が実行時に返す DA1 / XTGETTCAP、remote の terminfo と実装を同じ有効機能の表に合わせる。無効時・有効時の応答と実際の操作を照合する。
 
 ## 文字モデルと描画
 
@@ -133,6 +137,8 @@ pointer の ray hit を terminal の行・列と必要な pixel 座標へ変換�
 空間内での panel の移動・距離の変更と、terminal の論理行列数の変更を分ける。head pose の変化で毎フレーム PTY resize を送らない。ユーザーが terminal の列数・行数や内容サイズを変えた場合に resize を実行し、ドラッグ中の高頻度イベントは最新状態へ集約する。受理した寸法に sequence を付け、model の resize / reflow と PTY の window-change を同じ順序で進める。SSH へ通知できない状態や、その間に届く旧サイズで描かれた出力も含めて評価する。表示先の再生成でも cell metrics と viewport が一致することを確認する。
 
 Sixel では glyph atlas と画像 cache を分け、画像寸法、decoded bytes、同時数、scrollback に残る量に上限を設ける。上限内の画像を表示できることと、上限超過が無制限の allocation / decode を招かないことを両方確認する。後段の画像 cache 上限だけでは、core 内の一時的な巨大 allocation を防げない。寸法・decoded bytes と入力 command の蓄積上限を decode / allocation 前に適用できるか、フェーズ1の限定した core probe で確認する。必要な hook がなければ adapter または vendor 側を変更し、checked arithmetic と上限超過時の sequence 終端までの処理を確認してから画像対応を有効にする。tmux 内外の Sixel は別の経路なので、それぞれ使用版と設定を残して確認する。upstream の説明が preliminary / incomplete としている箇所は Eidolon の受入結果で範囲を埋める。未検証の Kitty / iTerm2 image protocol は Sixel が動いたことから対応済みとしない。[W5][W6]
+
+画像の総量制限はすべての入力形式に適用する。固定版では [iTerm2 の受信パーサー](https://github.com/wezterm/wezterm/blob/520c8a7daa3a112b63eb8ddf4f32c747c6f23167/wezterm-escape-parser/src/osc.rs#L971-L1001) が画像を Base64 展開する。初版で採用しない iTerm2 / Kitty 画像は入力蓄積・展開の前に識別し、分割受信でも終端まで有界に読み飛ばす。直後の通常文字が表示されることを確認する。固定 fixture の core probe と、任意の SSH 出力を許可する製品経路の受入は別々に記録する。
 
 ## lifecycle と運用
 
