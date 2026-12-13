@@ -249,10 +249,13 @@ mod tests {
     fn session() -> SessionId {
         SessionId::new(1).unwrap()
     }
-    fn window(id: i64, terminal: i64) -> WindowReport {
+    fn test_nonce() -> String {
+        format!("{:016x}", rand::random::<u64>())
+    }
+    fn window(nonce: &str, id: i64, terminal: i64) -> WindowReport {
         WindowReport {
             window: WindowId::new(id).unwrap(),
-            app_id: terminal_app_id("aaaaaaaaaaaaaaaa", TerminalId::new(terminal).unwrap()),
+            app_id: terminal_app_id(nonce, TerminalId::new(terminal).unwrap()),
             parent: None,
             life: WindowLife::Mapped,
             frame: None,
@@ -263,9 +266,9 @@ mod tests {
             sizing: Default::default(),
         }
     }
-    fn remote(sequence: i64) -> eidolon_transport::launcher::Report {
+    fn remote(nonce: &str, sequence: i64) -> eidolon_transport::launcher::Report {
         let telemetry:Telemetry=serde_json::from_value(serde_json::json!({
-            "schema":1,"nonce":"aaaaaaaaaaaaaaaa","uid":10158,"session":"1","epoch":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "schema":1,"nonce":nonce,"uid":10158,"session":"1","epoch":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "sequence":sequence.to_string(),"sampled_monotonic_ms":sequence*1000,"boot":"00000000-0000-0000-0000-000000000001",
             "capability":"available","interval_seconds":1.0,"scan_seconds":0.01,
             "registrations":[{"terminal_id":"1","pid":100,"start":"10","tty":"/dev/pts/1"},
@@ -290,28 +293,31 @@ mod tests {
     #[test]
     fn transparent_client_binds_only_to_its_unique_accepted_window() {
         use eidolon_model::catalog::FootBackground::Matching;
-        let mut report = remote(1);
+        let nonce = test_nonce();
+        let mut report = remote(&nonce, 1);
         let mut tracker = Tracker::default();
-        let nonce = "aaaaaaaaaaaaaaaa";
-        let windows = [window(10, 1), window(20, 2)];
+        let windows = [window(&nonce, 10, 1), window(&nonce, 20, 2)];
         report.terminal_launches[1].foot_background = Some(Matching);
         report.terminal_launches[1].accepted = Some(false);
         tracker.ingest(&report, Duration::ZERO);
         assert!(
             tracker
-                .sync(session(), nonce, &windows, Duration::ZERO, true)
+                .sync(session(), &nonce, &windows, Duration::ZERO, true)
                 .iter()
                 .all(|w| w.foot_background.is_none())
         );
         report.terminal_launches[1].accepted = Some(true);
         tracker.ingest(&report, Duration::ZERO);
-        let admitted = tracker.sync(session(), nonce, &windows, Duration::ZERO, true);
+        let admitted = tracker.sync(session(), &nonce, &windows, Duration::ZERO, true);
         assert_eq!(admitted[0].foot_background, None);
         assert_eq!(admitted[1].foot_background, Some(Matching));
-        for ambiguous in [vec![window(20, 2), window(30, 2)], vec![window(30, 2)]] {
+        for ambiguous in [
+            vec![window(&nonce, 20, 2), window(&nonce, 30, 2)],
+            vec![window(&nonce, 30, 2)],
+        ] {
             assert!(
                 tracker
-                    .sync(session(), nonce, &ambiguous, Duration::ZERO, true)
+                    .sync(session(), &nonce, &ambiguous, Duration::ZERO, true)
                     .iter()
                     .all(|w| w.foot_background.is_none())
             );
@@ -319,9 +325,10 @@ mod tests {
     }
     #[test]
     fn late_second_view_of_shared_tmux_uses_the_same_smoothed_value() {
+        let nonce = test_nonce();
         let mut tracker = Tracker::default();
         for sequence in 1..=2 {
-            let mut report = remote(sequence);
+            let mut report = remote(&nonce, sequence);
             for workload in &mut report.workload.as_mut().unwrap().workloads {
                 workload.scope = eidolon_model::workload::Scope::TmuxSession;
                 workload.workload_id = "tmux:300:30:$1".into();
@@ -331,16 +338,16 @@ mod tests {
             tracker.ingest(&report, Duration::from_secs(sequence as u64));
             tracker.sync(
                 session(),
-                "aaaaaaaaaaaaaaaa",
-                &[window(10, 1)],
+                &nonce,
+                &[window(&nonce, 10, 1)],
                 Duration::from_secs(sequence as u64),
                 true,
             );
         }
         let reports = tracker.sync(
             session(),
-            "aaaaaaaaaaaaaaaa",
-            &[window(10, 1), window(20, 2)],
+            &nonce,
+            &[window(&nonce, 10, 1), window(&nonce, 20, 2)],
             Duration::from_secs(2),
             true,
         );
@@ -352,28 +359,17 @@ mod tests {
     }
     #[test]
     fn reversed_map_and_registration_order_joins_by_token_and_does_not_refresh_stale_samples() {
+        let nonce = test_nonce();
         let mut tracker = Tracker::default();
-        let windows = [window(20, 2), window(10, 1)];
+        let windows = [window(&nonce, 20, 2), window(&nonce, 10, 1)];
         assert!(
             tracker
-                .sync(
-                    session(),
-                    "aaaaaaaaaaaaaaaa",
-                    &windows,
-                    Duration::ZERO,
-                    true
-                )
+                .sync(session(), &nonce, &windows, Duration::ZERO, true)
                 .iter()
                 .all(|w| w.display.stale)
         );
-        tracker.ingest(&remote(1), Duration::ZERO);
-        let reports = tracker.sync(
-            session(),
-            "aaaaaaaaaaaaaaaa",
-            &windows,
-            Duration::ZERO,
-            true,
-        );
+        tracker.ingest(&remote(&nonce, 1), Duration::ZERO);
+        let reports = tracker.sync(session(), &nonce, &windows, Duration::ZERO, true);
         assert_eq!(reports[0].display.displayed_cores, Some(0.));
         assert_eq!(reports[1].display.displayed_cores, Some(1.));
         assert!(
@@ -381,122 +377,71 @@ mod tests {
                 .iter()
                 .all(|w| w.state == "registered" && w.base_app_id == Some(FOOT_APP_ID))
         );
-        tracker.ingest(&remote(1), Duration::from_secs(4));
-        let reports = tracker.sync(
-            session(),
-            "aaaaaaaaaaaaaaaa",
-            &windows,
-            Duration::from_secs(4),
-            true,
-        );
+        tracker.ingest(&remote(&nonce, 1), Duration::from_secs(4));
+        let reports = tracker.sync(session(), &nonce, &windows, Duration::from_secs(4), true);
         assert!(reports.iter().all(|w| w.display.stale && !w.display.busy));
         assert_eq!(reports[1].display.displayed_cores, Some(1.));
-        tracker.ingest(&remote(2), Duration::from_secs(5));
+        tracker.ingest(&remote(&nonce, 2), Duration::from_secs(5));
         assert!(
-            tracker.sync(
-                session(),
-                "aaaaaaaaaaaaaaaa",
-                &windows,
-                Duration::from_secs(5),
-                true
-            )[1]
-            .display
-            .busy
+            tracker.sync(session(), &nonce, &windows, Duration::from_secs(5), true)[1]
+                .display
+                .busy
         );
         assert!(
             tracker
-                .sync(
-                    session(),
-                    "aaaaaaaaaaaaaaaa",
-                    &windows,
-                    Duration::from_secs(5),
-                    false
-                )
+                .sync(session(), &nonce, &windows, Duration::from_secs(5), false)
                 .iter()
                 .all(|w| w.display.stale)
         );
     }
     #[test]
     fn launch_receipt_is_separate_and_ambiguous_or_changed_identity_cannot_claim_load() {
+        let seed = rand::random::<u64>();
+        let nonce = format!("{seed:016x}");
+        let other_nonce = format!("{:016x}", !seed);
         let mut tracker = Tracker::default();
-        let mut remote = remote(1);
-        let mut windows = vec![window(10, 1)];
+        let mut remote = remote(&nonce, 1);
+        let mut windows = vec![window(&nonce, 10, 1)];
         remote.terminal_launches[0].accepted = None;
         tracker.ingest(&remote, Duration::ZERO);
         assert_eq!(
-            tracker.sync(
-                session(),
-                "aaaaaaaaaaaaaaaa",
-                &windows,
-                Duration::ZERO,
-                true
-            )[0]
-            .state,
+            tracker.sync(session(), &nonce, &windows, Duration::ZERO, true)[0].state,
             "pending"
         );
         remote.terminal_launches[0].accepted = Some(true);
         tracker.ingest(&remote, Duration::ZERO);
         assert!(
-            tracker.sync(
-                session(),
-                "aaaaaaaaaaaaaaaa",
-                &windows,
-                Duration::ZERO,
-                true
-            )[0]
-            .display
-            .busy
+            tracker.sync(session(), &nonce, &windows, Duration::ZERO, true)[0]
+                .display
+                .busy
         );
-        windows.push(window(20, 1));
-        let duplicated = tracker.sync(
-            session(),
-            "aaaaaaaaaaaaaaaa",
-            &windows,
-            Duration::ZERO,
-            true,
-        );
+        windows.push(window(&nonce, 20, 1));
+        let duplicated = tracker.sync(session(), &nonce, &windows, Duration::ZERO, true);
         assert!(
             duplicated
                 .iter()
                 .all(|w| w.state == "ambiguous" && w.display.displayed_cores.is_none())
         );
         windows.pop();
-        tracker.sync(
-            session(),
-            "aaaaaaaaaaaaaaaa",
-            &windows,
-            Duration::ZERO,
-            true,
-        );
+        tracker.sync(session(), &nonce, &windows, Duration::ZERO, true);
         let telemetry = remote.workload.as_mut().unwrap();
         telemetry.sequence = SampleSeq::new(2).unwrap();
         telemetry.registrations[0].start = "999".into();
         telemetry.workloads[0].workload_id = "shell:1:100:999".into();
         tracker.ingest(&remote, Duration::from_secs(1));
-        let changed = tracker.sync(
-            session(),
-            "aaaaaaaaaaaaaaaa",
-            &windows,
-            Duration::from_secs(1),
-            true,
-        );
+        let changed = tracker.sync(session(), &nonce, &windows, Duration::from_secs(1), true);
         assert_eq!(changed[0].state, "identity_changed");
         assert_eq!(changed[0].display.displayed_cores, None);
-        windows[0].app_id = terminal_app_id("bbbbbbbbbbbbbbbb", TerminalId::new(1).unwrap());
-        let other_session = tracker.sync(
-            session(),
-            "aaaaaaaaaaaaaaaa",
-            &windows,
-            Duration::from_secs(1),
-            true,
-        );
+        windows[0].app_id = terminal_app_id(&other_nonce, TerminalId::new(1).unwrap());
+        let other_session = tracker.sync(session(), &nonce, &windows, Duration::from_secs(1), true);
         assert_eq!(other_session[0].terminal_id, None);
         assert_eq!(other_session[0].display.displayed_cores, None);
     }
     #[test]
     fn io_uses_registered_window_binding_and_does_not_refresh_without_new_sequence() {
+        let nonce = test_nonce();
         let mut tracker = Tracker::default();
-        let mut remote = remote(1);
+        let mut remote = remote(&nonce, 1);
         let telemetry = remote.workload.as_mut().unwrap();
         telemetry.workloads[0].io = Some(eidolon_model::workload::IoSample {
             state: eidolon_model::workload::IoState::Available,
@@ -512,37 +457,19 @@ mod tests {
         telemetry.workloads[0].reason = Some("baseline".into());
         assert!(telemetry.valid());
         tracker.ingest(&remote, Duration::ZERO);
-        let windows = [window(10, 1), window(20, 2)];
-        let reports = tracker.sync(
-            session(),
-            "aaaaaaaaaaaaaaaa",
-            &windows,
-            Duration::ZERO,
-            true,
-        );
+        let windows = [window(&nonce, 10, 1), window(&nonce, 20, 2)];
+        let reports = tracker.sync(session(), &nonce, &windows, Duration::ZERO, true);
         assert!(reports[0].display.stale);
         assert_eq!(reports[0].display.io.bytes_per_second, Some(300.));
         assert_eq!(reports[1].display.io.bytes_per_second, None);
         tracker.ingest(&remote, Duration::from_secs(4));
-        let stale = tracker.sync(
-            session(),
-            "aaaaaaaaaaaaaaaa",
-            &windows,
-            Duration::from_secs(4),
-            true,
-        );
+        let stale = tracker.sync(session(), &nonce, &windows, Duration::from_secs(4), true);
         assert!(
             stale
                 .iter()
                 .all(|w| w.display.io.bytes_per_second.is_none())
         );
-        let disconnected = tracker.sync(
-            session(),
-            "aaaaaaaaaaaaaaaa",
-            &windows,
-            Duration::ZERO,
-            false,
-        );
+        let disconnected = tracker.sync(session(), &nonce, &windows, Duration::ZERO, false);
         assert!(
             disconnected
                 .iter()
