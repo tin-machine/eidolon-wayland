@@ -15,6 +15,7 @@ This repository implements an experimental spatial Wayland desktop for Quest 3. 
 - Historical design baselines and CI logs are not proof about the current HEAD. Check changes in the affected source and report unverified work honestly.
 
 ## Quest development sessions
+- Updating or replacing the Eidolon development app (`io.github.tinmachine.eidolon`) on the designated Quest 3 is preapproved for development and acceptance tests, including reinstalling an older test APK. Loss of this app’s local data during replacement is acceptable. Prefer an in-place update when supported. This approval applies only to Eidolon app data.
 
 - Quest で文字の反映や描画が遅いときは、[実機プロファイルと foot の出力遅延を測る手順](docs/development/performance/performance-observability-quest-runbook-20261120.md#foot-output-latency)を使う。Perfetto で対象スレッド、Simpleperf で CPU を使う関数を絞り、同じ操作で変更前後を比較する。
 - For a Quest connected by USB to Ubuntu Desktop, list devices on the desktop host. In the local Codex container, the existing SSH route is `ssh localhost /opt/android-sdk/platform-tools/adb devices -l` when the SDK is installed there. Verify the authorized USB row (`device`, `usb:`, `model:Quest_3`) and pass its serial explicitly on that host. If Wi-Fi ADB also lists the headset, compare `ro.serialno` privately and reuse the physical device's lock. Check the host's existing Meta VR CLI installation if it is missing from PATH.
