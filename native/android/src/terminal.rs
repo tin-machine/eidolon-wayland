@@ -1,5 +1,5 @@
 //! One interactive model per panel. Credentials and the SSH connection stay with the transport owner.
-use eidolon_transport::pty::{Endpoint, Event, Pty, Size};
+use eidolon_transport::pty::{Endpoint, Event, Failure, Pty, Size};
 use serde_json::json;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -178,6 +178,9 @@ impl Session {
         }
     }
     fn drain(&mut self) -> bool {
+        let Some(pty) = self.pty.as_ref() else {
+            return false;
+        };
         let mut p = self.send.0.lock().unwrap();
         if p.overflow {
             self.pty.take();
@@ -185,9 +188,6 @@ impl Session {
             self.dirty = true;
             return false;
         }
-        let Some(pty) = self.pty.as_ref() else {
-            return false;
-        };
         if pty.input_closed() {
             p.bytes.clear();
             return true;
@@ -210,14 +210,16 @@ impl Session {
                 Ok(Some(Event::Output(bytes))) => self.model.advance_bytes(bytes),
                 Ok(Some(Event::Ready)) => self.status = "ready".into(),
                 Ok(Some(Event::Exit(code))) => self.status = format!("exit {code}"),
-                Ok(Some(Event::Failed)) => {
-                    self.status = "failed".into();
+                Ok(Some(Event::Failed(reason))) => {
+                    if !self.status.starts_with("exit ") {
+                        self.status = reason.code().into();
+                    }
                     self.pty.take();
                 }
                 Ok(None) => break,
                 Err(_) => {
                     if !self.status.starts_with("exit ") {
-                        self.status = "disconnected".into();
+                        self.status = Failure::TransportClosed.code().into();
                     }
                     self.pty.take();
                 }

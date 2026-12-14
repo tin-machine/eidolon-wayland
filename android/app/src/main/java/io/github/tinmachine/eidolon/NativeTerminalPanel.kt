@@ -56,9 +56,10 @@ internal class NativeTerminalPanel(
                 prefs.getInt("shadowColor", 0).takeIf { prefs.contains("shadowColor") },
             )
         )
-    private var bindings by mutableStateOf(TerminalAction.entries.associateWith {
+    var bindings by mutableStateOf(TerminalAction.entries.associateWith {
         prefs.getString("shortcut.${it.name}", it.default) ?: it.default
     })
+        private set
     private var keepExited by mutableStateOf(prefs.getBoolean("keepExited", false))
     private val heldShortcuts = mutableMapOf<Pair<Int, Int>, Long>()
     private var bodyName by mutableStateOf(prefs.getString("fontName4", null))
@@ -79,7 +80,7 @@ internal class NativeTerminalPanel(
     private var worker: HandlerThread? = null
     private var latest: TerminalFrame? = null
     private var screen: TerminalScreenView? = null
-    private var status by mutableStateOf("接続中")
+    private var status by mutableStateOf(TerminalConnectionStatus.Opening)
     private var historyMode by mutableStateOf(false)
     private var historyText by mutableStateOf<String?>(null)
     private var historyRequest = 0L
@@ -191,11 +192,11 @@ internal class NativeTerminalPanel(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "Termux · $status",
+                    "Termux · ${status.label}",
                     Modifier.weight(1f).padding(start = 8.dp),
                     color = Color.White,
                 )
-                if (status == "接続できません" || status.startsWith("終了") || status == "切断") {
+                if (status.reconnect) {
                     TextButton(onClick = { restart() }) { Text("再接続") }
                 }
                 TextButton(enabled = session != 0L, onClick = { toggleIme() }) {
@@ -208,7 +209,7 @@ internal class NativeTerminalPanel(
                     Text(if (historyMode) "本文へ" else "履歴・検索")
                 }
                 if (!historyMode)
-                    TextButton(enabled = status == "接続済み", onClick = ::pasteClipboard) {
+                    TextButton(enabled = status == TerminalConnectionStatus.Ready, onClick = ::pasteClipboard) {
                         Text("貼り付け")
                     }
                 val theme = NativeSessionHost.themeUi.value
@@ -219,6 +220,9 @@ internal class NativeTerminalPanel(
                 }
             }
             imeError?.let { Text(it, color = Color.White, modifier = Modifier.background(Color.DarkGray)) }
+            status.reason?.let { reason ->
+                Text(reason, Modifier.fillMaxWidth().background(Color(0xff20242a)).padding(horizontal = 8.dp), color = Color.White)
+            }
             if (composing) {
                 Column(Modifier.fillMaxWidth().background(Color(0xff20242a)).padding(horizontal = 8.dp)) {
                     Text(if (!imeReady) "Mozc に接続中…" else imeFrame.preedit.ifEmpty { "日本語入力 · Mozc" },
@@ -310,12 +314,14 @@ internal class NativeTerminalPanel(
     }
 
     @Composable
-    fun Settings() {
+    fun Settings(spatial: SpatialInputBindings) {
         Column(Modifier.fillMaxWidth().padding(8.dp)) {
             Text("専用ターミナル", style = MaterialTheme.typography.titleMedium, color = Color.White)
-            TerminalShortcutSettings(bindings) { action, value ->
-                bindings = bindings + (action to value)
-                prefs.edit().putString("shortcut.${action.name}", value).apply()
+            TerminalShortcutSettings(bindings, spatial) { next ->
+                val editor = prefs.edit()
+                next.forEach { (action, value) -> editor.putString("shortcut.${action.name}", value) }
+                editor.apply()
+                bindings = next
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("シェル終了後も窓を残す", color = Color.White)
@@ -541,7 +547,7 @@ internal class NativeTerminalPanel(
     private fun restart() {
         endSession()
         expires = SystemClock.elapsedRealtime() + 25000
-        status = "接続中"
+        status = TerminalConnectionStatus.Opening
         NativeSessionHost.refreshShelfHost(LauncherSource.TERMUX)
         ensureSession()
     }
@@ -571,7 +577,7 @@ internal class NativeTerminalPanel(
             return
         }
         if (openPending || SystemClock.elapsedRealtime() > expires) {
-            if (!openPending) status = "接続できません"
+            if (!openPending) status = TerminalConnectionStatus.OpenTimeout
             return
         }
         openPending = true
@@ -608,24 +614,15 @@ internal class NativeTerminalPanel(
                 if (f != null) {
                     latest = f
                     screen?.frame = f
-                    val label =
-                        when (f.status) {
-                            "ready" -> "接続済み"
-                            "opening" -> "接続中"
-                            "disconnected" -> "切断"
-                            else ->
-                                if (f.status.startsWith("exit "))
-                                    "終了 ${f.status.removePrefix("exit ")}"
-                                else "接続できません"
-                        }
-                    if (status != label) Log.i(TAG, "PTY state=${f.status}")
-                    status = label
-                    if (f.status.startsWith("exit ") && !keepExited) {
+                    val next = TerminalConnectionStatus.fromWire(f.status)
+                    if (status != next) Log.i(TAG, "PTY state=${f.status}")
+                    status = next
+                    if (next.shellExited && !keepExited) {
                         close()
                         return@post
                     }
                 }
-                val raw = active && focused() && !historyMode && ownsInput() && status == "接続済み"
+                val raw = active && focused() && !historyMode && ownsInput() && status == TerminalConnectionStatus.Ready
                 if (!raw && composing) endIme()
                 TermuxImeWindows.terminalInput(raw)
                 ensureSession()
@@ -714,7 +711,7 @@ internal class NativeTerminalPanel(
             if (pendingImeRequests == 0) endIme() else closingIme = true
             return
         }
-        if (status != "接続済み" || !focused() || !active) return
+        if (status != TerminalConnectionStatus.Ready || !focused() || !active) return
         if (historyMode) { historyMode = false; ++historyRequest; historyText = null }
         returnFocusToSession = 0L
         inputEpoch = NativeSessionHost.claimTerminalKeys()
@@ -748,7 +745,7 @@ internal class NativeTerminalPanel(
     // Handler orders accepted input and poll/resize work on this PTY's single worker.
     private fun enqueueInput(id: Long, send: () -> Boolean): Boolean {
         val bg = modelHandler ?: return false
-        if (id == 0L || session != id || status != "接続済み" || queuedInputs.get() >= 128) return false
+        if (id == 0L || session != id || status != TerminalConnectionStatus.Ready || queuedInputs.get() >= 128) return false
         queuedInputs.incrementAndGet()
         val accepted =
             bg.post {
@@ -769,7 +766,7 @@ internal class NativeTerminalPanel(
     }
 
     private fun pasteClipboard() {
-        if (!active || !focused() || status != "接続済み") return
+        if (!active || !focused() || status != TerminalConnectionStatus.Ready) return
         val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
         val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
         if (text.isNullOrEmpty() || text.length > 16384) {
@@ -800,7 +797,7 @@ internal class NativeTerminalPanel(
             return true
         }
         if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0 || event.isCanceled ||
-            historyMode || !active || !focused() || status != "接続済み" || !ownsInput()) return false
+            historyMode || !active || !focused() || status != TerminalConnectionStatus.Ready || !ownsInput()) return false
         val label = ShortcutChord.fromEvent(event)?.label ?: return false
         val action = bindings.entries.firstOrNull { it.value == label }?.key ?: return false
         if (composing && action != TerminalAction.IME) return false
@@ -820,7 +817,7 @@ internal class NativeTerminalPanel(
             inputEpoch = null
             return false
         }
-        if (historyMode || session == 0L || status != "接続済み") return false
+        if (historyMode || session == 0L || status != TerminalConnectionStatus.Ready) return false
         if (composing) return terminalKey(event) { code, mods ->
             if (closingIme) {
                 if (directAfterIme.size < 128) directAfterIme.add(code to mods) else imeFailed()
@@ -890,7 +887,7 @@ internal class NativeTerminalPanel(
         old?.destroy()
         screen = null
         grid = null
-        status = "接続中"
+        status = TerminalConnectionStatus.Opening
     }
 
     private companion object {
