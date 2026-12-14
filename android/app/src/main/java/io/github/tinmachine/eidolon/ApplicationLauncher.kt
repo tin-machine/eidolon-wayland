@@ -85,35 +85,9 @@ private fun launch(state: LauncherUi, id: String) {
 }
 
 @Composable
-fun LauncherStrip(open: () -> Unit = NativeSessionHost::showLauncher) {
-    val state=NativeSessionHost.launcherUi.value
-    val focus=LocalFocusManager.current
-    Row(Modifier.fillMaxSize().padding(8.dp),horizontalArrangement=Arrangement.spacedBy(8.dp,Alignment.CenterHorizontally),
-        verticalAlignment=Alignment.CenterVertically) {
-        if(!state.linux) Button(modifier=Modifier.weight(1f),onClick={focus.clearFocus();NativeSessionHost.openTerminal()},colors=ButtonDefaults.buttonColors(containerColor=candy,contentColor=Color(0xFF28203D))) {
-            Text(">_ ターミナル")
-        } else Button(modifier=Modifier.weight(1f),enabled=state.canConnect || state.canInspect || state.canRecover || state.canStop,
-            onClick={focus.clearFocus();when {
-                state.canRecover -> NativeSessionHost.recoverLinuxDesktop()
-                state.canInspect -> NativeSessionHost.inspectLinuxDesktop()
-                state.canConnect -> NativeSessionHost.connect()
-                state.canStop -> NativeSessionHost.disconnect()
-            }}) {Text(when {state.canRecover -> "前回の回収";state.canInspect -> "アプリを確認";state.canConnect -> "Linuxへ接続";else -> "停止・切断"})}
-        for(entry in state.entries.filter {it.id!="terminal"}.take(2)) {
-            val source = if (state.linux) LauncherSource.UBUNTU else LauncherSource.TERMUX
-            val target = LauncherTarget.from(source, state, entry)
-            Button(modifier=Modifier.weight(1f),enabled=state.connected && entry.available && !state.busy && !NativeSessionHost.terminalBusy.value,
-                onClick={
-                    if (state.systemd) NativeSessionHost.openLauncherApp(target)
-                    else NativeSessionHost.guardAppLaunch(source, state, entry) { launch(state, entry.id) }
-                },
-                colors=ButtonDefaults.buttonColors(containerColor=Color(0xFFD6C6FF),contentColor=Color(0xFF28203D))) {
-                Text("${launcherIcon(entry.icon)} ${entry.label}",maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-            }
-        }
-        Button(modifier=Modifier.weight(1f),onClick=open,colors=ButtonDefaults.buttonColors(containerColor=Color(0xFFFFDF9E),contentColor=Color(0xFF28203D))) {
-            Text(if(state.linux) "Linuxアプリ" else "＋ アプリ")
-        }
+fun LauncherStrip(open: () -> Unit) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Button(onClick = open) { Text("アプリ") }
     }
 }
 

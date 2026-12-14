@@ -12,6 +12,8 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -32,7 +34,7 @@ internal class NativeTerminalPanel(
     private val context: Context,
     private val viewer: () -> Pose?,
     private val focused: () -> Boolean,
-    private val pickFont: (Int) -> Unit,
+    private val pickFont: (Int, Boolean) -> Unit,
     private val scene: () -> com.meta.spatial.runtime.Scene?,
 ) {
     private val ui = Handler(Looper.getMainLooper())
@@ -50,6 +52,15 @@ internal class NativeTerminalPanel(
                 prefs.getInt("shadowColor", 0).takeIf { prefs.contains("shadowColor") },
             )
         )
+    private var bindings by mutableStateOf(TerminalAction.entries.associateWith {
+        prefs.getString("shortcut.${it.name}", it.default) ?: it.default
+    })
+    private var keepExited by mutableStateOf(prefs.getBoolean("keepExited", false))
+    private val heldShortcuts = mutableMapOf<Pair<Int, Int>, Long>()
+    private var bodyName by mutableStateOf(prefs.getString("fontName4", null))
+    private var symbolName by mutableStateOf(prefs.getString("fontName5", null))
+    private var termuxFolder by mutableStateOf(false)
+    private var fontNotice by mutableStateOf("")
     private var entity: Entity? = null
     private var grip: NativeTerminalGrip? = null
     private var listener: Pair<SceneObject, Long>? = null
@@ -118,9 +129,10 @@ internal class NativeTerminalPanel(
                     presentation?.setCancelable(false)
                     presentation?.setCanceledOnTouchOutside(false)
                     presentation?.window?.let { window ->
+                        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
                         panelKeys =
                             PanelKeyboardBridge(view, window) { event ->
-                                if (!composing && !historyMode && entity?.id == panel.id) key(event)
+                                if (!historyMode && entity?.id == panel.id) key(event)
                                 else false
                             }
                     }
@@ -186,7 +198,12 @@ internal class NativeTerminalPanel(
                     TextButton(enabled = status == "接続済み", onClick = ::pasteClipboard) {
                         Text("貼り付け")
                     }
-                TextButton(onClick = { close() }) { Text("閉じる") }
+                val theme = NativeSessionHost.themeUi.value
+                val accent = if (theme.selection == "off") Color.White
+                    else theme.importedHud?.normalColor?.let { Color(it) } ?: Color(0xffffb2d0)
+                IconButton(onClick = ::close, modifier = Modifier.semantics { contentDescription = "専用端末を閉じる" }) {
+                    Text("×", color = accent, style = MaterialTheme.typography.headlineMedium)
+                }
             }
             if (composing) {
                 AndroidView(
@@ -196,6 +213,8 @@ internal class NativeTerminalPanel(
                         val view =
                             ImeEditorView(
                                 ctx,
+                                preImeKey = ::shortcut,
+                                japanese = true,
                                 onTransaction = { tx ->
                                     val accepted =
                                         acceptsIme(id, epoch) &&
@@ -214,7 +233,13 @@ internal class NativeTerminalPanel(
                             )
                         editor = view
                         view.contentDescription = "専用端末の日本語入力"
-                        view.post { if (acceptsIme(id, epoch)) view.performClick() }
+                        view.post {
+                            if (acceptsIme(id, epoch)) {
+                                view.requestFocus()
+                                view.context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)?.restartInput(view)
+                                view.performClick()
+                            }
+                        }
                         view
                     },
                     modifier = Modifier.fillMaxWidth().height(54.dp),
@@ -242,6 +267,7 @@ internal class NativeTerminalPanel(
                                     ::key,
                                 )
                                 .also {
+                                    it.preImeShortcut = ::shortcut
                                     screen = it
                                     it.frame = latest
                                     restoreRawFocus(it)
@@ -284,6 +310,14 @@ internal class NativeTerminalPanel(
     fun Settings() {
         Column(Modifier.fillMaxWidth().padding(8.dp)) {
             Text("専用ターミナル", style = MaterialTheme.typography.titleMedium, color = Color.White)
+            TerminalShortcutSettings(bindings) { action, value ->
+                bindings = bindings + (action to value)
+                prefs.edit().putString("shortcut.${action.name}", value).apply()
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("シェル終了後も窓を残す", color = Color.White)
+                Switch(keepExited, { keepExited = it; prefs.edit().putBoolean("keepExited", it).apply() })
+            }
             TerminalColorSetting(
                 "内側輪郭",
                 appearance.outline,
@@ -298,6 +332,10 @@ internal class NativeTerminalPanel(
                 { save(appearance.copy(shadow = it)) },
                 { save(appearance.copy(shadowColor = it)) },
             )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("フォントの場所", color = Color.White)
+                TextButton(onClick = { termuxFolder = !termuxFolder }) { Text(if (termuxFolder) "Termux ホーム" else "ダウンロード") }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("本文フォント", color = Color.White)
                 TextButton(
@@ -317,11 +355,11 @@ internal class NativeTerminalPanel(
                         when (appearance.textFont) {
                             0 -> "Utatane"
                             3 -> "Android 等幅"
-                            else -> "追加フォント"
+                            else -> bodyName ?: "追加した本文フォント"
                         }
                     )
                 }
-                TextButton(onClick = { pickFont(4) }) { Text("本文を追加") }
+                TextButton(onClick = { pickFont(4, termuxFolder) }) { Text("本文を追加") }
                 Text("記号", color = Color.White)
                 TextButton(
                     onClick = {
@@ -340,12 +378,19 @@ internal class NativeTerminalPanel(
                         when (appearance.symbols) {
                             2 -> "Symbols Nerd Font Mono"
                             -1 -> "本文と同じ"
-                            else -> "追加フォント"
+                            else -> symbolName ?: "追加した記号フォント"
                         }
                     )
                 }
-                TextButton(onClick = { pickFont(5) }) { Text("記号を追加") }
+                TextButton(onClick = { pickFont(5, termuxFolder) }) { Text("記号を追加") }
             }
+            Text("TTF / OTF（各32 MiBまで）。ZIP は展開してから選択します。追加すると同じ枠を置き換えます。", color = Color.White)
+            if (fontNotice.isNotEmpty()) Text(fontNotice, color = Color.White)
+            TextButton(onClick = {
+                for (i in fontRequests.indices) fontRequests[i]++
+                save(appearance.copy(textFont = 0, symbols = 2))
+                fontNotice = "本文と記号を既定に戻しました"
+            }) { Text("本文と記号を既定に戻す") }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("文字サイズ  ${appearance.px} px", color = Color.White)
                 TextButton(
@@ -373,8 +418,12 @@ internal class NativeTerminalPanel(
         if (slot !in 4..5) return
         val request = ++fontRequests[slot - 4]
         Thread {
-                val temp = java.io.File.createTempFile("terminal-font-", null, context.cacheDir)
+                val temp = runCatching { java.io.File.createTempFile("terminal-font-", null, context.filesDir) }.getOrElse { ui.post { fontError() }; return@Thread }
                 try {
+                    val column = android.provider.OpenableColumns.DISPLAY_NAME
+                    val name = context.contentResolver.query(uri, arrayOf(column), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    }?.filterNot { it.isISOControl() }?.take(96)?.takeIf { it.isNotBlank() } ?: "追加フォント"
                     context.contentResolver.openInputStream(uri)!!.use { input ->
                         temp.outputStream().use { out ->
                             val buffer = ByteArray(32768)
@@ -398,10 +447,15 @@ internal class NativeTerminalPanel(
                                 java.nio.file.StandardCopyOption.ATOMIC_MOVE,
                                 java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                             )
+                            prefs.edit().putString("fontName$slot", name).apply()
+                            if (slot == 4) bodyName = name else symbolName = name
+                            fontNotice = "${if (slot == 4) "本文" else "記号"}に $name を適用しました"
                             if (slot == 4) save(appearance.copy(textFont = slot))
                             else save(appearance.copy(symbols = slot))
                             screen?.fontsChanged()
                         } catch (_: Exception) {
+                            if (fontFile(slot).exists()) NativeBridge.nativeTerminalSetFont(slot, fontFile(slot).path)
+                            screen?.fontsChanged()
                             fontError()
                         } finally {
                             temp.delete()
@@ -416,8 +470,8 @@ internal class NativeTerminalPanel(
     }
 
     private fun fontError() {
-        android.widget.Toast.makeText(context, "フォントを読み込めませんでした", android.widget.Toast.LENGTH_SHORT)
-            .show()
+        fontNotice = "読み込めませんでした。展開済みの TTF / OTF とサイズを確認してください。"
+        notice(fontNotice)
     }
 
     private var pendingShow = false
@@ -428,10 +482,15 @@ internal class NativeTerminalPanel(
             return
         }
         pendingShow = false
-        if (entity != null) return
         val eye = viewer() ?: return
         val center = (eye * Pose(Vector3(.42f, .02f, 1.5f))).t
         val pose = ViewerPanelPlacement.facing(eye.t, center) ?: return
+        entity?.let { existing ->
+            grip?.cancel()
+            setAbsoluteTransform(existing, pose)
+            if (session != 0L && !composing && !historyMode) requestRawFocus()
+            return
+        }
         for (slot in 4..5) {
             val f = fontFile(slot)
             if (f.exists()) NativeBridge.nativeTerminalSetFont(slot, f.path)
@@ -557,6 +616,10 @@ internal class NativeTerminalPanel(
                         }
                     if (status != label) Log.i(TAG, "PTY state=${f.status}")
                     status = label
+                    if (f.status.startsWith("exit ") && !keepExited) {
+                        close()
+                        return@post
+                    }
                 }
                 ensureSession()
                 ui.postDelayed(
@@ -695,33 +758,43 @@ internal class NativeTerminalPanel(
             enqueueInput(id) { NativeBridge.nativePtyKey(id, code, mods) == 1 }
         }
 
+    fun awaitingEditorFocus() = composing && editor?.hasWindowFocus() != true
+
+    private fun shortcut(event: KeyEvent): Boolean {
+        val press = event.deviceId to event.keyCode
+        if (heldShortcuts[press] == event.downTime) {
+            if (event.action == KeyEvent.ACTION_UP) heldShortcuts.remove(press)
+            return true
+        }
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0 || event.isCanceled ||
+            historyMode || !active || !focused() || status != "接続済み" || inputEpoch?.let(NativeSessionHost::ownsTerminalKeys) != true) return false
+        val label = ShortcutChord.fromEvent(event)?.label ?: return false
+        val action = bindings.entries.firstOrNull { it.value == label }?.key ?: return false
+        if (composing && action != TerminalAction.IME) return false
+        heldShortcuts[press] = event.downTime
+        when (action) {
+            TerminalAction.IME -> toggleIme()
+            TerminalAction.HISTORY -> openHistory()
+            TerminalAction.PASTE -> pasteClipboard()
+        }
+        return true
+    }
+
     fun key(event: KeyEvent): Boolean {
+        if (shortcut(event)) return true
         val epoch = inputEpoch ?: return false
         if (historyMode || !active || !focused() || !NativeSessionHost.ownsTerminalKeys(epoch)) {
             inputEpoch = null
             return false
         }
         if (session == 0L || status != "接続済み" || composing) return false
-        if (event.isShiftPressed && event.keyCode == KeyEvent.KEYCODE_SPACE) {
-            if (event.action == KeyEvent.ACTION_UP) toggleIme()
-            return true
-        }
-        if (
-            event.isCtrlPressed &&
-                event.isShiftPressed &&
-                event.keyCode in listOf(KeyEvent.KEYCODE_V, KeyEvent.KEYCODE_F)
-        ) {
-            if (event.action == KeyEvent.ACTION_UP) {
-                if (event.keyCode == KeyEvent.KEYCODE_V) pasteClipboard() else openHistory()
-            }
-            return true
-        }
         return sendKey(session, event)
     }
 
     fun setActive(value: Boolean) {
         active = value
         if (!value) {
+            heldShortcuts.clear()
             returnFocusToSession = 0L
             endIme()
             inputEpoch = null
@@ -744,6 +817,7 @@ internal class NativeTerminalPanel(
 
     private fun endSession() {
         generation++
+        heldShortcuts.clear()
         returnFocusToSession = 0L
         openPending = false
         val id = session

@@ -34,3 +34,13 @@ internal enum class SettingsRoute(val id: String, val label: String) {
 
     fun entry() = LauncherEntry(id, if (this == TOP) label else "設定 › $label", "builtin:settings", true, null)
 }
+
+internal enum class TerminalLauncher(val id: String, val label: String) {
+    TERMUX("terminal.termux", "専用端末 · Termux"),
+    OUTLINE("terminal.outline", "文字輪郭 PoC");
+
+    fun entry() = LauncherEntry(id, label, "builtin:terminal", true, null)
+    companion object {
+        fun available(debug: Boolean) = entries.filter { it != OUTLINE || debug }
+    }
+}

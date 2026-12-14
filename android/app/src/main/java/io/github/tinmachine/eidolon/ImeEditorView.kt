@@ -25,6 +25,7 @@ class ImeEditorView(
     private val canEditGeneration: (Long) -> Boolean = { true },
     private val preImeKey: (KeyEvent) -> Boolean = { false },
     private val windowFocusChanged: (Boolean) -> Unit = {},
+    private val japanese: Boolean = false,
     private val showKeyboardOnClick: () -> Boolean = { true },
 ) : View(context) {
     private data class HeldKey(val device: Int, val scan: Int, val code: Int)
@@ -116,6 +117,7 @@ class ImeEditorView(
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         if (permanentlyClosed) return null
         val offer = editor.offerConnection()
+        if (japanese) outAttrs.hintLocales = android.os.LocaleList(java.util.Locale.JAPANESE)
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         outAttrs.imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_FULLSCREEN or
             EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_FLAG_NO_ENTER_ACTION

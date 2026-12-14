@@ -14,6 +14,10 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Alignment
@@ -63,7 +67,7 @@ class MainActivity : AppSystemActivity() {
             depthScale = if (id == R.id.settings_panel) ViewerPanelPlacement.DepthScale.WINDOW else ViewerPanelPlacement.DepthScale.CONTROLS)
         fixedPanelGrips[id] = GripBinding(obj, grip)
     }
-    private var panel: Entity? = null
+    private var sceneRequests: kotlinx.coroutines.CoroutineScope? = null
     private var launcher: Entity? = null
     private val keyboardPanels = mutableListOf<PanelKeyboardBridge>()
     private val deviceMetrics by lazy { DeviceMetrics(applicationContext,NativeSessionHost::publishDeviceMetrics) }
@@ -314,12 +318,6 @@ class MainActivity : AppSystemActivity() {
         scene.setViewOrigin(0f, 0f, 0f, 0f)
         val eye = runCatching { scene.getViewerPose().t }.getOrNull()
         fun initial(center: Vector3) = eye?.let { ViewerPanelPlacement.facing(it, center) } ?: Pose(center)
-        if (panel == null) {
-            panel = Entity.create(listOf(
-                Panel(R.id.phase0_panel),
-                Transform(initial(Vector3(CONTROL_X, CONTROL_Y, CONTROL_Z))),
-            ))
-        }
         if(launcher==null) {
             launcher=Entity.create(listOf(
                 Panel(R.id.terminal_launcher_panel),Transform(initial(Vector3(-.80f,1.05f,1.75f))),
@@ -338,44 +336,24 @@ class MainActivity : AppSystemActivity() {
         refreshMouseScene()
         TerminalImeController.sceneReady {scene}
         BuildHooks.sceneReady(nativePanels,{scene},{recreate()})
+        sceneRequests?.cancel()
+        sceneRequests = MainScope().also { scope ->
+            scope.launch {
+                snapshotFlow { NativeSessionHost.pendingSettings.value to NativeSessionHost.pendingTerminal.value }
+                    .collect { dispatchPanelRequests() }
+            }
+            scope.launch {
+                snapshotFlow { NativeSessionHost.launcherExpanded.value }.collect { if (it && ownsScene()) spatialLauncher.showRequestedShelf() }
+            }
+            scope.launch {
+                snapshotFlow { NativeSessionHost.faultNotices.firstOrNull() }.collect { updateFaultWindow() }
+            }
+        }
         openPendingSharedVideo()
-        Log.i(TAG, "scene_ready version=${BuildConfig.VERSION_CODE} panel=${panel?.id}")
+        Log.i(TAG, "scene_ready version=${BuildConfig.VERSION_CODE} launcher=${launcher?.id}")
     }
 
     override fun registerPanels(): List<PanelRegistration> = listOf(
-        ComposeViewPanelRegistration(
-            R.id.phase0_panel,
-            composeViewCreator = { _, context ->
-                Log.i(TAG, "panel_created version=${BuildConfig.VERSION_CODE}")
-                ComposeView(context).apply {
-                    setContent {
-                        MaterialTheme {
-                            LaunchedEffect(NativeSessionHost.faultNotices.firstOrNull()) { updateFaultWindow() }
-                            LaunchedEffect(NativeSessionHost.pendingSettings.value) { openPendingSettings() }
-                            ControlPanel(
-                                ::allowTermux, ::openTermux, mouse.enabled.value,
-                                { if (ownsScene()) mouse.toggle() }, ::openYouTube,
-                                launcherControls = { spatialLauncher.Presets() }, openOutline = outlinePanel::show, openNativeTerminal = terminalPanel::show,
-                            ) { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) }
-                        }
-                    }
-                }
-            },
-            settingsCreator = {
-                UIPanelSettings(
-                    shape = QuadShapeOptions(width = 1.2f, height = 0.8f),
-                    display = DpPerMeterDisplayOptions(),
-                    style = PanelStyleOptions(themeResourceId = R.style.EidolonTheme),
-                )
-            },
-            panelSetupWithComposeView = { view, obj, _ -> view.post {
-                if(ownsScene()) obj.display?.presentation?.window?.let { window ->
-                    bindGrip(R.id.phase0_panel, obj)
-                    mouse.track(view)
-                    keyboardPanels.add(PanelKeyboardBridge(view,window, linuxKeys = true) {event -> ownsScene() && (terminalPanel.key(event) || mouse.key(event) || keyboard.dispatch(event,"control"))})
-                }
-            } },
-        ),
         ComposeViewPanelRegistration(
             R.id.app_fault_panel,
             composeViewCreator = { owner, context -> ComposeView(context).apply {
@@ -411,6 +389,11 @@ class MainActivity : AppSystemActivity() {
                             onClose = close,
                         ) { section ->
                             if(section==SettingsRoute.APPEARANCE) terminalPanel.Settings()
+                            if(section==SettingsRoute.KEYBOARD) {
+                                WorkspaceInputControls(mouse.enabled.value) { mouse.toggle() }
+                            }
+                            if(section==SettingsRoute.CONNECTIONS) WorkspaceConnectionControls()
+                            if(section==SettingsRoute.DIAGNOSTICS) Text("Eidolon · Build ${BuildConfig.VERSION_CODE}")
                             SettingsSection(section, ::chooseTheme, ::allowTermux,
                                 { TermuxServiceSettings(this@MainActivity, settingsResumeCount.intValue, ::openTermux) },
                                 hud, windowMotion, ::playMotionPreview, motionPreview::cancel,
@@ -449,7 +432,7 @@ class MainActivity : AppSystemActivity() {
                     LauncherStrip(spatialLauncher::open)
                 }
             }}},
-            settingsCreator={UIPanelSettings(shape=QuadShapeOptions(width=1.05f,height=.22f),
+            settingsCreator={UIPanelSettings(shape=QuadShapeOptions(width=.34f,height=.16f),
                 display=DpPerMeterDisplayOptions(),style=PanelStyleOptions(themeResourceId=R.style.EidolonTheme))},
             panelSetupWithComposeView = { view, obj, _ -> view.post {
                 if(ownsScene()) obj.display?.presentation?.window?.let { window ->
@@ -473,11 +456,14 @@ class MainActivity : AppSystemActivity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun chooseTerminalFont(slot: Int) {
+    private fun chooseTerminalFont(slot: Int, termuxFolder: Boolean) {
         try {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*"
+                putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,
+                    if (termuxFolder) android.provider.DocumentsContract.buildDocumentUri("com.termux.documents", "/data/data/com.termux/files/home")
+                    else android.provider.DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download"))
             }, if (slot == 4) 4202 else 4203)
         } catch (_: android.content.ActivityNotFoundException) {
             android.widget.Toast.makeText(this, "ファイル選択を開けませんでした", android.widget.Toast.LENGTH_SHORT).show()
@@ -592,7 +578,7 @@ class MainActivity : AppSystemActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         mouse.focusChanged()
-        if (!hasFocus && ownsScene() && !TerminalImeController.awaitingEditorFocus()) {
+        if (!hasFocus && ownsScene() && !TerminalImeController.awaitingEditorFocus() && !terminalPanel.awaitingEditorFocus()) {
             keyboard.resetShortcutState()
             TerminalImeController.externalLoss()
             NativeSessionHost.resetInput()
@@ -627,6 +613,18 @@ class MainActivity : AppSystemActivity() {
         val center = (eye * Pose(Vector3(0f, .12f, 1.35f))).t
         val pose = ViewerPanelPlacement.facing(eye.t, center) ?: return
         faultWindow = Entity.create(listOf(Panel(R.id.app_fault_panel), Transform(pose)))
+    }
+
+    private fun dispatchPanelRequests() {
+        if (!ownsScene() || !resumed || observedXr != "FOCUSED") return
+        openPendingSettings()
+        val target = NativeSessionHost.pendingTerminal.value ?: return
+        NativeSessionHost.pendingTerminal.value = null
+        spatialLauncher.openSettingsRoute(SettingsRoute.TOP)
+        when (target) {
+            TerminalLauncher.TERMUX -> terminalPanel.show()
+            TerminalLauncher.OUTLINE -> if (BuildConfig.DEBUG) outlinePanel.show()
+        }
     }
 
     private fun openPendingSettings() {
@@ -671,8 +669,8 @@ class MainActivity : AppSystemActivity() {
         outlinePanel.setVisible(focused)
         if (focused && !staticPanelsFaced) {
             val eye = runCatching { scene.getViewerPose().t }.getOrNull()
-            if (eye != null && panel != null && launcher != null) {
-                val panels = listOfNotNull(panel, launcher)
+            if (eye != null && launcher != null) {
+                val panels = listOfNotNull(launcher)
                 val poses = panels.map { ViewerPanelPlacement.facing(eye, it.getComponent<Transform>().transform.t) }
                 if (poses.all { it != null }) {
                     panels.zip(poses).forEach { (body, pose) -> body.setComponent(Transform(checkNotNull(pose))) }
@@ -689,7 +687,10 @@ class MainActivity : AppSystemActivity() {
         }
         mouse.setFocusedScene(xrScene.takeIf { focused })
         spatialLauncher.setActive(focused)
-        if (focused) openPendingSettings()
+        if (focused) {
+            if (NativeSessionHost.launcherExpanded.value) spatialLauncher.showRequestedShelf()
+            dispatchPanelRequests()
+        }
     }
 
     override fun onSpatialShutdown() {
@@ -716,8 +717,8 @@ class MainActivity : AppSystemActivity() {
         keyboardPanels.forEach {it.close()};keyboardPanels.clear()
         nativePanels.close()
         launcher?.destroy();launcher=null
-        panel?.destroy()
-        panel = null
+        sceneRequests?.cancel()
+        sceneRequests = null
         Log.i(TAG, "spatial_shutdown version=${BuildConfig.VERSION_CODE}")
         super.onSpatialShutdown()
     }
