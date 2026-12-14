@@ -729,3 +729,153 @@ pub extern "system" fn Java_io_github_tinmachine_eidolon_DebugNativeBridge_nativ
     env.with_env(|_| -> jni::errors::Result<i32> { panic!("synthetic runtime panic") })
         .resolve_with::<BridgePolicy, _>(|| handle)
 }
+
+fn terminal_size(
+    cols: jint,
+    rows: jint,
+    width: jint,
+    height: jint,
+) -> eidolon_transport::pty::Size {
+    eidolon_transport::pty::Size {
+        cols: cols as u32,
+        rows: rows as u32,
+        width: width as u32,
+        height: height as u32,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyOpen(
+    mut env: EnvUnowned<'_>,
+    _: JClass<'_>,
+    source: jlong,
+    cols: jint,
+    rows: jint,
+    width: jint,
+    height: jint,
+) -> jlong {
+    env.with_env(|_| -> jni::errors::Result<i64> {
+        Ok(global()
+            .guarded(source, |r| r.termux_pty_endpoint())
+            .ok()
+            .flatten()
+            .map(|ep| crate::terminal::open(ep, terminal_size(cols, rows, width, height)))
+            .unwrap_or(0))
+    })
+    .resolve_with::<BridgePolicy, _>(|| source)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyPoll<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    id: jlong,
+) -> JString<'a> {
+    env.with_env(|env| match crate::terminal::poll(id) {
+        Some(frame) => JString::from_str(env, frame),
+        None => Ok(JString::null()),
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyResize(
+    mut env: EnvUnowned<'_>,
+    _: JClass<'_>,
+    id: jlong,
+    cols: jint,
+    rows: jint,
+    width: jint,
+    height: jint,
+) -> jint {
+    env.with_env(|_| -> jni::errors::Result<i32> {
+        Ok(crate::terminal::resize(id, terminal_size(cols, rows, width, height)) as i32)
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyKey(
+    mut env: EnvUnowned<'_>,
+    _: JClass<'_>,
+    id: jlong,
+    code: jint,
+    mods: jint,
+) -> jint {
+    env.with_env(|_| -> jni::errors::Result<i32> {
+        Ok(crate::terminal::key(id, code, mods) as i32)
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyHistory<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    id: jlong,
+) -> JString<'a> {
+    env.with_env(|env| match crate::terminal::history(id) {
+        Some(text) => JString::from_str(env, text),
+        None => Ok(JString::null()),
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyText(
+    mut env: EnvUnowned<'_>,
+    _: JClass<'_>,
+    id: jlong,
+    text: JString<'_>,
+    paste: jint,
+) -> jint {
+    env.with_env(|env| -> jni::errors::Result<i32> {
+        if text.as_char_sequence().length(env)? > 16384 {
+            return Ok(0);
+        }
+        Ok(crate::terminal::input_text(id, &text.try_to_string(env)?, paste != 0) as i32)
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyClose(
+    mut env: EnvUnowned<'_>,
+    _: JClass<'_>,
+    id: jlong,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        crate::terminal::close(id);
+        Ok(())
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeTerminalGlyph<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    slot: jint,
+    code: jint,
+    size: jint,
+) -> JByteArray<'a> {
+    env.with_env(|env| match crate::terminal_glyph::glyph(slot, code, size) {
+        Some(bytes) => env.byte_array_from_slice(&bytes),
+        None => Ok(JByteArray::null()),
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeTerminalSetFont<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    slot: jint,
+    path: JString<'a>,
+) -> jint {
+    env.with_env(|env| {
+        let path = path.try_to_string(env)?;
+        Ok::<i32, jni::errors::Error>(crate::terminal_glyph::set_font(slot, &path) as i32)
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
+}

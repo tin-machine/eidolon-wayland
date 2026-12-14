@@ -7,6 +7,7 @@ import subprocess
 root = Path(__file__).resolve().parents[1]
 lock = json.loads((root / "native/deps.lock.json").read_text())
 subprocess.run(["python3", str(root / "scripts/prepare-smithay")], check=True)
+subprocess.run(["python3", str(root / "scripts/prepare-wezterm")], check=True)
 metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version=1", "--filter-platform", "aarch64-linux-android"], cwd=root))
 packages = {p["id"]: p for p in metadata["packages"]}
 active = {node["id"]: node for node in metadata["resolve"]["nodes"]}

@@ -17,6 +17,7 @@ internal fun ControlPanel(
     toggleMouse: () -> Unit,
     youtube: (YouTubeLink, Boolean) -> Unit,
     openOutline: () -> Unit,
+    openNativeTerminal: () -> Unit,
     launcherControls: @Composable () -> Unit = {},
     anchorControls: @Composable (restoring: Boolean) -> Unit,
 ) {
@@ -46,6 +47,7 @@ internal fun ControlPanel(
                 else Button(enabled=launcher.canConnect,onClick={NativeSessionHost.connect()}) {Text("Linuxへ接続")}
                 if(launcher.canStop) Button(onClick={NativeSessionHost.disconnect()}) {Text("停止・切断")}
             } else Button(onClick={NativeSessionHost.openTerminal()}) {Text("ターミナルを開く")}
+            Button(onClick=openNativeTerminal) {Text("専用端末 · Termux")}
             if (BuildConfig.DEBUG) Button(onClick=openOutline) {Text("文字輪郭 PoC")}
             Button(onClick={NativeSessionHost.showLauncher()}) {Text("アプリ")}
             if(!linux && NativeSessionHost.terminalBusy.value) Button(onClick={NativeSessionHost.disconnect()}) {Text("取消")}

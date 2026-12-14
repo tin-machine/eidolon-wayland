@@ -24,7 +24,7 @@ def source_files(root=ROOT):
              "scripts/linux/eidolon_linux_process_owner.py",
              "scripts/fixtures/gtk3-desktop-demo.c",
              "scripts/fixtures/gtk3-interaction-fixture.c",
-             "scripts/build-native-deps", "scripts/check-native-deps", "scripts/native-keymap-generator.c", "scripts/prepare-smithay",
+             "scripts/build-native-deps", "scripts/check-native-deps", "scripts/native-keymap-generator.c", "scripts/prepare-smithay", "scripts/prepare-wezterm",
              "scripts/build-waypipe", "scripts/waypipe_build.py", "scripts/build-wayland-fixture"]
     paths = {root / p for p in fixed if (root / p).is_file()}
     for folder in ["native", "android/app/src", "android/gradle"]:

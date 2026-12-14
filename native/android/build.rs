@@ -13,6 +13,18 @@ fn git(root: &std::path::Path, args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        // FreeType と libz-sys はどちらも -lz を指定する。NDK の静的版だけを
+        // 検索パスに置き、ほかの Android ライブラリの選択には影響させない。
+        let libs = PathBuf::from(env::var_os("CARGO_NDK_SYSROOT_LIBS_PATH").expect("cargo ndk"));
+        let archive = libs.join("libz.a");
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        println!("cargo:rerun-if-env-changed=CARGO_NDK_SYSROOT_LIBS_PATH");
+        println!("cargo:rerun-if-changed={}", archive.display());
+        std::fs::copy(archive, out.join("libz.a")).expect("copy NDK static zlib");
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-cdylib-link-arg=-Wl,--exclude-libs,libz.a");
+    }
     for key in [
         "EIDOLON_BUILD_INFO_JSON",
         "EIDOLON_SOURCE_COMMIT",
