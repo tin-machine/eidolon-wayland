@@ -297,10 +297,10 @@ mod tests {
     use super::*;
     use crate::forward::openssh::OpenSsh;
 
-    async fn first_failure(ssh: &OpenSsh) -> Failure {
+    async fn open_test_pty(ssh: &OpenSsh) -> Pty {
         let cancel = CancellationToken::new();
         let (endpoint, mut requests) = Endpoint::channel(&cancel);
-        let mut pty = endpoint
+        let pty = endpoint
             .open(Size {
                 cols: 80,
                 rows: 24,
@@ -309,6 +309,10 @@ mod tests {
             })
             .unwrap();
         start(&ssh.client, requests.recv().await.unwrap()).await;
+        pty
+    }
+
+    async fn first_failure(mut pty: Pty) -> Failure {
         timeout(Duration::from_secs(10), async {
             while let Some(event) = pty.events.recv().await {
                 match event {
@@ -335,13 +339,46 @@ mod tests {
             None
         })
         .await;
-        assert_eq!(first_failure(&ssh).await, Failure::PtyRejected);
+        assert_eq!(
+            first_failure(open_test_pty(&ssh).await).await,
+            Failure::PtyRejected
+        );
     }
 
     #[tokio::test]
     async fn reports_shell_killed_by_signal_without_normal_exit() {
-        let ssh = OpenSsh::with_forced_command(|_| Some("kill -TERM $$".into())).await;
-        assert_eq!(first_failure(&ssh).await, Failure::ExitSignal);
+        let ssh = OpenSsh::with_forced_command(|dir| {
+            let script = dir.join("test-shell");
+            std::fs::write(&script, "kill -TERM $$\n").unwrap();
+            Some(format!("exec /bin/sh {}", script.display()))
+        })
+        .await;
+        assert_eq!(
+            first_failure(open_test_pty(&ssh).await).await,
+            Failure::ExitSignal
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_lost_connection_before_exit_status() {
+        let ssh = OpenSsh::with_forced_command(|_| Some("exec /bin/cat".into())).await;
+        let mut pty = open_test_pty(&ssh).await;
+        timeout(Duration::from_secs(8), async {
+            loop {
+                match pty.events.recv().await {
+                    Some(Event::Ready) => break,
+                    Some(Event::Output(_)) => continue,
+                    _ => panic!("shell did not become ready"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        ssh.client
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "en")
+            .await
+            .unwrap();
+        assert_eq!(first_failure(pty).await, Failure::MissingExitStatus);
     }
 
     #[tokio::test]
