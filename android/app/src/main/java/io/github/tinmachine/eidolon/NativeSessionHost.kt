@@ -138,6 +138,7 @@ object NativeSessionHost {
     internal val launcherConnectionsUi = mutableStateOf<List<LauncherConnection>>(emptyList())
     internal val launcherConnectionMessage = mutableStateOf("")
     internal val pendingSettings = mutableStateOf<SettingsRoute?>(null)
+    internal val pendingTerminal = mutableStateOf<TerminalLauncher?>(null)
     internal val shownSettings = mutableStateOf<SettingsRoute?>(null)
     internal val handTapSettingsShown = mutableStateOf(false)
 
@@ -654,7 +655,7 @@ object NativeSessionHost {
     private fun secondarySnapshot(runtime: Long): JSONObject? = linuxSessions.firstOrNull { it.handle == runtime }?.snapshot ?:
         additionalTermux.firstOrNull { it.handle == runtime }?.snapshot ?: termuxShelf.snapshot?.takeIf { runtime == termuxShelf.handle }
     private val builtInShelf by lazy {
-        LauncherUi(connected = true, catalogComplete = true, entries = SettingsRoute.entries.map(SettingsRoute::entry))
+        LauncherUi(connected = true, catalogComplete = true, entries = TerminalLauncher.available(BuildConfig.DEBUG).map(TerminalLauncher::entry) + SettingsRoute.entries.map(SettingsRoute::entry))
     }
 
     internal fun shelfState(source: LauncherSource): LauncherUi = when {
@@ -876,7 +877,9 @@ object NativeSessionHost {
 
     private fun dispatchShelfApp(source: LauncherSource, state: LauncherUi, entry: LauncherEntry, background: FootBackground?) {
         if (source == LauncherSource.EIDOLON) {
-            SettingsRoute.entries.firstOrNull { it.id == entry.id }?.let(::openSettings)
+            val terminal = TerminalLauncher.available(BuildConfig.DEBUG).firstOrNull { it.id == entry.id }
+            if (terminal != null) pendingTerminal.value = terminal
+            else SettingsRoute.entries.firstOrNull { it.id == entry.id }?.let(::openSettings)
             return
         }
         if (source.linux && source != LauncherSource.UBUNTU) {

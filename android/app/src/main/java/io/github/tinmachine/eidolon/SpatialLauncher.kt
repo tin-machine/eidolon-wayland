@@ -176,6 +176,8 @@ internal class SpatialLauncher(
     private val movingShortcut = mutableStateOf<Long?>(null)
     private var shortcutClickBlockedUntil = 0L
     private var active = false
+    private val menuPress = LeftMenuPress()
+    private val leftMenuSettings = mutableStateOf(preferences.getBoolean("leftMenuSettings", false))
     private var reportedInputError = false
     private var lastInputFrameMs = 0L
     private val frame = object : Runnable {
@@ -184,6 +186,7 @@ internal class SpatialLauncher(
             try {
                 val now = SystemClock.elapsedRealtime()
                 if (lastInputFrameMs != 0L && now - lastInputFrameMs > 150L) {
+                    menuPress.reset()
                     // Drop stale grip samples, but keep the selected app available for another grab.
                     if (handleDrag.owner != null) InputDebugLog.record { "handle_cancel reason=stale_frame" }
                     cancelShortcutMove()
@@ -194,6 +197,11 @@ internal class SpatialLauncher(
                     handTap.reset()
                 }
                 lastInputFrameMs = now
+                if (leftMenuSettings.value) {
+                    val left = controllers.eval().firstOrNull { it.getComponent<AvatarAttachment>().type == "left_controller" }
+                    val down = left?.let(::physicalController)?.buttonState?.let { it and ButtonBits.ButtonMenu != 0 }
+                    if (menuPress.sample(down, now)) NativeSessionHost.openSettings(SettingsRoute.TOP)
+                }
                 scene?.let { sdk -> shelfAnchor.tick(sdk) { restored ->
                     pinnedPose = restored
                     explicitlyPinned = true
@@ -433,6 +441,14 @@ internal class SpatialLauncher(
 
     @Composable
     fun Presets() {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("左コントローラーのメニュー短押しで設定", color = Color.White)
+            androidx.compose.material3.Switch(leftMenuSettings.value, { enabled ->
+                menuPress.reset()
+                leftMenuSettings.value = enabled
+                preferences.edit().putBoolean("leftMenuSettings", enabled).apply()
+            })
+        }
         val expanded = remember { mutableStateOf(false) }
         val colors = ButtonDefaults.outlinedButtonColors(
             contentColor = Color(0xFFD6C6FF),
@@ -589,6 +605,7 @@ internal class SpatialLauncher(
     fun setActive(value: Boolean) {
         if (active == value) return
         active = value
+        menuPress.reset()
         handler.removeCallbacks(frame)
         lastInputFrameMs = 0L
         if (value) {
@@ -617,6 +634,10 @@ internal class SpatialLauncher(
         NativeSessionHost.shelfHostFilter.value = source.profile
         if (!active || !live() || preset.value == LauncherPreset.STANDARD) NativeSessionHost.showLauncher()
         else summon()
+    }
+
+    fun showRequestedShelf() {
+        if (active && live()) summon(force = preset.value == LauncherPreset.STANDARD)
     }
 
     fun open() {
@@ -743,13 +764,13 @@ internal class SpatialLauncher(
 
     private fun showShelf(location: Pose) {
         if (!active || !live() || !valid(location)) return
+        NativeSessionHost.launcherExpanded.value = false
         val existing = shelf
         if (existing != null) {
             NativeSessionHost.refreshVisibleShelf()
             existing.setComponent(Transform(location))
             return
         }
-        NativeSessionHost.launcherExpanded.value = false
         shelf = Entity.create(listOf(Panel(R.id.spatial_app_shelf), Transform(location)))
         NativeSessionHost.spatialShelfOpen = true
         NativeSessionHost.refreshVisibleShelf()
