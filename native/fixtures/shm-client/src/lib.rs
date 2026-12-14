@@ -241,11 +241,11 @@ pub fn run_with_app_id_mutation(
     ftruncate(&fd, (WIDTH * HEIGHT * 4) as i64).map_err(|_| "MEMFD_SIZE")?;
     let file = File::from(fd);
     if mode == Mode::OversizedPool {
-        let _ = shm.create_pool(file.as_fd(), 320 * 1024 * 1024 + 1, &qh, ());
+        let _ = shm.create_pool(file.as_fd(), 1024 * 1024 * 1024 + 1, &qh, ());
     } else if mode == Mode::PoolLimit {
         let mut buffers = vec![];
-        // 保持中bufferのleaseで16poolを使い切り、17件目のwire拒否を要求する。
-        for _ in 0..17 {
+        // 保持中の buffer が 64 個の pool を参照した状態で、次の要求を検査する。
+        for _ in 0..=64 {
             let pool = shm.create_pool(file.as_fd(), 4096, &qh, ());
             buffers.push(pool.create_buffer(
                 0,

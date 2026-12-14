@@ -901,10 +901,49 @@ def terminal_shell(home, nonce, terminal, mode='foot'):
     if mode == 'application':
         definition = terminal_application_read(directory, terminal, consume=True)
         command, cwd = LauncherCatalog(home).command(definition)
+        executable = command[0]
+        # Termux env is a coreutils applet. Execute the validated binary but pass
+        # the configured executable (or interpreter) name for argv[0] dispatch.
+        command[0] = str(catalog_path(home, definition.get('interpreter', definition['executable'])))
         os.chdir(cwd)
     else:
         command = shell_command(mode)
-    os.execve(command[0], command, env)
+        executable = command[0]
+    os.execve(executable, command, env)
+
+
+def supervised_terminal_application(home, nonce, terminal):
+    """foot --hold の端末へ実際の wait status と終了までの使用量を残す。"""
+    # The child keeps the foreground PTY and registers its own PID before exec.
+    # Both receive keyboard signals. Let the parent finish wait4 after Ctrl+C.
+    interactive = {signal.SIGINT, signal.SIGQUIT}
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, interactive)
+    try:
+        pid = os.fork()
+    except OSError:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        raise
+    if pid == 0:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        try:
+            terminal_shell(home, nonce, terminal, 'application')
+        except Exception:
+            print('Eidolon: 登録アプリを起動できませんでした。', file=sys.stderr, flush=True)
+        os._exit(1)
+    handlers = {sig: signal.signal(sig, signal.SIG_IGN) for sig in interactive}
+    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    try:
+        _, status, usage = os.wait4(pid, 0)
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    code = os.waitstatus_to_exitcode(status)
+    if code and code not in {-signal.SIGHUP, -signal.SIGINT, -signal.SIGTERM}:
+        reason = (f'シグナル {-code}（{signal.strsignal(-code)}）' if code < 0 else f'終了コード {code}')
+        print(f'\n[Eidolon {time.strftime("%H:%M:%S")}] アプリが {reason} で終了しました。'
+              f'\n最大RSS {usage.ru_maxrss / 1024:.1f} MiB　累積CPU '
+              f'{usage.ru_utime + usage.ru_stime:.2f} 秒', file=sys.stderr, flush=True)
+    return 128 - code if code < 0 else code
 
 
 def terminal_application_path(directory, terminal):
@@ -2320,9 +2359,11 @@ def supervise(home, nonce, control_fd, emit, *, lease_seconds=60.0, grace_second
 
 def main(argv):
     os.umask(0o077)
-    if len(argv) == 3 and argv[0] in {'terminal-shell', 'terminal-fixture', 'terminal-app'}:
+    if len(argv) == 3 and argv[0] == 'terminal-app':
+        raise SystemExit(supervised_terminal_application(Path.home(), argv[1], argv[2]))
+    if len(argv) == 3 and argv[0] in {'terminal-shell', 'terminal-fixture'}:
         terminal_shell(Path.home(), argv[1], argv[2],
-                       {'terminal-shell': 'foot', 'terminal-fixture': 'foot_fixture', 'terminal-app': 'application'}[argv[0]])
+                       {'terminal-shell': 'foot', 'terminal-fixture': 'foot_fixture'}[argv[0]])
         return
     if len(argv) == 3 and argv[0] == 'register-tmux':
         directory = owned(Path.home(), argv[1])

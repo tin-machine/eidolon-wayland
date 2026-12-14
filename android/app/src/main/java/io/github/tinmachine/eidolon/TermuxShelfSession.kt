@@ -110,7 +110,7 @@ internal class TermuxShelfSession(
         if (handle != 0L) {
             queuedApp = QueuedApp(id, expected.revision, background, tryAnotherWorkspace)
             val entry = expected.entries.first { it.id == id }
-            attempt = failures.begin(launcherAppKey(LauncherSource.TERMUX, expected, entry))
+            attempt = failures.begin(launcherAppKey(LauncherSource.TERMUX, expected, entry), entry.label)
         }
     }
 
@@ -181,7 +181,7 @@ internal class TermuxShelfSession(
                 .put(GuiSessionPolicy.WireField, NativeSessionHost.guiSessionPolicy.seconds)
             "start_app"
         }
-        if (attempt == null) attempt = failures.begin(launcherAppKey(LauncherSource.TERMUX, expected, entry))
+        if (attempt == null) attempt = failures.begin(launcherAppKey(LauncherSource.TERMUX, expected, entry), entry.label)
         launchRequest = send(type, args)
         if (launchRequest == null) { fail("Termux で起動を受け付けられませんでした"); return }
         val nonce = if (running) app.getString("nonce") else args.getString("nonce")
@@ -229,6 +229,7 @@ internal class TermuxShelfSession(
             }
         }
         val state = primarySnapshot ?: JSONObject(NativeBridge.nativeUiSnapshot(owner, false)).optJSONObject("runtime") ?: return
+        NativeSessionHost.observePoolFault(owner, state)
         snapshot = state
         if (retiring) {
             if (NativeBridge.nativeDestroy(owner) == NativeBridge.ACCEPTED) {
