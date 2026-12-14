@@ -25,11 +25,6 @@ import com.meta.spatial.runtime.HitInfo
 import com.meta.spatial.runtime.PointerEventType
 import com.meta.spatial.runtime.SemanticType
 import com.meta.spatial.runtime.PanelConfigOptions
-import com.meta.spatial.runtime.AlphaMode
-import com.meta.spatial.runtime.BlendFactor
-import com.meta.spatial.runtime.LayerAlphaBlend
-import com.meta.spatial.runtime.LayerConfig
-import com.meta.spatial.runtime.PanelShapeLayerBlendType
 import com.meta.spatial.runtime.Scene
 import com.meta.spatial.runtime.ControllerPose
 import com.meta.spatial.toolkit.*
@@ -260,7 +255,7 @@ class SpatialPanelAdapter internal constructor(
                         val size = owner.binding.surfaceSize
                         MediaPanelSettings(shape = QuadShapeOptions(width = 1.2f, height = 0.9f),
                             display = PixelDisplayOptions(width = size.width, height = size.height),
-                            style = if (owner.binding.footSurface) footPanelStyle else PanelStyleOptions())
+                            style = if (owner.binding.footSurface) ClientAlphaPanelStyle else PanelStyleOptions())
                     },
                     panelSetup = { obj, _ ->
                         val tid = Process.myTid()
@@ -279,24 +274,6 @@ class SpatialPanelAdapter internal constructor(
                 !current.retire && !current.destroy) { action(current); wake() }
         }
         owner.binding.scope?.post(work) ?: ui.post { work() }
-    }
-
-    private fun PanelConfigOptions.enableClientAlpha() {
-        alphaMode = AlphaMode.PREMULTIPLIED
-        enableTransparent = true
-        forceSceneTexture = true
-        layerConfig = LayerConfig(alphaBlend = LayerAlphaBlend(
-            BlendFactor.ONE, BlendFactor.ONE_MINUS_SOURCE_ALPHA,
-            BlendFactor.ONE, BlendFactor.ONE_MINUS_SOURCE_ALPHA,
-        ))
-        layerBlendType = PanelShapeLayerBlendType.ALPHA_BLEND
-    }
-
-    private val footPanelStyle = object : PanelStyleOptions() {
-        override fun applyTo(options: PanelConfigOptions) {
-            super.applyTo(options)
-            options.enableClientAlpha()
-        }
     }
 
     val decorationRegistration = object : PanelRegistration(R.id.decoration_panel) {

@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Reproduce the pinned terminal core and its local workspace dependencies."""
+import fcntl
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+REVISION = '520c8a7daa3a112b63eb8ddf4f32c747c6f23167'
+SHA256 = '13b18e9767dc558bdd66e97cce2d73eda9977c1105a11bb57aebf72b231e2b5d'
+PACKAGES = set('bidi color-types filedescriptor term termwiz vtparse wezterm-blob-leases wezterm-cell wezterm-char-props wezterm-dynamic wezterm-escape-parser wezterm-input-types wezterm-surface'.split())
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def fingerprint(root):
+    return {str(p.relative_to(root)): digest(p) for p in sorted(root.rglob('*')) if p.is_file()}
+
+
+def prepare():
+    cache = ROOT / 'native/.cache'
+    target = ROOT / 'native/generated/wezterm'
+    cache.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(exist_ok=True)
+    patch = ROOT / 'native/patches/wezterm-terminal-writer.patch'
+    marker = target.with_suffix('.json')
+    spec = [SHA256, digest(patch), digest(Path(__file__))]
+    with (cache / 'wezterm.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if marker.is_file() and target.is_dir():
+            previous = json.loads(marker.read_text())
+            if previous['spec'] == spec:
+                if previous['files'] != fingerprint(target):
+                    raise RuntimeError('generated WezTerm source differs from recorded input')
+                return
+        archive = cache / f'wezterm-{REVISION}.tar.gz'
+        if not archive.exists():
+            with urllib.request.urlopen(f'https://codeload.github.com/wezterm/wezterm/tar.gz/{REVISION}', timeout=120) as src:
+                part = archive.with_suffix('.part')
+                with part.open('wb') as dst:
+                    shutil.copyfileobj(src, dst)
+                part.replace(archive)
+        if digest(archive) != SHA256:
+            raise RuntimeError('WezTerm source digest mismatch')
+        with tempfile.TemporaryDirectory(dir=cache) as stage:
+            root = Path(stage) / 'source'
+            root.mkdir()
+            with tarfile.open(archive) as tar:
+                for entry in tar:
+                    rel = Path(entry.name).relative_to(f'wezterm-{REVISION}')
+                    if not rel.parts or (rel.parts[0] not in PACKAGES and str(rel) not in {'Cargo.toml', 'LICENSE.md'}):
+                        continue
+                    if entry.isfile() and '..' not in rel.parts:
+                        dest = root / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        with dest.open('wb') as out:
+                            shutil.copyfileobj(tar.extractfile(entry), out)
+            subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-i', patch], cwd=root, check=True)
+            if target.exists():
+                shutil.rmtree(target)
+            root.rename(target)
+            marker.write_text(json.dumps(dict(spec=spec, files=fingerprint(target))))
+
+
+if __name__ == '__main__':
+    prepare()

@@ -70,3 +70,9 @@ GitHub Actionsからダウンロード可能なdebug APKにはMeta SDKを含む�
 ビルド時に`assets/licenses/eidolon/`へEidolon自身のMIT全文、Apache-2.0本文、Meta SDKの権利表示・規約リンク、MPL-2.0該当crateの版・source URL・SHA-256、既存の第三者通知を同梱します。Gradleで解決したvariant別runtime依存は`assets/licenses/android/runtime-modules.json`に記録し、未知のグループはCIのartifact公開前に拒否します。
 
 これは**検査済みの通知の存在・一致を担保する仕組み**であって、Meta SDK、Gradle推移依存、全Cargo依存の個々のライセンスを法的に認定するものではありません。特に`META-INF/LICENSE`除外後のupstream NOTICEの完全性とAPK配布前の第三者素材監査は引き続き必要です。[APK License Complianceの実装・残件](docs/development/release/apk-license-compliance-20261112.md)を参照してください。
+
+開発版の文字輪郭 PoC は Utatane Regular v1.2.1 の固定文字集合から生成した atlas を使います。字形の権利表示とライセンスは APK の `assets/terminal-outline/COPYRIGHT.txt` と `LICENSE.txt` に同梱します。[Utatane v1.2.1](https://github.com/nv-h/Utatane/releases/tag/Utatane_v1.2.1)
+
+### Eidolon 専用端末
+
+端末状態の実装には WezTerm の固定版を使用し、テキスト端末の送信と制御文字列処理にローカルの変更を適用しています。文字描画には FreeType と freetype-rs、同梱フォントには Utatane v1.2.1 と Symbols Nerd Font Mono v3.5.1 を使用しています。配布元の表示とライセンスは APK の `assets/licenses/terminal/` に同梱します。[WezTerm](https://github.com/wezterm/wezterm/tree/520c8a7daa3a112b63eb8ddf4f32c747c6f23167)・[FreeType](https://freetype.org/)・[Utatane](https://github.com/nv-h/Utatane/releases/tag/Utatane_v1.2.1)・[Nerd Fonts](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1)

@@ -44,6 +44,15 @@ object NativeBridge {
     @JvmStatic external fun nativeCandidateOverflow(handle: Long, revision: Long): ByteArray?
     @JvmStatic external fun nativeCatalogUi(handle: Long): String
     /** 本文を含むUI専用。DiagnosticsStore・logへ渡さない。 */
+    @JvmStatic external fun nativeTerminalSetFont(slot: Int, path: String): Int
+    @JvmStatic external fun nativeTerminalGlyph(slot: Int, code: Int, size: Int): ByteArray?
+    @JvmStatic external fun nativePtyOpen(source: Long, cols: Int, rows: Int, width: Int, height: Int): Long
+    @JvmStatic external fun nativePtyPoll(id: Long): String?
+    @JvmStatic external fun nativePtyResize(id: Long, cols: Int, rows: Int, width: Int, height: Int): Int
+    @JvmStatic external fun nativePtyKey(id: Long, code: Int, mods: Int): Int
+    @JvmStatic external fun nativePtyText(id: Long, text: String, paste: Int): Int
+    @JvmStatic external fun nativePtyHistory(id: Long): String?
+    @JvmStatic external fun nativePtyClose(id: Long)
     @JvmStatic external fun nativeRouteTermuxIme(handle: Long, source: Long, session: Long, window: Long, token: Long, epoch: Long): Int
     @JvmStatic external fun nativeImeUi(handle: Long): String
     @JvmStatic external fun nativeClipboardUi(handle: Long, command: String): String

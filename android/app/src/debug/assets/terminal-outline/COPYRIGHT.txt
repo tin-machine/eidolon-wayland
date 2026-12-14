@@ -1,0 +1,25 @@
+Copyright (c) 2021, H.Saido,
+with Reserved Font Name Utatane
+
+Copyright (c) 2017, Takahiro Minami (https://tmnm.tech),
+with Reserved Font Name Cica
+
+Copyright (C) 2002-2019 M+ FONTS PROJECT
+Copyright (C) 2019 Fontna.com
+Copyright (C) 2019 Kato Masashi
+with Reserved Font Name YasashisaGothicBold-V2(やさしさゴシックボールドV2)
+
+Copyright 2010,2011 Canonical Ltd.
+with Reserved Font Name Ubuntu
+
+This Font Software is licensed under the
+- Ubuntu Font Licence, Version 1.0
+  - Ubuntu Mono : https://design.ubuntu.com/font/
+
+- MIT Licenses
+  - Utatane Generate Script (This repository)
+  - Cica Generate Script : https://github.com/miiton/Cica
+
+- M+ FONTS Licence
+  - M+ FONTS : http://mplus-fonts.osdn.jp/about.html#license
+  - YasashisaGothicBold-V2 https://booth.pm/ja/items/1833993
