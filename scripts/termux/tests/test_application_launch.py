@@ -99,17 +99,17 @@ class ApplicationLaunchTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertTrue((directory / 'owner.json').exists())
 
-    def test_real_pty_exec_consumes_definition_keeps_identity_and_exit_status(self):
+    def test_registered_app_failure_preserves_pty_and_reports_status_and_usage(self):
         directory = self.prepare()
         launcher.terminal_application_write(directory, '12', self.app)
         channel = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         channel.settimeout(3)
         channel.bind(str(directory / 'm'))
         master, slave = pty.openpty()
-        source = (f'import importlib.util,pathlib; s=importlib.util.spec_from_file_location("launcher",{str(SCRIPT)!r});'
+        source = (f'import importlib.util,pathlib,sys; s=importlib.util.spec_from_file_location("launcher",{str(SCRIPT)!r});'
                   'm=importlib.util.module_from_spec(s);s.loader.exec_module(m);'
                   f'm.TERMUX_HOME=pathlib.Path({str(self.home)!r});m._direct_exec_supported=True;'
-                  f'm.terminal_shell(pathlib.Path({str(self.home)!r}),{self.nonce!r},"12","application")')
+                  f'sys.exit(m.supervised_terminal_application(pathlib.Path({str(self.home)!r}),{self.nonce!r},"12"))')
         def terminal():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
@@ -119,7 +119,7 @@ class ApplicationLaunchTests(unittest.TestCase):
         output = bytearray()
         try:
             registration = json.loads(channel.recv(2048))
-            self.assertEqual(registration['pid'], child.pid)
+            self.assertNotEqual(registration['pid'], child.pid)
             self.assertEqual(registration['terminal_id'], '12')
             deadline = time.monotonic() + 4
             while True:
@@ -132,8 +132,12 @@ class ApplicationLaunchTests(unittest.TestCase):
                     if not data: break
                     output.extend(data)
             self.assertEqual(child.wait(timeout=2), 7)
-            result = json.loads(output.decode().strip())
-            self.assertEqual(result, dict(args=self.app['args'], cwd=str(self.home), tty=True, pid=child.pid, terminal='12'))
+            lines = output.decode().strip().splitlines()
+            self.assertIn('終了コード 7', lines[-2])
+            self.assertIn('最大RSS', lines[-1])
+            self.assertIn('累積CPU', lines[-1])
+            result = json.loads(lines[0])
+            self.assertEqual(result, dict(args=self.app['args'], cwd=str(self.home), tty=True, pid=registration['pid'], terminal='12'))
             self.assertFalse((directory / 'a-12.json').exists())
             self.assertFalse((self.home / 'sentinel').exists())
             command = launcher.terminal_command(directory, 'foot', '12', application=True)

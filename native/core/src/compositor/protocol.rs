@@ -1,7 +1,8 @@
 //! renderer/SSHを所有しないWayland state。Displayのdispatchはprotocol ownerだけが行う。
+pub use super::shm_budget::PoolRejection;
 use super::{
     shm,
-    shm_budget::{PoolBudget, PoolLease, Usage},
+    shm_budget::{PoolBudget, PoolError, PoolLease, Usage},
 };
 use eidolon_model::{
     commands::AppMode,
@@ -85,9 +86,21 @@ pub struct Counters {
     pub unmaps: u64,
     pub pool_rejections: u64,
     pub surface_rejections: u64,
-    pub last_rejected_pool_bytes: usize,
+    pub last_pool_rejection: Option<PoolRejection>,
     pub toplevel_rejections: u64,
     pub client_rejections: u64,
+}
+
+impl Counters {
+    fn pool_error(&mut self, error: PoolError, fallback: &'static str) -> String {
+        if let PoolError::Limit(rejection) = error {
+            self.pool_rejections += 1;
+            self.last_pool_rejection = Some(rejection);
+            rejection.to_string()
+        } else {
+            fallback.to_owned()
+        }
+    }
 }
 
 /// SurfaceAttributesと同じtransaction/cacheを通る使用token。未適用の同期commitも保持する。
@@ -844,11 +857,13 @@ impl Dispatch<WlShm, ()> for ProtocolState {
                 shm.post_error(wl_shm::Error::InvalidStride, "invalid SHM pool size");
                 return;
             };
-            let Ok(lease) = state.pools.reserve(client.id(), size.get()) else {
-                state.counters.pool_rejections += 1;
-                state.counters.last_rejected_pool_bytes = size.get();
-                shm.post_error(wl_shm::Error::InvalidFd, "SHM pool budget exceeded");
-                return;
+            let lease = match state.pools.reserve(client.id(), size.get()) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    let message = state.counters.pool_error(error, "invalid SHM pool size");
+                    shm.post_error(wl_shm::Error::InvalidFd, message);
+                    return;
+                }
             };
             let weak = Arc::downgrade(&lease);
             let file = state.memfd_owner.track(std::os::fd::AsFd::as_fd(&fd), true);
@@ -906,19 +921,14 @@ impl Dispatch<WlShmPool, ShmPoolUserData> for ProtocolState {
                 }
             }
             wl_shm_pool::Request::Resize { size } => {
-                let result = usize::try_from(*size)
-                    .ok()
-                    .filter(|size| *size > 0)
-                    .and_then(|size| {
-                        state
-                            .pool_leases
-                            .get(&pool.id())?
-                            .upgrade()?
-                            .grow(size)
-                            .ok()
-                    });
-                if result.is_none() {
-                    pool.post_error(wl_shm::Error::InvalidFd, "SHM resize rejected");
+                let lease = state.pool_leases.get(&pool.id()).and_then(Weak::upgrade);
+                let result = match (usize::try_from(*size), lease) {
+                    (Ok(size), Some(lease)) => lease.grow(size),
+                    _ => Err(PoolError::InvalidRequest),
+                };
+                if let Err(error) = result {
+                    let message = state.counters.pool_error(error, "SHM resize rejected");
+                    pool.post_error(wl_shm::Error::InvalidFd, message);
                     return;
                 }
             }

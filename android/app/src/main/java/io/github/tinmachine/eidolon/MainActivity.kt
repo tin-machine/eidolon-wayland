@@ -128,6 +128,7 @@ class MainActivity : AppSystemActivity() {
     }
     private val mouse by lazy { PhysicalMouse(applicationContext, nativePanels) }
     private var settingsWindow: Entity? = null
+    private var faultWindow: Entity? = null
     private var settingsKeyboard: PanelKeyboardBridge? = null
     private val settingsRoute = mutableStateOf(SettingsRoute.TOP)
     private val settingsResumeCount = mutableIntStateOf(0)
@@ -349,6 +350,7 @@ class MainActivity : AppSystemActivity() {
                 ComposeView(context).apply {
                     setContent {
                         MaterialTheme {
+                            LaunchedEffect(NativeSessionHost.faultNotices.firstOrNull()) { updateFaultWindow() }
                             LaunchedEffect(NativeSessionHost.pendingSettings.value) { openPendingSettings() }
                             ControlPanel(
                                 ::allowTermux, ::openTermux, mouse.enabled.value,
@@ -373,6 +375,26 @@ class MainActivity : AppSystemActivity() {
                     keyboardPanels.add(PanelKeyboardBridge(view,window, linuxKeys = true) {event -> ownsScene() && (terminalPanel.key(event) || mouse.key(event) || keyboard.dispatch(event,"control"))})
                 }
             } },
+        ),
+        ComposeViewPanelRegistration(
+            R.id.app_fault_panel,
+            composeViewCreator = { owner, context -> ComposeView(context).apply {
+                setContent { MaterialTheme(colorScheme = settingsColors) {
+                    NativeSessionHost.faultNotices.firstOrNull()?.let { notice ->
+                        AppFaultPanel(notice) {
+                            if (ownsScene() && faultWindow?.id == owner.id && NativeSessionHost.faultNotices.firstOrNull() === notice) {
+                                NativeSessionHost.faultNotices.removeAt(0)
+                                updateFaultWindow()
+                            }
+                        }
+                    }
+                } }
+            } },
+            settingsCreator = { UIPanelSettings(
+                shape = QuadShapeOptions(width = .84f, height = .54f),
+                display = DpPerMeterDisplayOptions(),
+                style = PanelStyleOptions(themeResourceId = R.style.EidolonTheme),
+            ) },
         ),
         ComposeViewPanelRegistration(
             R.id.settings_panel,
@@ -594,6 +616,19 @@ class MainActivity : AppSystemActivity() {
         openPendingSharedVideo()
     }
 
+    private fun updateFaultWindow() {
+        if (NativeSessionHost.faultNotices.isEmpty() || !ownsScene() || !resumed || observedXr != "FOCUSED") {
+            faultWindow?.destroy()
+            faultWindow = null
+            return
+        }
+        if (faultWindow != null) return
+        val eye = runCatching { scene.getViewerPose() }.getOrNull() ?: return
+        val center = (eye * Pose(Vector3(0f, .12f, 1.35f))).t
+        val pose = ViewerPanelPlacement.facing(eye.t, center) ?: return
+        faultWindow = Entity.create(listOf(Panel(R.id.app_fault_panel), Transform(pose)))
+    }
+
     private fun openPendingSettings() {
         val route = NativeSessionHost.pendingSettings.value ?: return
         if (!ownsScene() || !resumed || observedXr != "FOCUSED") return
@@ -630,6 +665,7 @@ class MainActivity : AppSystemActivity() {
     }
 
     private fun refreshMouseScene() {
+        updateFaultWindow()
         val focused = ownsScene() && resumed && observedXr == "FOCUSED"
         terminalPanel.setActive(focused)
         outlinePanel.setVisible(focused)
@@ -657,6 +693,8 @@ class MainActivity : AppSystemActivity() {
     }
 
     override fun onSpatialShutdown() {
+        faultWindow?.destroy()
+        faultWindow = null
         microgestures.close()
         closeSettingsWindow()
         motionPreview.sceneClosing()

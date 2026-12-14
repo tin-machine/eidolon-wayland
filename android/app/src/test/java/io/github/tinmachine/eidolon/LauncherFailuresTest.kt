@@ -6,6 +6,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LauncherFailuresTest {
+    @Test fun onlyObservedLiveFailuresNotifyOncePerCopy() {
+        val labels = mutableListOf<String?>()
+        val launches = LauncherFailures { label, _ -> labels.add(label) }
+        val first = launches.begin("key", "Editor 1")
+        val second = launches.begin("key", "Editor 2")
+        val fault = AppFailure("終了コード 7", "child_returncode=7")
+        launches.record(first, fault)
+        launches.record(first, fault)
+        launches.record(second, null)
+        launches.finish(second)
+        launches.record(second, fault)
+        assertEquals(listOf("Editor 1"), labels)
+    }
+
+    @Test fun poolRejectionsReportThePreFailureUsageOncePerSession() {
+        val observer = PoolFaultObserver()
+        val app = JSONObject("""{"session":"s","nonce":"n","pool_rejections":1,
+            "last_pool_rejection":{"limit":"client_pool_count","limit_value":64,"operation":"create",
+            "requested_bytes":733184,"additional_bytes":733184,"client":{"pools":64,"bytes":2097152},
+            "compositor":{"pools":65,"bytes":3145728}}}""")
+        val (reason, readings) = requireNotNull(observer.read(1, app))
+        assertTrue(reason.contains("64個"))
+        assertTrue(readings.contains("64プール・2.0 MiB"))
+        assertTrue(readings.contains("716.0 KiB"))
+        assertNull(observer.read(1, app))
+        assertNotNull(observer.read(1, app.put("nonce", "next")))
+        assertNull(observer.read(2, app.put("pool_rejections", 0)))
+    }
+
     @Test fun runningCopiesRemainIndependentAcrossHostsAndAttempts() {
         val launches = LauncherFailures()
         val ubuntu = launches.begin("ubuntu:editor")

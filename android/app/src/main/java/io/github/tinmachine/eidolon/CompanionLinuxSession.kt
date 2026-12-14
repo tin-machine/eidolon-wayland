@@ -83,7 +83,8 @@ internal class CompanionLinuxSession(
         } else if (shownCatalog?.accepts(handle, expected.session, expected.capture, expected.revision, id) != true) return
         occupiesApp = true
         val source = connection?.source ?: LauncherSource.UBUNTU
-        attempt = failures.begin(launcherAppKey(source, expected, expected.entries.first { it.id == id }))
+        val entry = expected.entries.first { it.id == id }
+        attempt = failures.begin(launcherAppKey(source, expected, entry), entry.label)
         selection = id
         pending = true
         deadline = SystemClock.elapsedRealtime() + 30000
@@ -114,7 +115,7 @@ internal class CompanionLinuxSession(
         this.capture = capture
         systemdPolicy = systemd
         selection = app
-        attempt = appKey?.let(failures::begin)
+        attempt = appKey?.let { failures.begin(it, app) }
         onLaunch = launched
         pending = true
         lastRejection = null
@@ -198,6 +199,7 @@ internal class CompanionLinuxSession(
         }
         val state = JSONObject(NativeBridge.nativeUiSnapshot(current, false))
         val runtime = state.optJSONObject("runtime") ?: return
+        NativeSessionHost.observePoolFault(current, runtime)
         snapshot = runtime
         if (retired) {
             if (NativeBridge.nativeDestroy(current) == NativeBridge.ACCEPTED) {

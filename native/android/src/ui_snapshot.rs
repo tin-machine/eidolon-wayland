@@ -27,6 +27,7 @@ pub(crate) fn project(state: &Snapshot, panel: bool) -> Value {
             "session": app.session, "state": app.state, "mode": app.mode, "nonce": app.nonce,
             "ready": app.ready, "windows": app.windows, "input": app.input, "error": app.error,
             "termux_ime": app.termux_ime,
+            "pool_rejections": app.pool_rejections, "last_pool_rejection": app.last_pool_rejection,
             "gui_windows": app.gui_windows, "remote_gui_verified": app.remote_gui_verified,
         })
     });

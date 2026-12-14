@@ -1,6 +1,6 @@
 //! 一つのSSH SessionIdに束縛したDisplay。core ownerのtick以外でWaylandを操作しない。
 use crate::{
-    compositor::protocol::{Counters, ProtocolState, WindowReport},
+    compositor::protocol::{Counters, PoolRejection, ProtocolState, WindowReport},
     helper::RuntimeDirectory,
     linux_desktop_v3::{I3WindowCut, WindowHistory},
     waypipe::{ClientReport, LocalClient},
@@ -60,6 +60,7 @@ pub struct Report {
     pub pool_rejections: u64,
     pub surface_rejections: u64,
     pub last_rejected_pool_bytes: Option<usize>,
+    pub last_pool_rejection: Option<PoolRejection>,
     pub toplevel_rejections: u64,
     pub rejected_toplevels: usize,
     pub client_rejections: u64,
@@ -1429,8 +1430,13 @@ impl Session {
             .counters
             .surface_rejections
             .saturating_sub(self.base.surface_rejections);
+        self.report.last_pool_rejection = if self.report.pool_rejections > 0 {
+            state.counters.last_pool_rejection
+        } else {
+            None
+        };
         self.report.last_rejected_pool_bytes =
-            (self.report.pool_rejections > 0).then_some(state.counters.last_rejected_pool_bytes);
+            self.report.last_pool_rejection.map(|r| r.requested_bytes);
     }
 }
 impl Drop for Session {

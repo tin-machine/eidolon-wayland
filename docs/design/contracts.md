@@ -185,7 +185,7 @@ external fun nativeProvideCredential(
 | 論理toplevel / 表示panel | 8 / 最初1、I05後2。診断UIとpassthroughは別に消費を観測 |
 | client / surface | 4 / 合計64。超過は対象clientへprotocolエラー/切断 |
 | buffer | width/height 1〜6144、最大144 MiB。stride/offset込みの実mappingも検査 |
-| SHM mapping | client 320 MiB、compositorごとに384 MiB、pool 16/client |
+| SHM mapping | 全アプリ共通。Wayland 接続ごとに 1 GiB・64 pools、compositor ごとに合計 1.25 GiB |
 | 所有済みpixel | 全体384 MiB。cache・pending・描画中の重複参照は同じallocationとして計上 |
 | SSH forward channel | 8。同時copyを無制限にspawnしない |
 | exec診断出力 | stdout/stderr各64 KiB ring。上限後も読み捨てを続ける |

@@ -757,7 +757,27 @@ object NativeSessionHost {
             }
         } }
     }
-    internal val appFailures = LauncherFailures()
+    internal val faultNotices = androidx.compose.runtime.mutableStateListOf<AppFaultNotice>()
+    private val poolFaults = PoolFaultObserver()
+
+    private fun notifyAppFault(title: String, reason: String, details: String) {
+        val now = System.currentTimeMillis()
+        val metrics = faultDeviceMetrics(deviceMetrics.value, SystemClock.elapsedRealtime())
+        val notice = AppFaultNotice(title, reason, listOf(details, metrics).filter { it.isNotBlank() }.joinToString("\n"), now)
+        ui.post {
+            if (faultNotices.size >= 6) faultNotices.removeAt(0)
+            faultNotices.add(notice)
+        }
+    }
+
+    internal fun observePoolFault(runtime: Long, state: JSONObject) {
+        val (reason, details) = poolFaults.read(runtime, state.optJSONObject("app")) ?: return
+        notifyAppFault("描画用共有メモリの上限", reason, details)
+    }
+
+    internal val appFailures = LauncherFailures { label, failure ->
+        notifyAppFault(label?.let { "アプリの異常 · $it" } ?: "アプリの異常", failure.displayReason(), failure.log)
+    }
     internal val appDialog = mutableStateOf<ShelfAppDialog?>(null)
 
     internal fun guardAppLaunch(source: LauncherSource, state: LauncherUi, entry: LauncherEntry, onShelf: Boolean = false, launch: () -> Unit) {
@@ -1884,7 +1904,7 @@ object NativeSessionHost {
             val command = UbuntuSystemdLauncher.launchArgs(expected.session, entry.id, guiSessionPolicy)
                 .put("schema", 1).put("type", UbuntuSystemdLauncher.Launch).put("request_id", request)
             val desktopId = entry.desktopId ?: return@safely
-            val attempt = appFailures.begin(launcherAppKey(LauncherSource.UBUNTU, owner, entry))
+            val attempt = appFailures.begin(launcherAppKey(LauncherSource.UBUNTU, owner, entry), entry.label)
             finishSystemdAppLaunch()
             systemdAppLaunch = SystemdAppLaunch(expected.session, request, desktopId, attempt)
             val code = NativeBridge.nativeCommand(handle, command.toString())
@@ -2127,7 +2147,7 @@ object NativeSessionHost {
         if(code==NativeBridge.ACCEPTED) {
             mainAppObservation?.finish(appFailures)
             val entry = catalog.entries.first { it.id == id }
-            mainAppObservation = LinuxAppObservation(session, request, appFailures.begin(launcherAppKey(LauncherSource.UBUNTU, launcherState, entry)))
+            mainAppObservation = LinuxAppObservation(session, request, appFailures.begin(launcherAppKey(LauncherSource.UBUNTU, launcherState, entry), entry.label))
             linuxAction=LinuxAction("launch",session,request);linuxMessage=null
             refreshShelfAfterAppExit = true
             if (placement != null && placementEpochAtClick == placementEpoch.get()) {
@@ -4737,6 +4757,7 @@ object NativeSessionHost {
         val publishDiagnostics = now - lastWrite >= 1000
         val snapshot = if (publishDiagnostics) snapshot() else JSONObject(NativeBridge.nativeUiSnapshot(handle, false))
         val runtime = snapshot.getJSONObject("runtime")
+        observePoolFault(handle, runtime)
         finishSystemdWindowRequest(runtime)
         pumpCatalog(runtime)
         updateSecondaryUbuntu(runtime)

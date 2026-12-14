@@ -31,8 +31,11 @@ internal enum class LauncherRunState(val label: String) {
     Running("実行中"), Starting("起動中"), Unknown("実行状態を確認できません"),
 }
 
-internal class LauncherFailures {
-    class Attempt internal constructor(val key: String) { internal var event: String? = null }
+internal class LauncherFailures(private val onFault: (String?, AppFailure) -> Unit = { _, _ -> }) {
+    class Attempt internal constructor(val key: String, val label: String? = null) {
+        internal var event: String? = null
+        internal var notified = false
+    }
     private val newest = mutableMapOf<String, Attempt>()
     private val live = mutableStateMapOf<Attempt, LauncherRunState>()
     private val reasons = mutableStateMapOf<String, AppFailure>()
@@ -52,7 +55,7 @@ internal class LauncherFailures {
         if (live[attempt] == LauncherRunState.Starting) live[attempt] = LauncherRunState.Running
     }
 
-    @Synchronized fun begin(key: String) = Attempt(key).also {
+    @Synchronized fun begin(key: String, label: String? = null) = Attempt(key, label).also {
         live.keys.filter { old -> old.key == key && live[old] == LauncherRunState.Unknown }.forEach(live::remove)
         live[it] = LauncherRunState.Starting
         newest[key] = it
@@ -104,7 +107,12 @@ internal class LauncherFailures {
 
     // A second copy of the same app may already have succeeded on another slot.
     @Synchronized fun record(attempt: Attempt, reason: AppFailure?) {
-        if (newest[attempt.key] !== attempt || reasons[attempt.key] == reason) return
+        if (reason != null && !attempt.notified && live[attempt] in setOf(LauncherRunState.Running, LauncherRunState.Starting)) {
+            attempt.notified = true
+            onFault(attempt.label, reason)
+        }
+        if (newest[attempt.key] !== attempt) return
+        if (reasons[attempt.key] == reason) return
         // A later GUI exit receipt for the same crash must keep its symbolicated trace.
         if (reason?.event != null && reasons[attempt.key]?.event == reason.event &&
             reasons[attempt.key]?.log?.startsWith("Android クラッシュログ") == true) return
