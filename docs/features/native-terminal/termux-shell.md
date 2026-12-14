@@ -44,3 +44,9 @@ Eidolon の **設定 → 外観と演出 → 専用ターミナル** で設定�
 2. **ブラウザーで記号フォントを保存する。** Quest Browser のダウンロード先を使う場合は Android の「ダウンロード」を開く。Termux 側のブラウザーでホーム配下に保存した場合は「Termux ホーム」からその保存先を開く。ZIP 配布の場合は展開した `.ttf` を選ぶ。Termux では `unzip アーカイブ名.zip -d ~/fonts` で展開できる。[Nerd Fonts の記号用フォント](https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/patched-fonts/NerdFontsSymbolsOnly)
 3. **Eidolon で適用する。** 「設定 › テーマ・外観 → 専用ターミナル」で「フォントの場所」を選ぶ。本文は「Termux ホーム → 本文を追加」、記号は保存先に応じて「ダウンロード」または「Termux ホーム」を選んで「記号を追加」を押す。Android の選択画面でファイルを選び、設定に表示されるファイル名を確認する。選択画面のメニューから「Termux」や「ダウンロード」に移動することもできる。
 4. 開いている専用端末で `printf 'かな 漢字  \ue0b0  \uf120\n'` を実行して字形を確認する。「本文と記号を既定に戻す」で Utatane と Symbols Nerd Font Mono に戻る。
+
+### Quest 3 で確認した保存先と表示
+
+Build 273 では、Termux のシェルで取得した Zen Old Mincho はホーム配下、Termux 版 Chromium で取得した Symbols Nerd Font は `~/Downloads/` に保存できた。後者は「Termux ホーム」を選んで `Downloads` を開く。Quest Browser で Android の共有ダウンロードへ保存したファイルには「ダウンロード」を選ぶ。
+
+実機の自動試験では、この2ファイルを試験用の本文・記号枠に取り込み、「か」「漢」と端末記号 U+F120 を描画した。元ファイルを移動してプロセスを再起動しても3字の描画結果は一致した。壊れたフォントへの置換で本文の字形も維持された。装着して Android のファイル選択画面から両枠に設定する操作と Quest Browser の保存先は引き続き [#155](https://github.com/tin-machine/eidolon-wayland/issues/155) で確認する。
