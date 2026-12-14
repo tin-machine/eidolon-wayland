@@ -901,10 +901,15 @@ def terminal_shell(home, nonce, terminal, mode='foot'):
     if mode == 'application':
         definition = terminal_application_read(directory, terminal, consume=True)
         command, cwd = LauncherCatalog(home).command(definition)
+        executable = command[0]
+        # Termux env is a coreutils applet. Execute the validated binary but pass
+        # the configured executable (or interpreter) name for argv[0] dispatch.
+        command[0] = str(catalog_path(home, definition.get('interpreter', definition['executable'])))
         os.chdir(cwd)
     else:
         command = shell_command(mode)
-    os.execve(command[0], command, env)
+        executable = command[0]
+    os.execve(executable, command, env)
 
 
 def terminal_application_path(directory, terminal):

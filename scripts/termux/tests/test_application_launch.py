@@ -49,6 +49,28 @@ class ApplicationLaunchTests(unittest.TestCase):
         with self.assertRaisesRegex(launcher.CatalogError, 'GUI_NOT_VERIFIED'):
             self.catalog.launch_definition(dict(kind='temporary', definition={**self.app, 'mode': 'gui'}))
 
+    def test_registered_multicall_name_is_preserved_for_executable_and_interpreter(self):
+        directory = self.prepare()
+        alias = self.home / 'env'
+        binary = Path(sys.executable).resolve()
+        alias.symlink_to(binary)
+        for interpreted in (False, True):
+            with self.subTest(interpreted=interpreted):
+                app = {**self.app, 'args': ['arg']}
+                if interpreted:
+                    app['interpreter'] = alias.name
+                    expected = [str(alias), str(self.script), 'arg']
+                else:
+                    del app['interpreter']
+                    app['executable'] = alias.name
+                    expected = [str(alias), 'arg']
+                launcher.terminal_application_write(directory, '1', app)
+                with patch.object(launcher.os, 'execve') as execute, patch.object(launcher.os, 'chdir'):
+                    launcher.terminal_shell(self.home, self.nonce, '1', 'application')
+                path, argv, _ = execute.call_args.args
+                self.assertEqual(path, str(binary))
+                self.assertEqual(argv, expected)
+
     def test_stage_is_private_exclusive_and_creator_cleanup_removes_it(self):
         directory = self.prepare()
         launcher.terminal_application_write(directory, '1', self.app)
