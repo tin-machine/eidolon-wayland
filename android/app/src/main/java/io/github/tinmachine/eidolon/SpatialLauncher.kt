@@ -764,13 +764,13 @@ internal class SpatialLauncher(
 
     private fun showShelf(location: Pose) {
         if (!active || !live() || !valid(location)) return
+        NativeSessionHost.launcherExpanded.value = false
         val existing = shelf
         if (existing != null) {
             NativeSessionHost.refreshVisibleShelf()
             existing.setComponent(Transform(location))
             return
         }
-        NativeSessionHost.launcherExpanded.value = false
         shelf = Entity.create(listOf(Panel(R.id.spatial_app_shelf), Transform(location)))
         NativeSessionHost.spatialShelfOpen = true
         NativeSessionHost.refreshVisibleShelf()

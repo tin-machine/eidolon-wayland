@@ -167,7 +167,7 @@ internal class TerminalScreenView(
     }
 
     override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
-        if (event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_SPACE && preImeShortcut(event)) return true
+        if (preImeShortcut(event)) return true
         return super.onKeyPreIme(keyCode, event)
     }
 
