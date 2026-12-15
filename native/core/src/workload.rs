@@ -255,6 +255,7 @@ mod tests {
     fn window(nonce: &str, id: i64, terminal: i64) -> WindowReport {
         WindowReport {
             window: WindowId::new(id).unwrap(),
+            client_shm: None,
             app_id: terminal_app_id(nonce, TerminalId::new(terminal).unwrap()),
             parent: None,
             life: WindowLife::Mapped,

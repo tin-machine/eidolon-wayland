@@ -13,6 +13,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
@@ -89,7 +91,7 @@ class MainActivity : AppSystemActivity() {
     private val hud by lazy { QuestStatusHud(applicationContext, activityOwner) }
     private val mousepadAnchor by lazy { MousepadAnchor(applicationContext, activityOwner) }
     private val nativePanels by lazy {
-        SpatialPanelAdapter(mousepadAnchor, ::summonFeedback, ::playWindowMotion)
+        SpatialPanelAdapter(mousepadAnchor, ::summonFeedback, ::playWindowMotion, { hud.windowMetrics.value })
     }
     private var lastSummonPulse = -500L
     private var summonFeedbackGeneration = 0L
@@ -131,7 +133,7 @@ class MainActivity : AppSystemActivity() {
             onImeToggle = { TerminalImeController.toggle() }, onShortcut = { microgestures.prepareKey(it) })
     }
     private val mouse by lazy { PhysicalMouse(applicationContext, nativePanels) }
-    private var settingsWindow: Entity? = null
+    private var settingsWindow by mutableStateOf<Entity?>(null)
     private var faultWindow: Entity? = null
     private var settingsKeyboard: PanelKeyboardBridge? = null
     private val settingsRoute = mutableStateOf(SettingsRoute.TOP)
@@ -378,6 +380,7 @@ class MainActivity : AppSystemActivity() {
             R.id.settings_panel,
             composeViewCreator = { owner, context -> ComposeView(context).apply {
                 setContent {
+                    if (settingsWindow?.id != owner.id) return@setContent
                     MaterialTheme(colorScheme = settingsColors) {
                         val route = settingsRoute.value
                         SideEffect {

@@ -102,6 +102,16 @@ impl PoolBudget {
         self.0.lock().unwrap().total
     }
 
+    pub fn client_usage(&self, client: &ClientId) -> Usage {
+        self.0
+            .lock()
+            .unwrap()
+            .clients
+            .get(client)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub fn reserve(&self, client: ClientId, bytes: usize) -> Result<Arc<PoolLease>, PoolError> {
         let mut book = self.0.lock().unwrap();
         book.check(&client, bytes, None)?;

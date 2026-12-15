@@ -81,6 +81,11 @@ internal class QuestStatusHud(context: Context, private val owner: Long) {
     private var sceneEpoch = 0L
     private var activeSince = Long.MAX_VALUE
     val enabled = mutableStateOf(settings.getBoolean("enabled", false))
+    val windowMetrics = mutableStateOf(settings.getBoolean("window_metrics", false))
+    fun toggleWindowMetrics() {
+        windowMetrics.value = !windowMetrics.value
+        settings.edit().putBoolean("window_metrics", windowMetrics.value).apply()
+    }
     val rotation = mutableStateOf(settings.getBoolean("rotation", true))
     private val visible = mutableStateOf(false)
     private var fpsSource: QuestXrFrameRate? = null

@@ -348,6 +348,7 @@ pub(crate) mod tests {
             };
             app.windows.push(crate::compositor::protocol::WindowReport {
                 window,
+                client_shm: None,
                 app_id: Some(terminal_app_id(NONCE, terminal_id).unwrap()),
                 parent: None,
                 life: WindowLife::Mapped,

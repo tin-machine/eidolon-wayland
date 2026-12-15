@@ -79,6 +79,9 @@ fn run() -> Result<(), &'static str> {
             {
                 if object_counts(&display).0 != limits::TOPLEVELS
                     || state.pool_usage().pools != limits::TOPLEVELS
+                    || windows
+                        .iter()
+                        .any(|w| !w.client_shm.is_some_and(|u| u.pools == 1 && u.bytes > 0))
                 {
                     return Err("INDEPENDENT_OWNERS_MISSING");
                 }

@@ -38,6 +38,7 @@ class SpatialPanelAdapter internal constructor(
     private val mousepadAnchor: MousepadAnchor? = null,
     private val summonFeedback: (String, Boolean) -> Unit = { _, _ -> },
     private val windowMotion: (Boolean, WindowMotionFootprint, () -> SakuraWindowImage?) -> Unit = { _, _, _ -> },
+    private val windowMetricsEnabled: () -> Boolean = { false },
 ) {
     private val ui = Handler(Looper.getMainLooper())
     private val adapterOwner = adapters.incrementAndGet()
@@ -216,6 +217,7 @@ class SpatialPanelAdapter internal constructor(
         var candidate: ImeCandidateOverflowPanels.Child? = null,
         var input: InputAdapter? = null,
         var controls: WindowControls? = null, var controlsStamp: String? = null,
+        var metrics:WindowModeBadge?=null, var metricsText:String="", var nextMetricsMs:Long=0,
         var move:WindowMoveController?=null,var modeBadge:WindowModeBadge?=null,
         var menu:WindowMenuController?=null,var menuStamp:String?=null,
         val grabSources: MutableMap<Long,Pair<Entity,Int>> = linkedMapOf(),
@@ -403,7 +405,7 @@ class SpatialPanelAdapter internal constructor(
                 JSONArray(evidence.retirementBlockers(lease))
             }).put("native_release_code", it.nativeReleaseCode)
             .put("listener_owned",it.listener!=null).put("input_owned",it.input!=null)
-            .put("group",groupMetadata(it)).put("decoration",it.decoration).put("visual_entity",it.visual?.id?.toString()).put("controls",it.controls?.metadata()).put("move",it.move?.metadata()).put("mode_badge",it.modeBadge?.metadata()).put("menu",it.menu?.metadata())
+            .put("group",groupMetadata(it)).put("decoration",it.decoration).put("visual_entity",it.visual?.id?.toString()).put("controls",it.controls?.metadata()).put("move",it.move?.metadata()).put("mode_badge",it.modeBadge?.metadata()).put("window_metrics",it.metrics?.metadata()).put("menu",it.menu?.metadata())
             .put("decoration_layer_allocated", it.decorationLayer)
             .put("visual_collision",if(!it.sdkDisposed && canUseSdk(it)) it.visual?.getComponent<Panel>()?.hittable?.name else null)
             .put("input_collision",if(!it.sdkDisposed && canUseSdk(it) && it.decoration!=null) it.entity.getComponent<Hittable>().hittable.name else null) }))
@@ -1129,6 +1131,7 @@ class SpatialPanelAdapter internal constructor(
         fun dispose(action:()->Unit) {runCatching(action).onFailure {current.disposalFailed=true;current.scope?.failed();event("sdk_dispose_failure_${it.javaClass.simpleName}",current.entity.id)}}
         dispose {current.move?.close()};current.move=null
         dispose {current.candidate?.let(candidatePanels::close)};current.candidate=null
+        dispose {current.metrics?.close()};current.metrics=null
         dispose {current.modeBadge?.close()};current.modeBadge=null
         dispose {closeControls(current)}
         dispose {cancelGrab(current)}
@@ -1905,6 +1908,7 @@ class SpatialPanelAdapter internal constructor(
 
     private fun applyControls(current: Binding, runtime: JSONObject) {
         if(current.retire || current.destroy || current.sdkDisposed) {
+            current.metrics?.close();current.metrics=null
             current.menu?.close();current.menu=null
             current.move?.close();current.move=null;current.modeBadge?.close();current.modeBadge=null;current.controls?.close();current.controls=null;return
         }
@@ -1959,6 +1963,23 @@ class SpatialPanelAdapter internal constructor(
         val group=current.group as? WindowGroupPresentation.Owned
         val groupHidden=!NativeSessionHost.workingWindowVisible(current.handle, current.key) ||
             current.group==WindowGroupPresentation.Pending || group?.let {it.phase=="stable" && !it.inputAllowed}==true
+        if (!windowMetricsEnabled()) {
+            current.metrics?.close()
+            current.metrics = null
+        } else if (visible && !groupHidden) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now >= current.nextMetricsMs) {
+                current.nextMetricsMs = now + 1000
+                current.metricsText = WindowMetrics.label(app, window)
+                if (current.metrics == null) {
+                    val live = { !current.sdkDisposed && !current.retire && !current.destroy && bindings[current.allocation] === current }
+                    val create = { WindowModeBadge(current.entity,config,width,height,checkNotNull(runtimeScene),
+                        checkNotNull(objects),live,current.scope,metrics=true) }
+                    current.metrics = runCatching { current.scope?.produce(create) ?: create() }.getOrNull()
+                }
+            }
+        }
+        current.metrics?.updateMetrics(group?.size?.getDouble("width_m") ?: width, visible && !groupHidden, current.metricsText)
         val resizing = resizeSelection?.key == current.resizeKey()
         val resizeMode = when {
             resizing -> WindowMode.RESIZE_WAIT
@@ -2011,7 +2032,7 @@ class SpatialPanelAdapter internal constructor(
         val collision = groupCollision && value
         if(current.groupVisible!=value) {current.entity.setComponent(Visible(value));current.visual?.setComponent(Visible(value));current.groupVisible=value}
         setCollision(current, if (collision) checkNotNull(current.normalCollision) else MeshCollision.NoCollision)
-        if(!value) {current.controls?.setEnabled(false);current.controls?.setVisible(false);current.modeBadge?.update(WindowMode.GROUP_BLOCKED,false)}
+        if(!value) {current.controls?.setEnabled(false);current.controls?.setVisible(false);current.modeBadge?.update(WindowMode.GROUP_BLOCKED,false);current.metrics?.update(WindowMode.GROUP_BLOCKED,false,tooltip=current.metricsText)}
     }
     private fun setCollision(current: Binding, collision: MeshCollision) {
         if (current.appliedCollision == collision) return

@@ -493,6 +493,7 @@ mod tests {
     fn window(id: i64) -> WindowReport {
         WindowReport {
             window: WindowId::new(id).unwrap(),
+            client_shm: None,
             app_id: Some("terminal".into()),
             parent: None,
             life: WindowLife::Mapped,

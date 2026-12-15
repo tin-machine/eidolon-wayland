@@ -176,7 +176,11 @@ internal fun LauncherSettings(
                     }) { Text(if (clipboard) "アプリ一覧" else "クリップボード") }
                     TextButton(onClick = { focus.clearFocus(); showYouTube = !showYouTube; clipboard = false; settings = false }) { Text(if (showYouTube) "アプリ一覧" else "YouTube") }
                     TextButton(onClick = { showYouTube = false; clipboard = false; settings = !settings }) { Text("設定") }
-                    TextButton(onClick = close) { Text("閉じる") }
+                    TextButton(onClick = {
+                        focus.clearFocus(force = true)
+                        keyboard?.hide()
+                        close()
+                    }) { Text("閉じる") }
                 }
                 if (anchorStatus.isNotEmpty()) Text(anchorStatus, color = candy)
                 if (cancelPlacement == null) NativeSessionHost.launcherPlacementMessage.value
@@ -469,7 +473,14 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
     val app = NativeSessionHost.resolveLauncherApp(target)
     val failure = NativeSessionHost.appFailures.reason(app.key)
     val favorite = target.ref.key()
-    OutlinedCard(onClick = { if (!placing) NativeSessionHost.openLauncherApp(target, onShelf = true) },
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun open(selected: LauncherTarget) {
+        focus.clearFocus(force = true)
+        keyboard?.hide()
+        NativeSessionHost.openLauncherApp(selected, onShelf = true)
+    }
+    OutlinedCard(onClick = { if (!placing) open(target) },
         colors = CardDefaults.outlinedCardColors(containerColor = shelfCardColor), border = BorderStroke(1.dp, shelfCardOutline)) {
         ShelfAppFace(app, showDesktopId, Modifier.onGloballyPositioned(origin::measure)) {
             Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
@@ -486,7 +497,7 @@ private fun ShelfAppCard(source: LauncherSource, entry: LauncherEntry, state: La
                 for (preset in FootBackground.entries) {
                     TextButton(enabled = app.refusal == null, onClick = {
                         menu = false
-                        NativeSessionHost.openLauncherApp(LauncherTarget.from(source, state, entry, preset), onShelf = true)
+                        open(LauncherTarget.from(source, state, entry, preset))
                     }) { Text(preset.label) }
                 }
             }
