@@ -7,6 +7,10 @@ from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 
+INPUTS = frozenset(('host.lsif', 'cargo-host.json', 'kotlin.tsv', 'bridge.javap', 'model.mir',
+                    'kotlin.tsv.classpath'))
+
+
 def digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -130,7 +134,7 @@ def apply(graph, manifest, expected_profile):
     graph['evidence'] = {'profile': expected_profile, 'sha256': hashlib.sha256(raw).hexdigest(),
                          'producer': spec['producer'], 'attested_by_build': False}
     files = spec['inputs']
-    if not files or not set(files) <= {'host.lsif', 'kotlin.tsv', 'cargo-host.json', 'bridge.javap', 'model.mir'}:
+    if not files or not set(files) <= INPUTS:
         raise ValueError('unsupported evidence inputs')
     listings = []
     for name in sorted(files):
@@ -142,6 +146,11 @@ def apply(graph, manifest, expected_profile):
                 rust_references(graph['rust'], stream)
             elif name == 'kotlin.tsv':
                 kotlin_references(graph['kotlin'], stream)
+            elif name == 'kotlin.tsv.classpath':
+                fingerprint = stream.read().decode().strip()
+                if len(fingerprint) != 64 or any(c not in '0123456789abcdef' for c in fingerprint):
+                    raise ValueError('expected classpath SHA-256')
+                graph['evidence']['classpath'] = fingerprint
             elif name == 'model.mir':
                 from deep_mir import attach
                 attach(graph, stream.read(), 'native/model/src')
