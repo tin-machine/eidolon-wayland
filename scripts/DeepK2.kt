@@ -27,7 +27,7 @@ class Registrar : CompilerPluginRegistrar() {
 
 private class References : IrGenerationExtension {
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
-        val root = File(".").canonicalFile
+        val root = File(System.getenv("DEEP_SOURCE_ROOT") ?: ".").canonicalFile
         val files = moduleFragment.files.associateWith { file ->
             val path = File(file.fileEntry.name).canonicalFile
             require(path.startsWith(root))
@@ -53,6 +53,7 @@ private class References : IrGenerationExtension {
                                 is IrCall -> {
                                     val fn = element.symbol.owner
                                     val dest = files[fn.fileOrNull]
+                                    if (fn.isSuspend) event("suspend")
                                     if (dest != null && fn.startOffset >= 0) {
                                         event("call", dest, fn.startOffset, fn.name.asString(),
                                             element.type.render(), fn.isSuspend,
@@ -61,9 +62,12 @@ private class References : IrGenerationExtension {
                                 }
                                 is IrGetValue -> event("read", element.symbol.owner.startOffset)
                                 is IrSetValue -> event("write", element.symbol.owner.startOffset)
-                                is IrTry -> event("try", element.catches.size, element.finallyExpression != null)
-                                is IrWhen -> event("branch", element.branches.size)
-                                is IrLoop -> event("loop")
+                                is IrTry -> event("try", element.tryResult.startOffset,
+                                    element.finallyExpression?.startOffset ?: -1,
+                                    element.catches.joinToString(",") { it.result.startOffset.toString() })
+                                is IrBranch -> event("branch", element.condition.startOffset, element.result.startOffset)
+                                is IrLoop -> event("loop", element.condition.startOffset, element.body?.startOffset ?: -1)
+                                is IrVariable -> event("define", element.initializer?.startOffset ?: -1)
                                 is IrThrow -> event("throw")
                                 is IrReturn -> event("return")
                             }

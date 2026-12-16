@@ -90,7 +90,7 @@ def kotlin_references(data, source):
             continue
         start, end = map(int, fields[:2])
         if kind != 'call':
-            if kind not in ('read', 'write', 'try', 'branch', 'throw', 'loop', 'return'):
+            if kind not in ('read', 'write', 'try', 'branch', 'throw', 'loop', 'return', 'define', 'suspend'):
                 raise ValueError('unknown K2 IR event')
             events.append(dict(kind=kind, path=path, start=start, end=end, operands=fields[2:]))
             continue
@@ -130,7 +130,7 @@ def apply(graph, manifest, expected_profile):
     graph['evidence'] = {'profile': expected_profile, 'sha256': hashlib.sha256(raw).hexdigest(),
                          'producer': spec['producer'], 'attested_by_build': False}
     files = spec['inputs']
-    if not files or not set(files) <= {'host.lsif', 'kotlin.tsv', 'cargo-host.json', 'bridge.javap'}:
+    if not files or not set(files) <= {'host.lsif', 'kotlin.tsv', 'cargo-host.json', 'bridge.javap', 'model.mir'}:
         raise ValueError('unsupported evidence inputs')
     listings = []
     for name in sorted(files):
@@ -142,6 +142,9 @@ def apply(graph, manifest, expected_profile):
                 rust_references(graph['rust'], stream)
             elif name == 'kotlin.tsv':
                 kotlin_references(graph['kotlin'], stream)
+            elif name == 'model.mir':
+                from deep_mir import attach
+                attach(graph, stream.read(), 'native/model/src')
             elif name == 'cargo-host.json':
                 graph['cargo'] = cargo_profile(json.load(stream))
             else:

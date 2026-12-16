@@ -44,6 +44,23 @@ class Native(unittest.TestCase):
         self.assertEqual(graph['rust']['files'], 1)
         self.assertEqual(graph['rust']['status'], 'unavailable')
 
+    def test_aliases_and_tracked_changes(self):
+        def run(command, *options):
+            return subprocess.run([sys.executable, CLI, command, '--native', '--repo', self.repo,
+                                   *options], capture_output=True)
+        full = run('repository-deep')
+        self.assertEqual(full.returncode, 0, full.stderr)
+        artifact = self.repo / '.git' / 'full'
+        artifact.write_bytes(full.stdout)
+        self.assertEqual(run('verify', '--artifact', artifact).returncode, 0)
+        if HAS_PARSERS:
+            args = ['--artifact', artifact, '--symbol', 'rust:0']
+            self.assertEqual(run('targeted-deep', *args).returncode, 0)
+            artifact.write_bytes(b'{}')
+            self.assertNotEqual(run('targeted-deep', *args).returncode, 0)
+        (self.repo / 'b.rs').write_text('fn changed() {}')
+        self.assertNotEqual(run('repository-deep').returncode, 0)
+
     def test_manifest_integrity(self):
         manifest = self.repo / 'input.json'
         data = self.repo / 'kotlin.tsv'

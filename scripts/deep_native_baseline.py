@@ -1,5 +1,6 @@
 """Native Deep uses committed blobs only. Never invokes Cargo, Gradle or a compiler."""
 import argparse
+import contextlib
 from collections import Counter, defaultdict
 import hashlib
 from importlib import import_module
@@ -12,6 +13,7 @@ import sys
 import tempfile
 
 from deep_evidence import apply, digest
+from deep_flow import summarize
 from deep_jni import refine
 from deep_native_slice import neighborhood
 from deep_native_syntax import analyze
@@ -19,7 +21,7 @@ from deep_native_syntax import analyze
 
 LANGUAGES = {'rust': b'.rs', 'kotlin': b'.kt'}
 MODULES = ('deep_native_baseline', 'deep_native_syntax', 'deep_native_slice',
-           'deep_jni', 'deep_jvm', 'deep_evidence', 'deep_structure')
+           'deep_jni', 'deep_jvm', 'deep_evidence', 'deep_mir', 'deep_flow', 'deep_structure')
 
 
 def git(*args):
@@ -110,6 +112,7 @@ def build(sha, cache, evidence, profile, listings):
     if evidence:
         listings = apply(graph, evidence, profile)
     refine(graph, listings)
+    summarize(graph)
     for language in LANGUAGES:
         data = graph[language]
         data['resolutions'] = dict(Counter(call['resolution'] for call in data['calls']))
@@ -135,8 +138,29 @@ def changed(before, after):
                 generator=after['generator'], versions=after['versions'], candidate_only=True)
 
 
+def snapshot():
+    if git('rev-parse', '--show-prefix').strip():
+        raise ValueError('run from repository root')
+    if git('status', '--porcelain=v1', '--untracked-files=no'):
+        raise ValueError('tracked source or index differs from HEAD')
+    return git('rev-parse', 'HEAD').decode().strip()
+
+
 def run(args):
-    sha = git('rev-parse', 'HEAD').decode().strip()
+    sha = snapshot()
+    if args.artifact:
+        if args.incremental or args.verify or args.diff:
+            raise ValueError('artifact verification requires an uncached graph')
+        if args.symbol:
+            args.revision = args.revision or sha
+        else:
+            args.verify = args.artifact
+    if args.command == 'targeted-deep' and (not args.artifact or not args.symbol):
+        raise ValueError('targeted-deep requires --artifact and --symbol')
+    if args.command == 'verify' and not args.verify:
+        raise ValueError('verify requires --artifact')
+    if args.command == 'repository-deep' and (args.verify or args.symbol or args.diff):
+        raise ValueError('repository-deep requires full graph mode')
     if args.symbol is not None and args.revision != sha:
         raise ValueError('missing or stale revision')
     if args.verify and args.incremental:
@@ -157,10 +181,13 @@ def run(args):
             raise ValueError('expected full base SHA')
         base = git('rev-parse', '--verify', args.diff + '^{commit}').decode().strip()
         graph = changed(build(base, cache, None, None, []), graph)
+    if args.artifact and args.symbol:
+        if args.artifact.read_bytes() != (json.dumps(graph, indent=2) + '\n').encode():
+            raise ValueError('cannot slice stale or altered artifact')
     if args.symbol is not None:
         graph = neighborhood(graph, args.symbol, args.hops, args.max_nodes,
                              args.max_edges, args.max_bytes, args.direction)
-    if git('rev-parse', 'HEAD').decode().strip() != sha:
+    if snapshot() != sha:
         raise ValueError('HEAD changed during analysis')
     encoded = json.dumps(graph, separators=(',', ':')) if args.symbol else json.dumps(graph, indent=2)
     if args.verify:
@@ -170,8 +197,11 @@ def run(args):
     return encoded
 
 
-def main(argv=None):
+def main(argv=None, command=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.set_defaults(command=command)
+    parser.add_argument('--repo', type=Path, default=Path('.'))
+    parser.add_argument('--artifact', type=Path, help='verify before slicing (full rebuild)')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--symbol', help='revision-local ID, e.g. kotlin:10')
     mode.add_argument('--verify', type=Path, help='compare full JSON with a fresh rebuild')
@@ -191,7 +221,15 @@ def main(argv=None):
                         help='reuse trusted per-blob syntax rows in the local Git directory')
     args = parser.parse_args(argv)
     try:
-        print(run(args))
+        if sys.implementation.name != 'cpython' or sys.version_info[:2] not in ((3, 12), (3, 13), (3, 14)):
+            raise ValueError('native-deep requires CPython 3.12–3.14')
+        for option in ('verify', 'artifact', 'evidence'):
+            value = getattr(args, option)
+            if value is not None:
+                setattr(args, option, value.absolute())
+        args.javap = [path.absolute() for path in args.javap]
+        with contextlib.chdir(args.repo):
+            print(run(args))
     except (ValueError, OSError, TypeError, KeyError, IndexError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
 
