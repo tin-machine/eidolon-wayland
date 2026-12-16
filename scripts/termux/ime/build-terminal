@@ -1,0 +1,14 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+umask 077
+tools=$(cd "$(dirname "$0")" && pwd)
+work=${1:-"$HOME/.local/share/eidolon-ime-native/d55a051"}
+bin="$work/stage/bin"
+mkdir -p "$bin"
+tmp=$(mktemp -d "$bin/.terminal.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+read -ra flags <<<"$(pkg-config --cflags --libs Fcitx5Core)"
+clang++ -O2 -std=c++20 "$tools/terminal-context.cpp" "${flags[@]}" -o "$tmp/eidolon-terminal-ime"
+install -m 700 "$tools/start-fcitx" "$tmp/eidolon-ime"
+mv -f "$tmp/eidolon-terminal-ime" "$bin/"
+mv -f "$tmp/eidolon-ime" "$bin/"

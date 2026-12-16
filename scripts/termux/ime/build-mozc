@@ -52,3 +52,5 @@ cmake --build build --target mozc --parallel "${JOBS:-2}"
 install -D -m 700 build/src/unix/fcitx5/libmozc.so stage/lib/fcitx5/libmozc.so
 install -D -m 600 build/src/unix/fcitx5/mozc-addon.conf stage/share/fcitx5/addon/mozc.conf
 install -D -m 600 src/src/unix/fcitx5/mozc.conf stage/share/fcitx5/inputmethod/mozc.conf
+
+"$tools_dir/build-terminal" "$work"

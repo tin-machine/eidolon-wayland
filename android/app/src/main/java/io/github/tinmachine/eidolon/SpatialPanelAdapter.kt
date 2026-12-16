@@ -1976,7 +1976,7 @@ class SpatialPanelAdapter internal constructor(
             current.modeBadge?.metadata()?.optBoolean("object_ready") == true
         current.menu?.tick(runtime,controlsReady)
         val input=runtime.optJSONObject("app")?.optJSONObject("input")
-        val focused=input!=null && !input.isNull("focus_token") && NativeSessionHost.keyboardFocusMatches(current.key,input.getString("focus_token"))
+        val focused=input!=null && !input.isNull("focus_token") && NativeSessionHost.keyboardFocusMatches(current.key,input.getString("focus_token"),current.handle)
         val groupMode=when {
             current.menu?.groupMenuActive==true && current.menu?.phase==WindowSizeCapture.Phase.MENU -> WindowMode.MENU
             current.menu?.groupMenuActive==true -> WindowMode.GROUP_BLOCKED
@@ -1988,7 +1988,9 @@ class SpatialPanelAdapter internal constructor(
             !group.inputAllowed -> WindowMode.GROUP_BACK
             else -> null
         }
-        current.modeBadge?.update(groupMode ?: resizeMode ?: WindowMode.from(NativeSessionHost.inputTarget(controlTarget,current.handle)!=null,visible,current.editing,current.move?.phase,NativeSessionHost.inputStatus.value.reason,focused,current.menu?.phase,recentering=current.menu?.recentering==true),visible && !groupHidden,
+        val targetReady = NativeSessionHost.inputTarget(controlTarget, current.handle) != null
+        val reason = NativeSessionHost.windowInputReason(current.handle, runtime, current.key, targetReady, focused)
+        current.modeBadge?.update(groupMode ?: resizeMode ?: WindowMode.from(targetReady,visible,current.editing,current.move?.phase,reason,focused,current.menu?.phase,recentering=current.menu?.recentering==true),visible && !groupHidden,
             tooltip = if (resizeMode != null) null else current.menu?.hoverLabel ?: current.controls?.hoverLabel(),
             hostLabel = when (runtime.optJSONObject("transport")?.optString("profile_id")) {
                 LinuxConnectionProfile.ID -> "Ubuntu"

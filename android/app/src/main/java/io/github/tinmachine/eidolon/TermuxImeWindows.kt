@@ -11,11 +11,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal object TermuxImeWindows {
     private val main = Handler(Looper.getMainLooper())
     private val raw = AtomicBoolean(false)
+    private var terminalRaw = false // UI thread
     private val original = WeakHashMap<Window, Boolean>()
 
     fun attach(window: Window) {
         original.putIfAbsent(window, window.attributes.flags and FLAG_ALT_FOCUSABLE_IM != 0)
-        apply(window, original.getValue(window) || raw.get())
+        apply(window, original.getValue(window) || raw.get() || terminalRaw)
     }
 
     fun detach(window: Window) {
@@ -27,8 +28,14 @@ internal object TermuxImeWindows {
         if (Looper.myLooper() == Looper.getMainLooper()) refresh() else main.post { refresh() }
     }
 
+    fun terminalInput(active: Boolean) {
+        if (active == terminalRaw) return
+        terminalRaw = active
+        refresh()
+    }
+
     private fun refresh() {
-        original.forEach { (window, flag) -> apply(window, flag || raw.get()) }
+        original.forEach { (window, flag) -> apply(window, flag || raw.get() || terminalRaw) }
     }
 
     private fun apply(window: Window, flag: Boolean) {

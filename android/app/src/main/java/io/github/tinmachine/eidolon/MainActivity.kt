@@ -188,7 +188,8 @@ class MainActivity : AppSystemActivity() {
 
     private val terminalPanel by lazy { NativeTerminalPanel(applicationContext,
         { if (ownsScene()) runCatching { scene.getViewerPose() }.getOrNull() else null },
-        { ownsScene() && resumed && observedXr == "FOCUSED" && xrScene === scene }, ::chooseTerminalFont, {xrScene}) }
+        { ownsScene() && resumed && observedXr == "FOCUSED" && xrScene === scene }, ::chooseTerminalFont, {xrScene},
+        { event -> ownsScene() && (mouse.key(event) || keyboard.dispatch(event, "native-terminal")) }) }
 
     private val outlinePanel by lazy { TerminalOutlinePanel(applicationContext,
         { if (ownsScene()) runCatching { scene.getViewerPose() }.getOrNull() else null },
@@ -578,7 +579,7 @@ class MainActivity : AppSystemActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         mouse.focusChanged()
-        if (!hasFocus && ownsScene() && !TerminalImeController.awaitingEditorFocus() && !terminalPanel.awaitingEditorFocus()) {
+        if (!hasFocus && ownsScene() && !TerminalImeController.awaitingEditorFocus()) {
             keyboard.resetShortcutState()
             TerminalImeController.externalLoss()
             NativeSessionHost.resetInput()

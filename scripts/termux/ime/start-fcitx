@@ -3,7 +3,9 @@
 set -euo pipefail
 umask 077
 : "${PREFIX:?Termux のシェルで実行してください}"
-if [[ -z ${WAYLAND_DISPLAY:-} && -z ${WAYLAND_SOCKET:-} ]]; then
+terminal=false
+if [[ ${1:-} == --terminal ]]; then terminal=true; shift; fi
+if ! "$terminal" && [[ -z ${WAYLAND_DISPLAY:-} && -z ${WAYLAND_SOCKET:-} ]]; then
     echo "接続先の WAYLAND_DISPLAY または WAYLAND_SOCKET を指定してください" >&2
     exit 2
 fi
@@ -60,5 +62,8 @@ Layout=
 0=Default
 PROFILE
     mv "$profile.new" "$profile"
+fi
+if "$terminal"; then
+    exec "$work/stage/bin/eidolon-terminal-ime" --disable=all --enable=keyboard,mozc
 fi
 exec "$work/stage/bin/eidolon-fcitx5" --disable=all --enable=keyboard,wayland,waylandim,classicui,mozc

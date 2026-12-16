@@ -10,10 +10,14 @@ import android.text.Spannable
 import android.widget.TextView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 
@@ -79,11 +83,16 @@ internal class TerminalHistoryText(context: Context) : TextView(context) {
 }
 
 @Composable
-internal fun TerminalHistory(value: String?, refresh: () -> Unit, paste: () -> Unit) {
+internal fun TerminalHistory(value: String?, refresh: () -> Unit, paste: () -> Unit, activate: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var result by remember { mutableStateOf("") }
     var view by remember { mutableStateOf<TerminalHistoryText?>(null) }
-    Column(Modifier.fillMaxSize().background(Color(0xff25292e)).padding(6.dp)) {
+    Column(Modifier.fillMaxSize().pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            activate()
+        }
+    }.background(Color(0xff25292e)).padding(6.dp)) {
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             OutlinedTextField(
                 query,
