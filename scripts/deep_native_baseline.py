@@ -109,7 +109,7 @@ def measure(commit, extension, grammar, cache=None):
             'first_error_per_file': failures}
 
 
-if __name__ == '__main__':
+def main(argv=None):
     import argparse
     from deep_native_slice import neighborhood
 
@@ -121,7 +121,10 @@ if __name__ == '__main__':
                         help='one external javap -p -s -c listing; provenance not verified')
     parser.add_argument('--incremental', action='store_true',
                         help='reuse trusted per-blob syntax rows in the local Git directory')
-    args = parser.parse_args()
+    parser.add_argument('--verify', type=Path, help='compare full JSON with a fresh rebuild')
+    args = parser.parse_args(argv)
+    if args.verify and (args.incremental or args.symbol is not None):
+        parser.error('--verify requires a full uncached graph')
     sha = git('rev-parse', 'HEAD').decode().strip()
     if args.symbol is not None and args.revision != sha:
         parser.error('missing or stale revision')
@@ -153,4 +156,20 @@ if __name__ == '__main__':
                 graph['external_revision_verified'] = False
         except ValueError as error:
             parser.error(str(error))
-    print(json.dumps(graph, indent=2))
+    graph['generator'] = {
+        name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+        for name in ('deep_native_baseline.py', 'deep_native_slice.py', 'deep_jni.py',
+                     'deep_jvm.py', 'deep_structure.py')}
+    if git('rev-parse', 'HEAD').decode().strip() != sha:
+        parser.error('HEAD changed during analysis')
+    encoded = json.dumps(graph, indent=2)
+    if args.verify:
+        if args.verify.read_bytes() != (encoded + '\n').encode():
+            parser.error('native graph differs from fresh rebuild')
+        print(json.dumps({'status': 'matches_rebuild', 'revision': sha}))
+    else:
+        print(encoded)
+
+
+if __name__ == '__main__':
+    main()
