@@ -78,7 +78,7 @@ def measure(language, sources, cache, identity, versions):
         result['functions'].extend(row['functions'])
         result['calls'].extend(dict(c, caller=c['caller'] + base) for c in row['calls'])
         result['first_error_per_file'].extend(row['failures'])
-        result['boundaries'].extend(row['boundaries'])
+        result['boundaries'].extend(dict(c, caller=c['caller'] + base) for c in row['boundaries'])
     by_name = defaultdict(list)
     for i, f in enumerate(result['functions']):
         by_name[f['name']].append(i)

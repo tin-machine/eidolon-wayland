@@ -38,8 +38,12 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
                         {k: v for k, v in call.items() if k not in ('caller', 'candidates')})
     for link in graph['jni_candidates']:
         source = f"kotlin:{link['kotlin']}"
-        connect(source, f"rust:{link['rust']}", dict(
-            line=nodes[source]['line'], **{k: v for k, v in link.items() if k not in ('rust', 'kotlin')}))
+        target = f"rust:{link['rust']}"
+        if link['resolution'] == 'callback_candidate':
+            source, target = target, source
+        line = link.get('boundary_line', nodes[source]['line']) if source.startswith('rust:') else nodes[source]['line']
+        connect(source, target, dict(line=line,
+            **{k: v for k, v in link.items() if k not in ('rust', 'kotlin')}))
     if symbol not in nodes:
         raise ValueError('unknown revision-local symbol')
 
@@ -65,6 +69,7 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
         raise ValueError('byte budget smaller than root and provenance')
     ranks = {'k2_ir_reference': 0, 'rust_analyzer_reference': 0,
              'short_name_candidate': 1, 'long_name_candidate': 1,
+             'registration_candidate': 1, 'callback_candidate': 1,
              'lexical_candidate': 2, 'ambiguous': 3}
     frontier = [symbol]
     visited = set()

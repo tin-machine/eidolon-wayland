@@ -41,18 +41,60 @@ def callee(node):
     return None
 
 
-def rust_export(node):
+def literal_arguments(node, operation):
+    """Only direct string literals and an inline NativeMethod array; never eval Rust."""
+    arguments = node.child_by_field_name('arguments')
+    args = arguments.named_children if arguments else []
+    if not args or args[0].type != 'string_literal':
+        return []
+    owner = args[0].text.decode()[1:-1]
+    if not re.fullmatch(r'[A-Za-z0-9_$/]+', owner):
+        return []
+    if operation == 'call_static_method' and len(args) >= 3:
+        if args[1].type == args[2].type == 'string_literal':
+            return [dict(owner=owner, name=args[1].text.decode()[1:-1],
+                         descriptor=args[2].text.decode()[1:-1])]
+    if operation != 'register_native_methods' or len(args) != 2:
+        return []
+    array = args[1].child_by_field_name('value')
+    if not array or array.type != 'array_expression':
+        return []
+    rows = []
+    for entry in array.named_children:
+        if entry.type != 'struct_expression':
+            continue
+        if entry.child_by_field_name('name').text.split(b'::')[-1] != b'NativeMethod':
+            continue
+        fields = {}
+        for field in entry.child_by_field_name('body').named_children:
+            if field.type == 'field_initializer':
+                fields[field.child_by_field_name('field').text.decode()] = field.child_by_field_name('value')
+        if not {'name', 'sig', 'fn_ptr'} <= fields.keys():
+            continue
+        ptr = fields['fn_ptr']
+        while ptr.type == 'type_cast_expression':
+            ptr = ptr.child_by_field_name('value')
+        name = re.fullmatch(rb'"(\w+)"(?:\.into\(\))?', fields['name'].text)
+        sig = re.fullmatch(rb'"([\w/;$\[()]+)"(?:\.into\(\))?', fields['sig'].text)
+        if ptr.type == 'identifier' and name and sig:
+            rows.append(dict(owner=owner, name=name[1].decode(), descriptor=sig[1].decode(),
+                             implementation=ptr.text.decode()))
+    return rows
+
+
+def rust_export(node, registered=False):
     # Only recognize the simple exported wrappers used in this project.
     modifiers = next((c for c in node.named_children if c.type == 'function_modifiers'), None)
     if not modifiers or not re.fullmatch(rb'(?:unsafe\s+)?extern\s+"(?:system|C)"', modifiers.text):
         return None
     previous = node.prev_named_sibling
-    while previous and previous.type == 'attribute_item':
+    while not registered and previous and previous.type == 'attribute_item':
         if re.sub(rb'\s+', b'', previous.text) in (b'#[unsafe(no_mangle)]', b'#[no_mangle]'):
             break
         previous = previous.prev_named_sibling
     else:
-        return None
+        if not registered:
+            return None
     types = []
     for parameter in node.child_by_field_name('parameters').named_children:
         if parameter.type in ('line_comment', 'block_comment'):
@@ -75,13 +117,15 @@ def declaration(node, path, positions, package):
     if node.type == 'function_item':
         if name.text.startswith(b'Java_'):
             item['export'] = rust_export(node)
+        elif (abi := rust_export(node, registered=True)):
+            item['extern_abi'] = abi
         return item
     parent = node.parent.parent if node.parent else None
     modifiers = next((c for c in node.named_children if c.type == 'modifiers'), None)
     if (package and parent and parent.type == 'object_declaration' and modifiers
             and parent.parent.type == 'source_file'
-            and any(c.type == 'function_modifier' and c.text == b'external'
-                    for c in modifiers.named_children)):
+            and (b'@JvmStatic' in modifiers.text or any(
+                c.type == 'function_modifier' and c.text == b'external' for c in modifiers.named_children))):
         cls = parent.child_by_field_name('name')
         if cls and b'@JvmName' not in modifiers.text:
             owner = package + '/' + cls.text.decode().strip('`')
@@ -91,7 +135,10 @@ def declaration(node, path, positions, package):
             result = next((c.text.decode() for c in node.named_children
                            if c.start_byte > parameters.end_byte and c.type.endswith('type')), 'Unit')
             item['kotlin_types'] = types + [result]
-            item['jni_name'] = 'Java_' + escape(owner) + '_' + escape(item['name'].strip('`'))
+            item.update(jvm_owner=owner, jvm_static=b'@JvmStatic' in modifiers.text)
+            if any(c.type == 'function_modifier' and c.text == b'external'
+                   for c in modifiers.named_children):
+                item['jni_name'] = 'Java_' + escape(owner) + '_' + escape(item['name'].strip('`'))
     return item
 
 
@@ -123,8 +170,11 @@ def analyze(parser, path, source):
                                             **positions.locate(target.start_byte)))
                 if name in ('register_native_methods', 'RegisterNatives', 'call_method',
                             'call_static_method', 'GetMethodID', 'GetStaticMethodID'):
-                    result['boundaries'].append(dict(path=path, line=target.start_point.row + 1,
-                                                     operation=name, resolution='dynamic_unknown'))
+                    entries = literal_arguments(node, name) if path.endswith('.rs') else []
+                    for entry in entries or [{}]:
+                        result['boundaries'].append(dict(path=path, line=target.start_point.row + 1,
+                                                        caller=owner, operation=name,
+                                                        resolution='dynamic_unknown', **entry))
         stack.extend((c, owner, nested) for c in reversed(node.named_children))
     if root.has_error:
         node = root

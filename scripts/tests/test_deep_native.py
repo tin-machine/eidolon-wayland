@@ -88,6 +88,31 @@ class Native(unittest.TestCase):
             self.assertTrue(json.loads(self.cli(*args, '--max-nodes', '1'))['slice_truncated'])
 
     @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_literal_registration_callback_and_unknown_dynamic_class(self):
+        (self.repo / 'Bridge.kt').write_text("""package demo
+object Bridge {
+ @JvmStatic external fun choose(x: Int): Int
+ @JvmStatic fun receive(x: Int): Int = x
+}
+""")
+        (self.repo / 'a.rs').write_text("""extern "system" fn imp(_: EnvUnowned, _: JClass, x: jint) -> jint { x }
+fn bind(env: Env) {
+    env.register_native_methods("demo/Bridge", &[NativeMethod {
+        name: "choose".into(), sig: "(I)I".into(), fn_ptr: imp as *mut _
+    }]);
+    env.call_static_method("demo/Bridge", "receive", "(I)I", &[]);
+    env.call_static_method(name, "receive", "(I)I", &[]);
+    env.call_static_method("demo/Bridge", "receive", "(J)I", &[]);
+}
+""")
+        sha = self.commit()
+        graph = json.loads(self.cli())
+        self.assertEqual([b['resolution'] for b in graph['rust']['boundaries']],
+            ['registration_candidate', 'callback_candidate', 'dynamic_unknown', 'dynamic_unknown'])
+        result = json.loads(self.cli('--symbol', 'rust:1', '--revision', sha, '--direction', 'out'))
+        self.assertEqual(result['edges'][0]['target'], 'kotlin:1')
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
     def test_utf16_lsif_and_ambiguous_names(self):
         (self.repo / 'a.rs').write_text('fn a() {}\nmod m { fn a() {} }\n')
         (self.repo / 'b.rs').write_text('fn b() { let _ = "🌏"; a(); }\n')
