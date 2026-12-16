@@ -8,6 +8,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.system.StructTimeval
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.util.concurrent.ArrayBlockingQueue
@@ -58,7 +59,7 @@ internal class TerminalMozc(
                     Os.setsockoptTimeval(owner.fileDescriptor, OsConstants.SOL_SOCKET, OsConstants.SO_RCVTIMEO, timeout)
                     Os.setsockoptTimeval(owner.fileDescriptor, OsConstants.SOL_SOCKET, OsConstants.SO_SNDTIMEO, timeout)
                     DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(owner.dup())).use { input ->
-                        DataOutputStream(ParcelFileDescriptor.AutoCloseOutputStream(owner.dup())).use { output ->
+                        DataOutputStream(BufferedOutputStream(ParcelFileDescriptor.AutoCloseOutputStream(owner.dup()))).use { output ->
                             check(read(input).getInt("version") == 1)
                             ui.post { if (!closed) ready() }
                             while (!closed) {
@@ -66,6 +67,7 @@ internal class TerminalMozc(
                                 output.writeInt(request.kind)
                                 output.writeInt(request.value)
                                 output.writeInt(request.argument)
+                                output.flush()
                                 val reply = read(input)
                                 val rows = reply.getJSONArray("candidates")
                                 check(rows.length() <= 32)

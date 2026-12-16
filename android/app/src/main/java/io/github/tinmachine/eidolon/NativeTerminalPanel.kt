@@ -7,8 +7,9 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
@@ -85,6 +86,9 @@ internal class NativeTerminalPanel(
     private var returnFocusToSession = 0L
     private var composing by mutableStateOf(false)
     private var ime: TerminalMozc? = null
+    private var pendingImeRequests = 0
+    private var closingIme = false
+    private val directAfterIme = mutableListOf<Pair<Int, Int>>()
     private var imeReady by mutableStateOf(false)
     private var imeFrame by mutableStateOf(TerminalImeFrame())
     private var imeError by mutableStateOf<String?>(null)
@@ -219,11 +223,23 @@ internal class NativeTerminalPanel(
                 Column(Modifier.fillMaxWidth().background(Color(0xff20242a)).padding(horizontal = 8.dp)) {
                     Text(if (!imeReady) "Mozc に接続中…" else imeFrame.preedit.ifEmpty { "日本語入力 · Mozc" },
                         color = Color.White)
-                    if (imeFrame.candidates.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    if (imeFrame.candidates.isNotEmpty()) {
                         val shown = imeFrame
-                        shown.candidates.forEachIndexed { index, word ->
-                            TextButton(onClick = { if (ownsInput() && ime?.select(index, shown.revision) == false) imeFailed() }) {
-                                Text(word, color = if (index == shown.cursor) Color.Yellow else Color.White)
+                        val list = rememberLazyListState()
+                        LaunchedEffect(shown.cursor, shown.candidates) {
+                            if (shown.cursor in shown.candidates.indices &&
+                                list.layoutInfo.visibleItemsInfo.none { it.index == shown.cursor })
+                                list.scrollToItem(shown.cursor)
+                        }
+                        LazyRow(state = list) {
+                            itemsIndexed(shown.candidates) { index, word ->
+                                TextButton(onClick = {
+                                    if (ownsInput() && !closingIme) {
+                                        if (ime?.select(index, shown.revision) == true) pendingImeRequests++ else imeFailed()
+                                    }
+                                }) {
+                                    Text(word, color = if (index == shown.cursor) Color.Yellow else Color.White)
+                                }
                             }
                         }
                     }
@@ -680,6 +696,9 @@ internal class NativeTerminalPanel(
         composing = false
         ime?.close()
         ime = null
+        pendingImeRequests = 0
+        closingIme = false
+        directAfterIme.clear()
         imeReady = false
         imeFrame = TerminalImeFrame()
     }
@@ -691,7 +710,8 @@ internal class NativeTerminalPanel(
 
     private fun toggleIme() {
         if (composing) {
-            endIme()
+            // Keep a confirmed Enter ahead of subsequent shell keys if its SSH reply is still in flight.
+            if (pendingImeRequests == 0) endIme() else closingIme = true
             return
         }
         if (status != "接続済み" || !focused() || !active) return
@@ -710,8 +730,14 @@ internal class NativeTerminalPanel(
                 if (current()) {
                     imeFrame = frame
                     screen?.preedit = frame.preedit
+                    pendingImeRequests--
                     if (commit.isNotEmpty() && !submitText(id, commit, false)) imeFailed()
-                    else if (fallback != null && !enqueueInput(id) { NativeBridge.nativePtyKey(id, fallback, mods) == 1 }) imeFailed()
+                    else if (fallback != null && !sendCode(id, fallback, mods)) imeFailed()
+                    else if (closingIme && pendingImeRequests == 0) {
+                        val direct = directAfterIme.toList()
+                        endIme()
+                        if (!direct.all { (code, modifiers) -> sendCode(id, code, modifiers) }) notice("入力を送信できませんでした")
+                    }
                 }
             },
             failed = { if (current()) imeFailed() },
@@ -758,10 +784,11 @@ internal class NativeTerminalPanel(
     private fun notice(text: String) =
         android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
 
+    private fun sendCode(id: Long, code: Int, mods: Int) =
+        enqueueInput(id) { NativeBridge.nativePtyKey(id, code, mods) == 1 }
+
     private fun sendKey(id: Long, event: KeyEvent) =
-        terminalKey(event) { code, mods ->
-            enqueueInput(id) { NativeBridge.nativePtyKey(id, code, mods) == 1 }
-        }
+        terminalKey(event) { code, mods -> sendCode(id, code, mods) }
 
 
     private fun ownsInput() = inputEpoch?.let(NativeSessionHost::ownsTerminalKeys) == true
@@ -795,7 +822,9 @@ internal class NativeTerminalPanel(
         }
         if (historyMode || session == 0L || status != "接続済み") return false
         if (composing) return terminalKey(event) { code, mods ->
-            if (ime?.key(code, mods) != true) imeFailed()
+            if (closingIme) {
+                if (directAfterIme.size < 128) directAfterIme.add(code to mods) else imeFailed()
+            } else if (ime?.key(code, mods) == true) pendingImeRequests++ else imeFailed()
             true
         }
         return sendKey(session, event)

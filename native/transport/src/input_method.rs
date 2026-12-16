@@ -69,10 +69,12 @@ impl Endpoint {
         }
         let (panel, remote) = Socket::pair().ok()?;
         remote.set_nonblocking(true).ok()?;
-        self.requests.try_send(Request {
-            frontend: Frontend::Terminal(remote),
-            cancel: self.session.child_token(),
-        }).ok()?;
+        self.requests
+            .try_send(Request {
+                frontend: Frontend::Terminal(remote),
+                cancel: self.session.child_token(),
+            })
+            .ok()?;
         Some(panel)
     }
     pub fn attach(&self, local: PathBuf) -> Result<Lease, &'static str> {
@@ -102,20 +104,26 @@ pub(crate) async fn start<H: client::Handler>(client: &client::Handle<H>, reques
         let run = async {
             let setup = async {
                 let (local, command) = match &request.frontend {
-                    Frontend::Terminal(socket) => (UnixStream::from_std(socket.try_clone().ok()?).ok()?, TERMINAL),
-                    Frontend::Wayland(path) => (loop {
-                    match UnixStream::connect(path).await {
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                            ) =>
-                        {
-                            sleep(Duration::from_millis(20)).await
-                        }
-                        other => break other.ok()?,
-                    }
-                    }, RELAY),
+                    Frontend::Terminal(socket) => (
+                        UnixStream::from_std(socket.try_clone().ok()?).ok()?,
+                        TERMINAL,
+                    ),
+                    Frontend::Wayland(path) => (
+                        loop {
+                            match UnixStream::connect(path).await {
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                                    ) =>
+                                {
+                                    sleep(Duration::from_millis(20)).await
+                                }
+                                other => break other.ok()?,
+                            }
+                        },
+                        RELAY,
+                    ),
                 };
                 channel.exec(true, command).await.ok()?;
                 Some((local, channel.into_stream()))
@@ -141,6 +149,28 @@ pub(crate) async fn start<H: client::Handler>(client: &client::Handle<H>, reques
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_context_uses_its_own_stream_and_closes_with_the_panel() {
+        use std::io::{Read, Write};
+        let session = CancellationToken::new();
+        let (ep, mut requests) = Endpoint::channel(&session);
+        let mut panel = ep.terminal().unwrap();
+        let request = requests.try_recv().unwrap();
+        let Frontend::Terminal(remote) = &request.frontend else {
+            panic!("expected terminal stream");
+        };
+        let mut remote = remote;
+        panel.write_all(b"abc").unwrap();
+        let mut received = [0; 3];
+        remote.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"abc");
+        drop(panel);
+        assert_eq!(remote.read(&mut received).unwrap(), 0);
+        session.cancel();
+        assert!(request.cancel.is_cancelled());
+        assert!(ep.terminal().is_none());
+    }
 
     #[test]
     fn one_queued_request_per_connection_and_both_owners_can_cancel() {
