@@ -23,13 +23,26 @@ pub(crate) fn project(state: &Snapshot, panel: bool) -> Value {
         })
         .collect();
     let app = state.app.as_ref().map(|app| {
-        json!({
+        let mut data = json!({
             "session": app.session, "state": app.state, "mode": app.mode, "nonce": app.nonce,
             "ready": app.ready, "windows": app.windows, "input": app.input, "error": app.error,
             "termux_ime": app.termux_ime,
             "pool_rejections": app.pool_rejections, "last_pool_rejection": app.last_pool_rejection,
             "gui_windows": app.gui_windows, "remote_gui_verified": app.remote_gui_verified,
-        })
+        });
+        if panel {
+            data["window_workloads"] = json!(
+                app.workloads
+                    .iter()
+                    .map(|row| {
+                        let d = &row.display;
+                        json!({"window": row.window, "scope": d.scope, "stale": d.stale,
+                    "cores": d.smoothed_cores, "rss": d.rss_bytes, "processes": d.processes})
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        data
     });
     let mut transport = json!({
         "state": tx.state, "profile_id": tx.profile_id, "session": tx.session,

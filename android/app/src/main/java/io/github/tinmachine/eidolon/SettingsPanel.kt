@@ -254,6 +254,9 @@ internal fun SettingsSection(
             launcherControls()
         }
         SettingsRoute.HUD -> {
+            Button(onClick = hud::toggleWindowMetrics) {
+                Text("ウィンドー右側のメトリクス　" + if (hud.windowMetrics.value) "オン" else "オフ")
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = hud::toggle) { Text(if (hud.enabled.value) "HUD を非表示" else "HUD を表示") }
                 if (hud.enabled.value) Button(onClick = hud::recenter) { Text("HUD を置き直す") }

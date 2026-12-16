@@ -66,6 +66,7 @@ pub(super) struct WindowRecord {
 pub struct WindowReport {
     pub window: WindowId,
     pub app_id: Option<String>,
+    pub client_shm: Option<super::Usage>,
     /// xdg_toplevel.set_parent の同じ Display 内の実親。title / app_id から推測しない。
     pub parent: Option<WindowId>,
     pub life: WindowLife,
@@ -1011,6 +1012,11 @@ impl ProtocolState {
                 .values()
                 .map(|window| WindowReport {
                     window: window.id,
+                    client_shm: window
+                        .surface
+                        .wl_surface()
+                        .client()
+                        .map(|client| self.pools.client_usage(&client.id())),
                     parent: window.surface.parent().and_then(|parent| {
                         self.toplevels.get(&parent.id()).map(|record| record.id)
                     }),

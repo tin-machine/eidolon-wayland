@@ -26,6 +26,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -153,7 +155,7 @@ internal class SpatialLauncher(
         calibrationStatus.value = "${side.value.title}の向きを登録しました"
     }
 
-    private var shelf: Entity? = null
+    private var shelf by mutableStateOf<Entity?>(null)
     private var wrist: Entity? = null
     private var handle: Entity? = null
     private var shelfListener: Pair<SceneObject, Long>? = null
@@ -251,8 +253,10 @@ internal class SpatialLauncher(
         ),
         ComposeViewPanelRegistration(
             R.id.spatial_app_shelf,
-            composeViewCreator = { _, context ->
+            composeViewCreator = { owner, context ->
                 ComposeView(context).apply { setContent {
+                    // A retained presentation must release its search field when its panel closes.
+                    if (shelf?.id != owner.id) return@setContent
                     MaterialTheme {
                         LauncherSettings(
                             modifier = Modifier.fillMaxSize(),

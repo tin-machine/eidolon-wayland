@@ -358,6 +358,7 @@ pub struct Display {
     pub scope: Option<Scope>,
     pub instantaneous_cores: Option<f64>,
     pub smoothed_cores: Option<f64>,
+    pub processes: Option<usize>,
     /// 欠測時には同じworkloadの最後の値だけを保持。別workloadへは持ち越さない。
     pub displayed_cores: Option<f64>,
     pub rss_bytes: Option<u64>,
@@ -373,6 +374,7 @@ impl Default for Display {
             scope: None,
             instantaneous_cores: None,
             smoothed_cores: None,
+            processes: None,
             displayed_cores: None,
             rss_bytes: None,
             io: IoDisplay::default(),
@@ -449,6 +451,7 @@ impl Activity {
         self.display.smoothed_cores = Some(ema);
         self.display.displayed_cores = Some(ema);
         self.display.rss_bytes = value.rss_bytes;
+        self.display.processes = Some(value.processes);
         self.display.busy = if self.display.busy {
             ema >= 0.08
         } else {
