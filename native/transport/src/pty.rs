@@ -1,4 +1,4 @@
-//! Interactive PTY on the already authenticated Termux connection.
+//! Interactive PTY on the already authenticated SSH connection.
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -27,11 +27,45 @@ enum Input {
     Resize(Size),
 }
 
+/// Stable, non-sensitive outcomes shared with the Android status display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    ChannelOpenFailed,
+    ChannelRejected,
+    OpenTimeout,
+    SetupTimeout,
+    PtyRejected,
+    ShellRejected,
+    TransportClosed,
+    MissingExitStatus,
+    ExitSignal,
+    ChannelFailure,
+    WriteFailed,
+}
+
+impl Failure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ChannelOpenFailed => "channel_open_failed",
+            Self::ChannelRejected => "channel_rejected",
+            Self::OpenTimeout => "channel_open_timeout",
+            Self::SetupTimeout => "setup_timeout",
+            Self::PtyRejected => "pty_rejected",
+            Self::ShellRejected => "shell_rejected",
+            Self::TransportClosed => "disconnected",
+            Self::MissingExitStatus => "missing_exit_status",
+            Self::ExitSignal => "exit_signal",
+            Self::ChannelFailure => "channel_failure",
+            Self::WriteFailed => "write_failed",
+        }
+    }
+}
+
 pub enum Event {
     Ready,
     Output(Vec<u8>),
     Exit(u32),
-    Failed,
+    Failed(Failure),
 }
 
 pub struct Pty {
@@ -118,7 +152,8 @@ impl Endpoint {
 async fn acknowledged(
     channel: &mut ChannelReadHalf,
     events: &mpsc::Sender<Event>,
-) -> Result<(), ()> {
+    rejection: Failure,
+) -> Result<(), Failure> {
     loop {
         match channel.wait().await {
             Some(ChannelMsg::Success) => return Ok(()),
@@ -127,11 +162,25 @@ async fn acknowledged(
                 events
                     .send(Event::Output(data.to_vec()))
                     .await
-                    .map_err(|_| ())?;
+                    .map_err(|_| Failure::TransportClosed)?;
             }
-            _ => return Err(()),
+            Some(ChannelMsg::Failure) => return Err(rejection),
+            None | Some(ChannelMsg::Close | ChannelMsg::Eof) => {
+                return Err(Failure::TransportClosed);
+            }
+            _ => return Err(Failure::ChannelFailure),
         }
     }
+}
+
+pub(crate) async fn serve<H: client::Handler>(
+    client: &client::Handle<H>,
+    requests: &mut mpsc::Receiver<Request>,
+) {
+    while let Some(request) = requests.recv().await {
+        start(client, request).await;
+    }
+    std::future::pending().await
 }
 
 pub(crate) async fn start<H: client::Handler>(client: &client::Handle<H>, request: Request) {
@@ -139,9 +188,21 @@ pub(crate) async fn start<H: client::Handler>(client: &client::Handle<H>, reques
         _ = request.cancel.cancelled() => return,
         opened = timeout(Duration::from_secs(4), client.channel_open_session()) => opened,
     };
-    let Ok(Ok(channel)) = channel else {
-        let _ = request.events.try_send(Event::Failed);
-        return;
+    let channel = channel
+        .map_err(|_| Failure::OpenTimeout)
+        .and_then(|opened| {
+            opened.map_err(|error| match error {
+                russh::Error::ChannelOpenFailure(_) => Failure::ChannelRejected,
+                russh::Error::Disconnect => Failure::TransportClosed,
+                _ => Failure::ChannelOpenFailed,
+            })
+        });
+    let channel = match channel {
+        Ok(channel) => channel,
+        Err(reason) => {
+            let _ = request.events.try_send(Event::Failed(reason));
+            return;
+        }
     };
     tokio::spawn(async move {
         let Request {
@@ -156,8 +217,8 @@ pub(crate) async fn start<H: client::Handler>(client: &client::Handle<H>, reques
             result = run(&mut reader, &writer, size, rx, &events) => result,
         };
         let _ = timeout(Duration::from_secs(2), writer.close()).await;
-        if result.is_err() {
-            tokio::select! { _ = cancel.cancelled() => (), _ = events.send(Event::Failed) => () }
+        if let Err(reason) = result {
+            tokio::select! { _ = cancel.cancelled() => (), _ = events.send(Event::Failed(reason)) => () }
         }
     });
 }
@@ -168,7 +229,7 @@ async fn run(
     size: Size,
     mut input: mpsc::Receiver<Input>,
     events: &mpsc::Sender<Event>,
-) -> Result<(), ()> {
+) -> Result<(), Failure> {
     timeout(Duration::from_secs(5), async {
         writer
             .request_pty(
@@ -181,34 +242,48 @@ async fn run(
                 &[],
             )
             .await
-            .map_err(|_| ())?;
-        acknowledged(reader, events).await?;
-        writer.request_shell(true).await.map_err(|_| ())?;
-        acknowledged(reader, events).await
+            .map_err(|_| Failure::TransportClosed)?;
+        acknowledged(reader, events, Failure::PtyRejected).await?;
+        writer
+            .request_shell(true)
+            .await
+            .map_err(|_| Failure::TransportClosed)?;
+        acknowledged(reader, events, Failure::ShellRejected).await
     })
     .await
-    .map_err(|_| ())??;
-    events.send(Event::Ready).await.map_err(|_| ())?;
+    .map_err(|_| Failure::SetupTimeout)??;
+    events
+        .send(Event::Ready)
+        .await
+        .map_err(|_| Failure::TransportClosed)?;
     let receive = async {
+        let mut exited = false;
         while let Some(message) = reader.wait().await {
             match message {
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
                     events
                         .send(Event::Output(data.to_vec()))
                         .await
-                        .map_err(|_| ())?;
+                        .map_err(|_| Failure::TransportClosed)?;
                 }
                 ChannelMsg::ExitStatus { exit_status } => {
+                    exited = true;
                     events
                         .send(Event::Exit(exit_status))
                         .await
-                        .map_err(|_| ())?;
+                        .map_err(|_| Failure::TransportClosed)?;
                 }
-                ChannelMsg::ExitSignal { .. } | ChannelMsg::Failure => return Err(()),
+                ChannelMsg::ExitSignal { .. } => return Err(Failure::ExitSignal),
+                ChannelMsg::Failure => return Err(Failure::ChannelFailure),
+                ChannelMsg::Close => break,
                 _ => {}
             }
         }
-        Ok(())
+        if exited {
+            Ok(())
+        } else {
+            Err(Failure::MissingExitStatus)
+        }
     };
     let transmit = async {
         while let Some(command) = input.recv().await {
@@ -220,7 +295,7 @@ async fn run(
                         .await
                 }
             }
-            .map_err(|_| ())?;
+            .map_err(|_| Failure::WriteFailed)?;
         }
         Ok(())
     };
@@ -231,6 +306,90 @@ async fn run(
 mod tests {
     use super::*;
     use crate::forward::openssh::OpenSsh;
+
+    async fn open_test_pty(ssh: &OpenSsh) -> Pty {
+        let cancel = CancellationToken::new();
+        let (endpoint, mut requests) = Endpoint::channel(&cancel);
+        let pty = endpoint
+            .open(Size {
+                cols: 80,
+                rows: 24,
+                width: 800,
+                height: 480,
+            })
+            .unwrap();
+        start(&ssh.client, requests.recv().await.unwrap()).await;
+        pty
+    }
+
+    async fn first_failure(mut pty: Pty) -> Failure {
+        timeout(Duration::from_secs(10), async {
+            while let Some(event) = pty.events.recv().await {
+                match event {
+                    Event::Failed(reason) => return reason,
+                    Event::Exit(code) => panic!("unexpected shell exit {code}"),
+                    _ => {}
+                }
+            }
+            panic!("missing PTY failure")
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn reports_pty_refusal_before_shell_start() {
+        use std::io::Write;
+        let ssh = OpenSsh::with_forced_command(|dir| {
+            let mut config = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("config"))
+                .unwrap();
+            writeln!(config, "PermitTTY no").unwrap();
+            None
+        })
+        .await;
+        assert_eq!(
+            first_failure(open_test_pty(&ssh).await).await,
+            Failure::PtyRejected
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_shell_killed_by_signal_without_normal_exit() {
+        let ssh = OpenSsh::with_forced_command(|dir| {
+            let script = dir.join("test-shell");
+            std::fs::write(&script, "kill -TERM $$\n").unwrap();
+            Some(format!("exec /bin/sh {}", script.display()))
+        })
+        .await;
+        assert_eq!(
+            first_failure(open_test_pty(&ssh).await).await,
+            Failure::ExitSignal
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_lost_connection_before_exit_status() {
+        let ssh = OpenSsh::with_forced_command(|_| Some("exec /bin/cat".into())).await;
+        let mut pty = open_test_pty(&ssh).await;
+        timeout(Duration::from_secs(8), async {
+            loop {
+                match pty.events.recv().await {
+                    Some(Event::Ready) => break,
+                    Some(Event::Output(_)) => continue,
+                    _ => panic!("shell did not become ready"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        ssh.client
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "en")
+            .await
+            .unwrap();
+        assert_eq!(first_failure(pty).await, Failure::MissingExitStatus);
+    }
 
     #[tokio::test]
     async fn real_pty_delivers_ordered_input_resize_and_exit() {
@@ -279,7 +438,7 @@ exit 7
                             sent = true;
                         }
                     }
-                    Event::Failed => panic!("PTY requests rejected"),
+                    Event::Failed(reason) => panic!("unexpected PTY failure: {reason:?}"),
                     Event::Exit(code) => exit = Some(code),
                 }
             }

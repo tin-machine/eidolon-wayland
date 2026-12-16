@@ -8,7 +8,7 @@
  use std::sync::mpsc::{channel, Sender};
  use std::sync::Arc;
  use terminfo::{Database, Value};
-@@ -367,7 +368,7 @@
+@@ -367,9 +368,10 @@
      term_program: String,
      term_version: String,
  
@@ -16,8 +16,11 @@
 +    writer: BufWriter<Box<dyn std::io::Write + Send>>,
  
      image_cache: lru::LruCache<[u8; 32], Arc<ImageData>>,
++    sixel_images: Vec<std::sync::Weak<ImageData>>,
      sixel_scrolls_right: bool,
-@@ -441,72 +442,6 @@
+ 
+     user_vars: HashMap<String, String>,
+@@ -441,72 +443,6 @@
      color_map
  }
  
@@ -90,7 +93,7 @@
  impl TerminalState {
      /// Constructs the terminal state.
      /// You generally want the `Terminal` struct rather than this one;
-@@ -518,7 +453,7 @@
+@@ -518,7 +454,7 @@
          term_version: &str,
          writer: Box<dyn std::io::Write + Send>,
      ) -> TerminalState {
@@ -99,11 +102,15 @@
          let seqno = 1;
          let screen = ScreenOrAlt::new(size, &config, seqno, config.bidi_mode());
  
-@@ -1410,11 +1345,9 @@
-             }
-             Device::RequestPrimaryDeviceAttributes => {
-                 let mut ident = "\x1b[?65".to_string(); // Vt500
--                ident.push_str(";4"); // Sixel graphics
+@@ -580,6 +516,7 @@
+             term_program: term_program.to_string(),
+             term_version: term_version.to_string(),
+             writer,
++            sixel_images: Vec::new(),
+             image_cache: lru::LruCache::new(NonZeroUsize::new(16).unwrap()),
+             user_vars: HashMap::new(),
+             kitty_img: Default::default(),
+@@ -1414,7 +1351,6 @@
                  ident.push_str(";6"); // Selective erase
                  ident.push_str(";18"); // windowing extensions
                  ident.push_str(";22"); // ANSI color, vt525
@@ -113,21 +120,95 @@
                  self.writer.write(ident.as_bytes()).ok();
 --- a/vtparse/src/lib.rs
 +++ b/vtparse/src/lib.rs
-@@ -522,6 +522,13 @@
+@@ -362,6 +362,9 @@
+ /// The virtual terminal parser.  It works together with an implementation of `VTActor`.
+ pub struct VTParser {
+     state: State,
++    sixel_header: Option<([i64; MAX_PARAMS], usize)>,
++    #[cfg(any(feature = "std", feature = "alloc"))]
++    sixel_bytes: Vec<u8>,
+ 
+     intermediates: [u8; MAX_INTERMEDIATES],
+     num_intermediates: usize,
+@@ -450,6 +453,9 @@
+ 
+         Self {
+             state: State::Ground,
++            sixel_header: None,
++            #[cfg(any(feature = "std", feature = "alloc"))]
++            sixel_bytes: Vec::new(),
+             utf8_return_state: State::Ground,
+ 
+             intermediates: [0, 0],
+@@ -522,6 +528,11 @@
      }
  
      fn action(&mut self, action: Action, param: u8, actor: &mut dyn VTActor) {
-+        // This terminal profile supports text and CSI. The state machine still
-+        // consumes string terminators across reads, without collecting payloads.
-+        if matches!(action, Action::Hook | Action::Put | Action::Unhook |
-+            Action::OscStart | Action::OscPut | Action::OscEnd |
++        // Only the Sixel DCS is enabled. OSC and APC payloads remain disabled.
++        if matches!(action, Action::OscStart | Action::OscPut | Action::OscEnd |
 +            Action::ApcStart | Action::ApcPut | Action::ApcEnd) {
 +            return;
 +        }
          match action {
              Action::None | Action::Ignore => {}
              Action::Print => actor.print(param as char),
-@@ -711,7 +718,7 @@
+@@ -583,15 +594,27 @@
+                 }
+             }
+             Action::Hook => {
+-                self.finish_param();
+-                actor.dcs_hook(
+-                    param,
+-                    &self.as_integer_params()[0..self.num_params],
+-                    &self.intermediates[0..self.num_intermediates],
+-                    self.ignored_excess_intermediates,
+-                );
+-            }
+-            Action::Put => actor.dcs_put(param),
++                #[cfg(any(feature = "std", feature = "alloc"))]
++                {
++                    self.sixel_header = None;
++                    self.sixel_bytes.clear();
++                    if param == b'q' && self.num_intermediates == 0 && !self.ignored_excess_intermediates {
++                        self.finish_param();
++                        self.sixel_header = Some((self.as_integer_params(), self.num_params));
++                    }
++                }
++            }
++            Action::Put => {
++                #[cfg(any(feature = "std", feature = "alloc"))]
++                if self.sixel_header.is_some() {
++                    if self.sixel_bytes.len() == 128 * 1024 {
++                        self.sixel_header = None;
++                        self.sixel_bytes.clear();
++                    } else {
++                        self.sixel_bytes.push(param);
++                    }
++                }
++            }
+             Action::EscDispatch => {
+                 self.finish_param();
+                 actor.esc_dispatch(
+@@ -610,7 +633,17 @@
+                     param,
+                 );
+             }
+-            Action::Unhook => actor.dcs_unhook(),
++            Action::Unhook => {
++                #[cfg(any(feature = "std", feature = "alloc"))]
++                if let Some((params, n)) = self.sixel_header.take() {
++                    if !matches!(param, 0x18 | 0x1a) {
++                        actor.dcs_hook(b'q', &params[..n], &[], false);
++                        for &byte in &self.sixel_bytes { actor.dcs_put(byte); }
++                        actor.dcs_unhook();
++                    }
++                    self.sixel_bytes.clear();
++                }
++            }
+             Action::OscStart => {
+                 self.osc.buffer.clear();
+                 #[cfg(any(feature = "std", feature = "alloc"))]
+@@ -711,7 +744,7 @@
  
              match self.utf8_return_state {
                  State::Ground => actor.print(c),
@@ -136,3 +217,93 @@
                  state => panic!("unreachable state {:?}", state),
              };
              self.state = self.utf8_return_state;
+@@ -735,7 +768,7 @@
+ 
+         if state != self.state {
+             if state != State::Utf8Sequence {
+-                self.action(lookup_exit(self.state), 0, actor);
++                self.action(lookup_exit(self.state), byte, actor);
+             }
+             self.action(action, byte, actor);
+             self.action(lookup_entry(state), byte, actor);
+--- a/wezterm-escape-parser/src/parser/sixel.rs
++++ b/wezterm-escape-parser/src/parser/sixel.rs
+@@ -4,7 +4,6 @@
+ use alloc::vec;
+ 
+ const MAX_PARAMS: usize = 5;
+-const MAX_SIXEL_SIZE: usize = 100_000_000;
+ 
+ pub struct SixelBuilder {
+     pub sixel: Sixel,
+@@ -149,30 +148,9 @@
+                 self.sixel.pad = pad;
+ 
+                 if self.param_no >= 3 {
+-                    self.sixel.pixel_width.replace(pixel_width as u32);
+-                    self.sixel.pixel_height.replace(pixel_height as u32);
+-
+-                    let (size, overflow) =
+-                        (pixel_width as usize).overflowing_mul(pixel_height as usize);
+-
+-                    // Ideally we'd just use `try_reserve` here, but that is
+-                    // nightly Rust only at the time of writing this comment:
+-                    // <https://github.com/rust-lang/rust/issues/48043>
+-                    if size > MAX_SIXEL_SIZE || overflow {
+-                        log::error!(
+-                            "Ignoring sixel data {}x{} because {} bytes \
+-                             either overflows or exceeds the max allowed {}",
+-                            pixel_width,
+-                            pixel_height,
+-                            size,
+-                            MAX_SIXEL_SIZE
+-                        );
+-                        self.sixel.pixel_width = None;
+-                        self.sixel.pixel_height = None;
+-                        self.sixel.data.clear();
+-                        return;
+-                    }
+-                    self.sixel.data.reserve(size);
++                    // Raster dimensions are untrusted. Never reserve command storage from them.
++                    self.sixel.pixel_width = Some(u32::try_from(pixel_width).unwrap_or(u32::MAX));
++                    self.sixel.pixel_height = Some(u32::try_from(pixel_height).unwrap_or(u32::MAX));
+                 }
+             }
+             _ => {}
+--- a/term/src/terminalstate/sixel.rs
++++ b/term/src/terminalstate/sixel.rs
+@@ -8,7 +8,26 @@
+ 
+ impl TerminalState {
+     pub(crate) fn sixel(&mut self, sixel: Box<Sixel>) {
++        // Bound repeat expansion separately from the encoded input and raster size.
++        let mut columns = 0u32;
++        for op in &sixel.data {
++            columns = columns.saturating_add(match op {
++                SixelData::Repeat { repeat_count, .. } => *repeat_count,
++                SixelData::Data(_) => 1,
++                _ => 0,
++            });
++            if columns > 512 * 512 { return; }
++        }
++        if columns == 0 { return; }
+         let (width, height) = sixel.dimensions();
++        if !(1..=512).contains(&width) || !(1..=512).contains(&height) { return; }
++        let screen = self.screen();
++        let cw = self.pixel_width / screen.physical_cols.max(1);
++        let ch = self.pixel_height / screen.physical_rows.max(1);
++        if cw == 0 || ch == 0 || (width as usize).div_ceil(cw) * (height as usize).div_ceil(ch) > 8192 { return; }
++        self.image_cache.clear();
++        self.sixel_images.retain(|weak| weak.strong_count() != 0);
++        if self.sixel_images.len() >= 8 { return; }
+ 
+         if let Err(err) = check_image_dimensions(width, height) {
+             log::error!("{}", err);
+@@ -121,6 +140,7 @@
+                 return;
+             }
+         };
++        self.sixel_images.push(std::sync::Arc::downgrade(&image_data));
+         let old_cursor = self.cursor;
+         if self.sixel_display_mode {
+             // Sixel Display Mode (DECSDM) requires placing the image

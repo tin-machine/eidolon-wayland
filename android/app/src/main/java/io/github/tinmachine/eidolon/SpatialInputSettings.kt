@@ -28,7 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun SpatialInputSettings(input: MicrogestureInput) {
+internal fun SpatialInputSettings(input: MicrogestureInput, terminalBindings: Map<TerminalAction, String>) {
     val store = input.store
     val saved = store.bindings
     var draft by remember(saved) { mutableStateOf(saved) }
@@ -129,7 +129,7 @@ internal fun SpatialInputSettings(input: MicrogestureInput) {
             }
         }
         if (editingKey == action) key(app, action) {
-            KeyboardShortcutEditor(draft, app, action, { value ->
+            KeyboardShortcutEditor(draft, app, action, terminalBindings, { value ->
                 draft = draft.assignKey(app, action, value)
                 editingKey = null
             }, { editingKey = null })
@@ -216,7 +216,7 @@ private fun <T> ShortcutMenu(label: String, values: List<T>, describe: ((T) -> S
 
 @Composable
 private fun KeyboardShortcutEditor(config: SpatialInputBindings, app: String?, action: SpatialInputAction,
-                                   change: (String?) -> Unit, close: () -> Unit) {
+                                   terminalBindings: Map<TerminalAction, String>, change: (String?) -> Unit, close: () -> Unit) {
     val saved = ShortcutChord.parse(config.keyFor(action, app))
     var selection by remember { mutableStateOf(saved ?: ShortcutChord("F1", emptySet())) }
     val conflict = config.keyConflict(action, app, selection.label)
@@ -234,6 +234,9 @@ private fun KeyboardShortcutEditor(config: SpatialInputBindings, app: String?, a
         selection.reserved != null -> "「${selection.reserved?.label}」の固定キーです。"
         !selection.available -> "文字キーには Ctrl・Alt・Meta のいずれかを追加してください。F1〜F12 は単独でも使えます。"
         else -> conflict
+    }
+    if (app == null) terminalBindings.entries.firstOrNull { it.value == selection.label }?.let {
+        Text("専用端末の本文では「${it.key.label}」がこのキーを優先して使います。")
     }
     if (error != null) Text(error, color = MaterialTheme.colorScheme.error)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

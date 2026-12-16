@@ -37,13 +37,19 @@ internal data class TerminalCell(
     val flags: Int,
 )
 
+internal data class SixelTile(val image: Int, val x: Int, val y: Int, val source: android.graphics.RectF, val padding: android.graphics.Rect)
+
 internal data class TerminalFrame(
     val status: String,
     val cells: List<TerminalCell>,
     val cursor: Pair<Int, Int>?,
+    val tiles: List<SixelTile> = emptyList(),
+    val images: List<Bitmap?> = emptyList(),
 ) {
     companion object {
-        fun decode(json: String): TerminalFrame {
+        fun decode(json: String, load: (Int, String) -> Bitmap? = { _, _ -> null }): TerminalFrame {
+            val tiles = ArrayList<SixelTile>()
+            val images = ArrayList<Bitmap?>()
             var status = ""
             var cursor: Pair<Int, Int>? = null
             val cells = ArrayList<TerminalCell>()
@@ -58,6 +64,28 @@ internal data class TerminalFrame(
                             cursor = reader.nextInt() to reader.nextInt()
                             reader.endArray()
                         }
+                    "images" -> {
+                        reader.beginArray()
+                        while (reader.hasNext()) images.add(load(images.size, reader.nextString()))
+                        reader.endArray()
+                    }
+                    "tiles" -> {
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            reader.beginArray()
+                            val index = reader.nextInt()
+                            val x = reader.nextInt()
+                            val y = reader.nextInt()
+                            fun coord() = reader.nextDouble().toFloat()
+                            val rect = android.graphics.RectF(coord(), coord(), coord(), coord())
+                            reader.beginArray()
+                            val pad = android.graphics.Rect(reader.nextInt(), reader.nextInt(), reader.nextInt(), reader.nextInt())
+                            reader.endArray()
+                            reader.endArray()
+                            tiles.add(SixelTile(index, x, y, rect, pad))
+                        }
+                        reader.endArray()
+                    }
                     "cells" -> {
                         reader.beginArray()
                         while (reader.hasNext()) {
@@ -81,7 +109,7 @@ internal data class TerminalFrame(
                 }
                 reader.endObject()
             }
-            return TerminalFrame(status, cells, cursor)
+            return TerminalFrame(status, cells, cursor, tiles, images)
         }
     }
 }
@@ -113,6 +141,8 @@ internal class TerminalScreenView(
     private val activate: () -> Unit,
     private val keys: (KeyEvent) -> Boolean,
 ) : View(context) {
+    private val imageSrc = android.graphics.Rect()
+    private val imageDst = android.graphics.Rect()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     private data class Glyph(val image: Bitmap, val left: Int, val top: Int)
@@ -363,6 +393,16 @@ internal class TerminalScreenView(
         }
         if (appearance.shadow) drawGlyphs(true)
         drawGlyphs(false)
+        for (tile in state.tiles) {
+            val image = state.images.getOrNull(tile.image) ?: continue
+            val r = tile.source
+            imageSrc.set(Math.round(r.left * image.width), Math.round(r.top * image.height),
+                Math.round(r.right * image.width), Math.round(r.bottom * image.height))
+            val pad = tile.padding
+            imageDst.set(tile.x * cw + pad.left, tile.y * ch + pad.top,
+                (tile.x + 1) * cw - pad.right, (tile.y + 1) * ch - pad.bottom)
+            if (!imageSrc.isEmpty && !imageDst.isEmpty) canvas.drawBitmap(image, imageSrc, imageDst, null)
+        }
         state.cursor?.let { (x, y) ->
             if (preedit.isNotEmpty()) {
                 paint.typeface = Typeface.MONOSPACE

@@ -767,6 +767,7 @@ pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyO
     mut env: EnvUnowned<'_>,
     _: JClass<'_>,
     source: jlong,
+    linux: jni::sys::jboolean,
     cols: jint,
     rows: jint,
     width: jint,
@@ -774,13 +775,27 @@ pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyO
 ) -> jlong {
     env.with_env(|_| -> jni::errors::Result<i64> {
         Ok(global()
-            .guarded(source, |r| r.termux_pty_endpoint())
+            .guarded(source, |r| r.pty_endpoint(linux))
             .ok()
             .flatten()
             .map(|ep| crate::terminal::open(ep, terminal_size(cols, rows, width, height)))
             .unwrap_or(0))
     })
     .resolve_with::<BridgePolicy, _>(|| source)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativePtyImage<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    id: jlong,
+    index: jint,
+) -> JByteArray<'a> {
+    env.with_env(|env| match crate::terminal::image_pixels(id, index) {
+        Some(bytes) => env.byte_array_from_slice(&bytes),
+        None => Ok(JByteArray::null()),
+    })
+    .resolve_with::<BridgePolicy, _>(|| 0)
 }
 
 #[unsafe(no_mangle)]

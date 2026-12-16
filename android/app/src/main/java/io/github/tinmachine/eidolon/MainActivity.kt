@@ -392,7 +392,7 @@ class MainActivity : AppSystemActivity() {
                             onPage = { if (ownsScene() && settingsWindow?.id == owner.id) settingsRoute.value = it },
                             onClose = close,
                         ) { section ->
-                            if(section==SettingsRoute.APPEARANCE) terminalPanel.Settings()
+                            if(section==SettingsRoute.APPEARANCE) terminalPanel.Settings(microgestures.store.bindings)
                             if(section==SettingsRoute.KEYBOARD) {
                                 WorkspaceInputControls(mouse.enabled.value) { mouse.toggle() }
                             }
@@ -404,7 +404,7 @@ class MainActivity : AppSystemActivity() {
                                 { MouseToggle(mouse.enabled.value) { if (ownsScene()) mouse.toggle() } }, close,
                                 { source -> if (ownsScene()) { close(); spatialLauncher.openForConnection(source) } },
                                 { spatialLauncher.Presets() }, { restoring -> MousepadAnchorControls(mousepadAnchor, restoring) },
-                                { SpatialInputSettings(microgestures) })
+                                { SpatialInputSettings(microgestures, terminalPanel.bindings) })
                         }
                     }
                 }
