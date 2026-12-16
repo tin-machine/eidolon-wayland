@@ -86,6 +86,8 @@ if __name__ == '__main__':
     parser.add_argument('--symbol', help='revision-local ID, e.g. kotlin:10')
     parser.add_argument('--revision', help='required full HEAD SHA for --symbol')
     parser.add_argument('--hops', type=int, choices=range(4), default=1)
+    parser.add_argument('--javap', action='append', type=argparse.FileType('rb'),
+                        help='one external javap -p -s -c listing; provenance not verified')
     args = parser.parse_args()
     sha = git('rev-parse', 'HEAD').decode().strip()
     if args.symbol is not None and args.revision != sha:
@@ -101,9 +103,17 @@ if __name__ == '__main__':
     graph = {'schema': 1, 'revision': sha, 'versions': {name: version(name) for name in
                      ('tree-sitter', 'tree-sitter-kotlin', 'tree-sitter-rust')},
                       'rust': rust, 'kotlin': kotlin, 'jni_candidates': links}
+    if args.javap:
+        from deep_jni import refine
+        try:
+            refine(graph, (stream.read() for stream in args.javap))
+        except ValueError as error:
+            parser.error(str(error))
     if args.symbol is not None:
         try:
             graph = neighborhood(graph, args.symbol, args.hops)
+            if args.javap:
+                graph['external_revision_verified'] = False
         except ValueError as error:
             parser.error(str(error))
     print(json.dumps(graph, indent=2))
