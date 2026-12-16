@@ -1,174 +1,199 @@
-"""Measure parser coverage on committed Rust/Kotlin blobs without running builds."""
+"""Native Deep uses committed blobs only. Never invokes Cargo, Gradle or a compiler."""
+import argparse
+from collections import Counter, defaultdict
 import hashlib
+from importlib import import_module
+from importlib.metadata import version
 import json
 import os
 from pathlib import Path
-import tempfile
-import re
 import subprocess
-from importlib.metadata import version
+import sys
+import tempfile
 
-from tree_sitter import Language, Parser
-import tree_sitter_kotlin
-import tree_sitter_rust
+from deep_evidence import apply, digest
+from deep_jni import refine
+from deep_native_slice import neighborhood
+from deep_native_syntax import analyze
+
+
+LANGUAGES = {'rust': b'.rs', 'kotlin': b'.kt'}
+MODULES = ('deep_native_baseline', 'deep_native_syntax', 'deep_native_slice',
+           'deep_jni', 'deep_jvm', 'deep_evidence', 'deep_structure')
 
 
 def git(*args):
-    return subprocess.check_output(['git', *args])
+    return subprocess.check_output(['git', '--no-replace-objects', *args])
 
 
-def cache_key(extension, path, oid):
-    packages = ('tree-sitter', 'tree-sitter-rust', 'tree-sitter-kotlin')
-    profile = [version(name).encode() for name in packages]
-    return hashlib.sha256(b'\0'.join([Path(__file__).read_bytes(), *profile,
-                                       extension, path, oid])).hexdigest()
+def generator():
+    identity = {}
+    for name in MODULES:
+        path = Path(__file__).with_name(name + '.py')
+        actual = digest(path)
+        if name != 'deep_structure':
+            loaded = getattr(sys.modules.get(name), '__deep_source_sha256__', actual)
+            if loaded != actual:
+                raise ValueError('generator changed during import')
+        identity[path.name] = actual
+    identity['python'] = [sys.implementation.name, *sys.version_info]
+    return identity
 
 
-def save_row(dest, row):
-    with tempfile.NamedTemporaryFile(dir=dest.parent, mode='w', delete=False) as stream:
-        json.dump(row, stream)
-    os.replace(stream.name, dest)
+def cached_analysis(parser, path, oid, cache, profile):
+    key = hashlib.sha256(b'\0'.join((profile, path, oid))).hexdigest()
+    dest = cache / key if cache else None
+    if dest and dest.is_file():
+        try:
+            data = dest.read_bytes()
+            if hashlib.sha256(data[64:]).hexdigest().encode() == data[:64]:
+                return json.loads(data[64:])
+        except (ValueError, OSError):
+            pass
+    result = analyze(parser, os.fsdecode(path), git('cat-file', 'blob', oid))
+    if dest:
+        payload = json.dumps(result).encode()
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as stream:
+            stream.write(hashlib.sha256(payload).hexdigest().encode() + payload)
+        os.replace(stream.name, dest)
+    return result
 
 
-def measure(commit, extension, grammar, cache=None):
-    parser = Parser(Language(grammar.language()))
-    failures = []
-    functions = []
-    calls = []
-    count = 0
-    for entry in git('ls-tree', '-rz', commit).split(b'\0'):
-        if not entry or not entry.endswith(extension):
+def measure(language, sources, cache, identity, versions):
+    result = dict(functions=[], calls=[], first_error_per_file=[], boundaries=[],
+                  files=len(sources), sources={os.fsdecode(p): oid.decode() for p, oid in sources})
+    try:
+        ts = import_module('tree_sitter')
+        grammar = import_module('tree_sitter_' + language)
+        parser = ts.Parser(ts.Language(grammar.language()))
+        for package in ('tree-sitter', 'tree-sitter-' + language):
+            versions[package] = version(package)
+    except (ImportError, OSError, ValueError, AttributeError, TypeError) as error:
+        result.update(status='unavailable', error=type(error).__name__, parsed_without_errors=0)
+        return result
+    profile = json.dumps([identity, versions, language], sort_keys=True).encode()
+    for path, oid in sources:
+        row = cached_analysis(parser, path, oid, cache, profile)
+        base = len(result['functions'])
+        result['functions'].extend(row['functions'])
+        result['calls'].extend(dict(c, caller=c['caller'] + base) for c in row['calls'])
+        result['first_error_per_file'].extend(row['failures'])
+        result['boundaries'].extend(row['boundaries'])
+    by_name = defaultdict(list)
+    for i, f in enumerate(result['functions']):
+        by_name[f['name']].append(i)
+    for call in result['calls']:
+        matches = by_name.get(call['spelling'], [])
+        call.update(resolution='ambiguous' if len(matches) > 1 else
+                    'lexical_candidate' if matches else 'unresolved',
+                    candidate_count=len(matches), candidates=matches[:16])
+    errors = len(result['first_error_per_file'])
+    result.update(status='partial' if errors else 'syntax', parsed_without_errors=len(sources) - errors)
+    return result
+
+
+def build(sha, cache, evidence, profile, listings):
+    identity = generator()
+    tree = []
+    for entry in git('ls-tree', '-rz', sha).split(b'\0'):
+        if not entry:
             continue
         meta, path = entry.split(b'\t', 1)
         mode, kind, oid = meta.split()
-        if kind != b'blob' or not mode.startswith(b'100'):
-            continue
-        count += 1
-        base = len(functions)
-        start = len(calls)
-        if cache is not None:
-            dest = cache / cache_key(extension, path, oid)
-            if dest.is_file():
-                row = json.loads(dest.read_bytes())
-                functions.extend(row['functions'])
-                calls.extend(dict(c, caller=c['caller'] + base) for c in row['calls'])
-                failures.extend(row['failures'])
-                continue
-        root = parser.parse(git('cat-file', 'blob', oid)).root_node
-        package = re.search(rb'(?m)^package ([a-zA-Z0-9.]+)$', root.text)
-        stack = [(root, None)]
-        while stack:
-            node, owner = stack.pop()
-            if node.type == 'call_expression' and owner is not None and not node.has_error:
-                target = node.named_children[0] if node.named_children else None
-                if target and target.type == 'identifier':
-                    calls.append({'caller': owner, 'spelling': target.text.decode(),
-                                  'line': node.start_point.row + 1})
-            if node.type in ('function_item', 'function_declaration'):
-                owner = None
-                name = node.child_by_field_name('name')
-                if name and not node.has_error:
-                    owner = len(functions)
-                    functions.append({'name': name.text.decode(),
-                                      'partial_file': root.has_error,
-                                      'byte': node.start_byte, 'path': path.decode(errors='surrogateescape'),
-                                      'line': node.start_point.row + 1})
-                    if (package and node.type == 'function_declaration'
-                            and node.parent.parent and node.parent.parent.type == 'object_declaration'
-                            and re.search(rb'\bexternal\s+fun\b', node.text)):
-                        cls = node.parent.parent.child_by_field_name('name')
-                        if (cls and re.fullmatch(rb'[A-Za-z][A-Za-z0-9]*', cls.text)
-                                and re.fullmatch(rb'[A-Za-z][A-Za-z0-9]*', name.text)):
-                            functions[-1]['jni_name'] = 'Java_' + '_'.join((
-                                package[1].decode().replace('.', '_'), cls.text.decode(),
-                                name.text.decode()))
-            stack.extend((c, owner) for c in reversed(node.named_children))
-        if root.has_error:
-            node = root
-            while not (node.is_error or node.is_missing):
-                child = next((c for c in node.children if c.has_error or c.is_missing), None)
-                if child is None:
-                    break  # Smallest enclosing node with an error flag.
-                node = child
-            failures.append({'path': path.decode(errors='surrogateescape'),
-                             'line': node.start_point.row + 1, 'type': node.type})
-        if cache is not None:
-            save_row(dest, dict(functions=functions[base:],
-                                calls=[dict(c, caller=c['caller'] - base) for c in calls[start:]],
-                                failures=failures[-1:] if root.has_error else []))
-    by_name = {}
-    for index, function in enumerate(functions):
-        by_name.setdefault(function['name'], []).append(index)
-    for call in calls:
-        matches = by_name.get(call['spelling'], [])
-        call['resolution'] = ('ambiguous' if len(matches) > 1 else
-                              'lexical_candidate' if matches else 'unresolved')
-        call['candidate_count'] = len(matches)
-        call['candidates'] = matches[:16]
-    return {'calls': calls, 'functions': functions, 'files': count, 'parsed_without_errors': count - len(failures),
-            'first_error_per_file': failures}
+        if kind == b'blob' and mode.startswith(b'100'):
+            tree.append((path, oid))
+    graph = dict(schema=2, revision=sha, generator=identity, versions={},
+                 positions='1-based lines; 0-based UTF-16 columns and offsets; byte is UTF-8')
+    for language, suffix in LANGUAGES.items():
+        sources = [(path, oid) for path, oid in tree if path.endswith(suffix)]
+        graph[language] = measure(language, sources, cache, identity, graph['versions'])
+    if evidence:
+        listings = apply(graph, evidence, profile)
+    refine(graph, listings)
+    for language in LANGUAGES:
+        data = graph[language]
+        data['resolutions'] = dict(Counter(call['resolution'] for call in data['calls']))
+    if generator() != identity:
+        raise ValueError('generator changed during analysis')
+    return graph
 
 
-def main(argv=None):
-    import argparse
-    from deep_native_slice import neighborhood
+def changed(before, after):
+    files = {}
+    for language in LANGUAGES:
+        a, b = before[language]['sources'], after[language]['sources']
+        files[language] = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--symbol', help='revision-local ID, e.g. kotlin:10')
-    parser.add_argument('--revision', help='required full HEAD SHA for --symbol')
-    parser.add_argument('--hops', type=int, choices=range(4), default=1)
-    parser.add_argument('--javap', action='append', type=argparse.FileType('rb'),
-                        help='one external javap -p -s -c listing; provenance not verified')
-    parser.add_argument('--incremental', action='store_true',
-                        help='reuse trusted per-blob syntax rows in the local Git directory')
-    parser.add_argument('--verify', type=Path, help='compare full JSON with a fresh rebuild')
-    args = parser.parse_args(argv)
-    if args.verify and (args.incremental or args.symbol is not None):
-        parser.error('--verify requires a full uncached graph')
+    def links(g):
+        return {(g['kotlin']['functions'][link['kotlin']]['path'],
+                 g['rust']['functions'][link['rust']]['path'],
+                 g['rust']['functions'][link['rust']]['name']) for link in g['jni_candidates']}
+
+    old, new = links(before), links(after)
+    return dict(base=before['revision'], revision=after['revision'], changed_files=files,
+                added_jni=sorted(new - old), removed_jni=sorted(old - new),
+                generator=after['generator'], versions=after['versions'], candidate_only=True)
+
+
+def run(args):
     sha = git('rev-parse', 'HEAD').decode().strip()
     if args.symbol is not None and args.revision != sha:
-        parser.error('missing or stale revision')
+        raise ValueError('missing or stale revision')
+    if args.verify and args.incremental:
+        raise ValueError('--verify requires a full uncached graph')
+    if bool(args.profile) != bool(args.evidence):
+        raise ValueError('supply both --profile and --evidence')
+    if args.diff and (args.javap or args.evidence):
+        raise ValueError('diff only supports homogeneous source-only profiles')
     cache = None
     if args.incremental:
         cache = Path(os.fsdecode(git('rev-parse', '--absolute-git-dir').rstrip(b'\n'))) / 'deep-native-cache'
+        if cache.is_symlink():
+            raise ValueError('unsafe cache directory')
         cache.mkdir(mode=0o700, exist_ok=True)
-    rust = measure(sha, b'.rs', tree_sitter_rust, cache)
-    kotlin = measure(sha, b'.kt', tree_sitter_kotlin, cache)
-    exports = {}
-    for index, f in enumerate(rust['functions']):
-        exports.setdefault(f['name'], []).append(index)
-    links = [{'kotlin': i, 'rust': target, 'resolution': 'short_name_candidate'}
-             for i, f in enumerate(kotlin['functions'])
-             for target in exports.get(f.get('jni_name'), [])]
-    graph = {'schema': 1, 'revision': sha, 'versions': {name: version(name) for name in
-                     ('tree-sitter', 'tree-sitter-kotlin', 'tree-sitter-rust')},
-                      'rust': rust, 'kotlin': kotlin, 'jni_candidates': links}
-    if args.javap:
-        from deep_jni import refine
-        try:
-            refine(graph, (stream.read() for stream in args.javap))
-        except ValueError as error:
-            parser.error(str(error))
+    graph = build(sha, cache, args.evidence, args.profile, [p.read_bytes() for p in args.javap])
+    if args.diff:
+        if len(args.diff) != len(sha) or any(c not in '0123456789abcdef' for c in args.diff):
+            raise ValueError('expected full base SHA')
+        base = git('rev-parse', '--verify', args.diff + '^{commit}').decode().strip()
+        graph = changed(build(base, cache, None, None, []), graph)
     if args.symbol is not None:
-        try:
-            graph = neighborhood(graph, args.symbol, args.hops)
-            if args.javap:
-                graph['external_revision_verified'] = False
-        except ValueError as error:
-            parser.error(str(error))
-    graph['generator'] = {
-        name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-        for name in ('deep_native_baseline.py', 'deep_native_slice.py', 'deep_jni.py',
-                     'deep_jvm.py', 'deep_structure.py')}
+        graph = neighborhood(graph, args.symbol, args.hops, args.max_nodes,
+                             args.max_edges, args.max_bytes, args.direction)
     if git('rev-parse', 'HEAD').decode().strip() != sha:
-        parser.error('HEAD changed during analysis')
-    encoded = json.dumps(graph, indent=2)
+        raise ValueError('HEAD changed during analysis')
+    encoded = json.dumps(graph, separators=(',', ':')) if args.symbol else json.dumps(graph, indent=2)
     if args.verify:
         if args.verify.read_bytes() != (encoded + '\n').encode():
-            parser.error('native graph differs from fresh rebuild')
-        print(json.dumps({'status': 'matches_rebuild', 'revision': sha}))
-    else:
-        print(encoded)
+            raise ValueError('native graph differs from fresh rebuild')
+        return json.dumps({'status': 'matches_rebuild', 'revision': sha})
+    return encoded
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--symbol', help='revision-local ID, e.g. kotlin:10')
+    mode.add_argument('--verify', type=Path, help='compare full JSON with a fresh rebuild')
+    mode.add_argument('--diff', help='compare source blobs and static JNI candidates to base SHA')
+    parser.add_argument('--revision', help='required full HEAD SHA for --symbol')
+    parser.add_argument('--hops', type=int, choices=range(4), default=1)
+    parser.add_argument('--direction', choices=('in', 'out', 'both'), default='both')
+    parser.add_argument('--max-nodes', type=int, default=80)
+    parser.add_argument('--max-edges', type=int, default=160)
+    parser.add_argument('--max-bytes', type=int, default=65536)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--javap', type=Path, action='append', default=[],
+                        help='external javap -p -s -c listing (revision not verified)')
+    source.add_argument('--evidence', type=Path, help='trusted offline compiler manifest')
+    parser.add_argument('--profile', help='expected producer build profile')
+    parser.add_argument('--incremental', action='store_true',
+                        help='reuse trusted per-blob syntax rows in the local Git directory')
+    args = parser.parse_args(argv)
+    try:
+        print(run(args))
+    except (ValueError, OSError, TypeError, KeyError, IndexError, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == '__main__':

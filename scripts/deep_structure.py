@@ -65,7 +65,8 @@ finally:
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["native-deep"]:
-        for name in ("deep_native_baseline", "deep_native_slice", "deep_jni", "deep_jvm"):
+        for name in ("deep_native_baseline", "deep_native_slice", "deep_native_syntax",
+                     "deep_evidence", "deep_jni", "deep_jvm"):
             _finder.sources[name] = Path(__file__).resolve().with_name(name + ".py")
         sys.meta_path.insert(0, _finder)
         try:
