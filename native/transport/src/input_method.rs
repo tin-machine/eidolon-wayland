@@ -1,6 +1,6 @@
 //! One SSH exec channel to the paired Termux IME. Dropping its lease closes both streams.
 use russh::client;
-use std::{io::ErrorKind, path::PathBuf, time::Duration};
+use std::{io::ErrorKind, os::unix::net::UnixStream as Socket, path::PathBuf, time::Duration};
 use tokio::{
     net::UnixStream,
     sync::mpsc,
@@ -10,6 +10,14 @@ use tokio_util::sync::CancellationToken;
 
 const RELAY: &str =
     "exec \"$HOME/.local/share/eidolon-ime-native/d55a051/stage/bin/eidolon-ime-relay\"";
+
+const TERMINAL: &str =
+    "exec \"$HOME/.local/share/eidolon-ime-native/d55a051/stage/bin/eidolon-ime\" --terminal";
+
+enum Frontend {
+    Wayland(PathBuf),
+    Terminal(Socket),
+}
 
 #[derive(Clone)]
 pub struct Endpoint {
@@ -29,7 +37,7 @@ impl Drop for Lease {
     }
 }
 pub(crate) struct Request {
-    local: PathBuf,
+    frontend: Frontend,
     cancel: CancellationToken,
 }
 impl Drop for Request {
@@ -54,6 +62,19 @@ impl Endpoint {
     pub fn same_connection(&self, other: &Self) -> bool {
         self.requests.same_channel(&other.requests)
     }
+    /// The panel owns the other end. Closing it terminates this SSH exec channel.
+    pub fn terminal(&self) -> Option<Socket> {
+        if !self.ready() {
+            return None;
+        }
+        let (panel, remote) = Socket::pair().ok()?;
+        remote.set_nonblocking(true).ok()?;
+        self.requests.try_send(Request {
+            frontend: Frontend::Terminal(remote),
+            cancel: self.session.child_token(),
+        }).ok()?;
+        Some(panel)
+    }
     pub fn attach(&self, local: PathBuf) -> Result<Lease, &'static str> {
         if !self.ready() {
             return Err("NOT_READY");
@@ -61,7 +82,7 @@ impl Endpoint {
         let cancel = self.session.child_token();
         self.requests
             .try_send(Request {
-                local,
+                frontend: Frontend::Wayland(local),
                 cancel: cancel.clone(),
             })
             .map_err(|_| "NOT_READY")?;
@@ -80,8 +101,10 @@ pub(crate) async fn start<H: client::Handler>(client: &client::Handle<H>, reques
     tokio::spawn(async move {
         let run = async {
             let setup = async {
-                let local = loop {
-                    match UnixStream::connect(&request.local).await {
+                let (local, command) = match &request.frontend {
+                    Frontend::Terminal(socket) => (UnixStream::from_std(socket.try_clone().ok()?).ok()?, TERMINAL),
+                    Frontend::Wayland(path) => (loop {
+                    match UnixStream::connect(path).await {
                         Err(e)
                             if matches!(
                                 e.kind(),
@@ -92,13 +115,23 @@ pub(crate) async fn start<H: client::Handler>(client: &client::Handle<H>, reques
                         }
                         other => break other.ok()?,
                     }
+                    }, RELAY),
                 };
-                channel.exec(true, RELAY).await.ok()?;
+                channel.exec(true, command).await.ok()?;
                 Some((local, channel.into_stream()))
             };
             if let Ok(Some((mut local, mut remote))) = timeout(Duration::from_secs(4), setup).await
             {
-                let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                if matches!(request.frontend, Frontend::Terminal(_)) {
+                    let (mut lr, mut lw) = local.split();
+                    let (mut rr, mut rw) = tokio::io::split(remote);
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut lr, &mut rw) => (),
+                        _ = tokio::io::copy(&mut rr, &mut lw) => (),
+                    }
+                } else {
+                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                }
             }
         };
         tokio::select! { _ = request.cancel.cancelled() => (), _ = run => () }

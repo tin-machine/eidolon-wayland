@@ -65,6 +65,7 @@ for library in sys.argv[1:]:
     ctypes.CDLL(library)
 PY
 "$ime/verify-mozc" "$work"
+timeout 40 "$ime/verify-terminal" "$work"
 
 # The Termux Docker image runs an older Bionic without memfd_create. Use the
 # API 34 NDK link stub for Waypipe only. The runtime loader still uses Bionic.

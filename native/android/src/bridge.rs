@@ -639,6 +639,19 @@ pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeCata
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeTerminalImeSocket(
+    mut env: EnvUnowned<'_>,
+    _: JClass<'_>,
+    source: jlong,
+) -> jint {
+    use std::os::fd::IntoRawFd;
+    env.with_env(|_| -> jni::errors::Result<i32> {
+        Ok(global().guarded(source, |r| r.termux_ime_endpoint()).ok().flatten()
+            .and_then(|ep| ep.terminal()).map_or(-1, |socket| socket.into_raw_fd()))
+    }).resolve_with::<BridgePolicy, _>(|| -1)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeRouteTermuxIme(
     mut env: EnvUnowned<'_>,
     _: JClass<'_>,

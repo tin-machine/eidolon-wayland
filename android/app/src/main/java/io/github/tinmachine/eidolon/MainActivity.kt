@@ -579,7 +579,7 @@ class MainActivity : AppSystemActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         mouse.focusChanged()
-        if (!hasFocus && ownsScene() && !TerminalImeController.awaitingEditorFocus() && !terminalPanel.awaitingEditorFocus()) {
+        if (!hasFocus && ownsScene() && !TerminalImeController.awaitingEditorFocus()) {
             keyboard.resetShortcutState()
             TerminalImeController.externalLoss()
             NativeSessionHost.resetInput()

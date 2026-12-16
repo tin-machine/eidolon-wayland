@@ -1,0 +1,43 @@
+#!/data/data/com.termux/files/usr/bin/python
+"""Exercise the terminal frontend with the staged Mozc addon and a disposable profile."""
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+work = Path(sys.argv[1]).resolve()
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / "stage").symlink_to(work / "stage", target_is_directory=True)
+    with subprocess.Popen([work / "stage/bin/eidolon-ime", "--terminal", root],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as helper:
+        def response():
+            size, = struct.unpack(">I", helper.stdout.read(4))
+            assert 0 < size <= 65536
+            return json.loads(helper.stdout.read(size))
+
+        def send(key, kind=0, revision=0):
+            helper.stdin.write(struct.pack(">iii", kind, key, revision))
+            helper.stdin.flush()
+            return response()
+
+        assert response() == {"version": 1}
+        for key in "nihongo":
+            state = send(ord(key))
+            assert state["used"] and not state["commit"]
+        assert state["preedit"] == "にほんご"
+        state = send(32)
+        assert state["preedit"] == "日本語"
+        state = send(32)
+        choice = state["candidates"].index("日本語")
+        assert len(state["candidates"]) >= 2
+        state = send(choice, 1, state["revision"])
+        if not state["commit"]:
+            state = send(-1)
+        assert state["commit"] == "日本語" and not state["preedit"]
+        assert not send(-1)["used"]  # A second Enter belongs to the shell.
+        helper.stdin.close()
+        assert helper.wait(timeout=5) == 0
+print("terminal Mozc preedit, candidates, commit and shell Enter verified")

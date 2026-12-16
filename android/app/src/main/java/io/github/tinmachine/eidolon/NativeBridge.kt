@@ -53,6 +53,7 @@ object NativeBridge {
     @JvmStatic external fun nativePtyText(id: Long, text: String, paste: Int): Int
     @JvmStatic external fun nativePtyHistory(id: Long): String?
     @JvmStatic external fun nativePtyClose(id: Long)
+    @JvmStatic external fun nativeTerminalImeSocket(source: Long): Int
     @JvmStatic external fun nativeRouteTermuxIme(handle: Long, source: Long, session: Long, window: Long, token: Long, epoch: Long): Int
     @JvmStatic external fun nativeImeUi(handle: Long): String
     @JvmStatic external fun nativeClipboardUi(handle: Long, command: String): String

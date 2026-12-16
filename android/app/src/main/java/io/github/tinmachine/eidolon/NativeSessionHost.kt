@@ -641,6 +641,14 @@ object NativeSessionHost {
             ui.post { ready(id ?: 0L) }
         }
     }
+    internal fun openTerminalImeSocket(): Int {
+        if (!runtimeAdmission.open() || !registered(LauncherSource.TERMUX.profile)) return -1
+        val sources = listOfNotNull(handle.takeIf { selectedProfileId == LauncherSource.TERMUX.profile }, termuxRuntime()) +
+            additionalTermux.map { it.handle }
+        return sources.distinct().filter { it > 0 }.firstNotNullOfOrNull {
+            NativeBridge.nativeTerminalImeSocket(it).takeIf { fd -> fd >= 0 }
+        } ?: -1
+    }
     private var terminalKeyEpoch: Long? = null // guarded by inputIntents
     internal fun claimTerminalKeys(): Long = inputIntents.serial {
         resetInputLocked()

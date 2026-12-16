@@ -7,6 +7,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
@@ -82,7 +84,10 @@ internal class NativeTerminalPanel(
     private var historyRequest = 0L
     private var returnFocusToSession = 0L
     private var composing by mutableStateOf(false)
-    private var editor: ImeEditorView? = null
+    private var ime: TerminalMozc? = null
+    private var imeReady by mutableStateOf(false)
+    private var imeFrame by mutableStateOf(TerminalImeFrame())
+    private var imeError by mutableStateOf<String?>(null)
     private var modelHandler: Handler? = null
     private val queuedInputs = java.util.concurrent.atomic.AtomicInteger()
     private var resizePending = false
@@ -209,45 +214,20 @@ internal class NativeTerminalPanel(
                     Text("×", color = accent, style = MaterialTheme.typography.headlineMedium)
                 }
             }
+            imeError?.let { Text(it, color = Color.White, modifier = Modifier.background(Color.DarkGray)) }
             if (composing) {
-                AndroidView(
-                    factory = { ctx ->
-                        val id = session
-                        val epoch = inputEpoch
-                        val view =
-                            ImeEditorView(
-                                ctx,
-                                preImeKey = ::shortcut,
-                                japanese = true,
-                                onTransaction = { tx ->
-                                    val accepted =
-                                        acceptsIme(id, epoch) &&
-                                            (tx.commit?.let { submitText(id, it, false) } ?: true)
-                                    if (accepted) screen?.preedit = tx.preedit?.text.orEmpty()
-                                    accepted
-                                },
-                                onInvalidated = { _, _ ->
-                                    if (inputEpoch == epoch) screen?.preedit = ""
-                                },
-                                onKeyEvent = { e -> acceptsIme(id, epoch) && sendKey(id, e) },
-                                canEditGeneration = { acceptsIme(id, epoch) },
-                                onEditorAction = {
-                                    acceptsIme(id, epoch) && submitText(id, "\r", false)
-                                },
-                            )
-                        editor = view
-                        view.contentDescription = "専用端末の日本語入力"
-                        view.post {
-                            if (acceptsIme(id, epoch)) {
-                                view.requestFocus()
-                                view.context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)?.restartInput(view)
-                                view.performClick()
+                Column(Modifier.fillMaxWidth().background(Color(0xff20242a)).padding(horizontal = 8.dp)) {
+                    Text(if (!imeReady) "Mozc に接続中…" else imeFrame.preedit.ifEmpty { "日本語入力 · Mozc" },
+                        color = Color.White)
+                    if (imeFrame.candidates.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        val shown = imeFrame
+                        shown.candidates.forEachIndexed { index, word ->
+                            TextButton(onClick = { if (ownsInput() && ime?.select(index, shown.revision) == false) imeFailed() }) {
+                                Text(word, color = if (index == shown.cursor) Color.Yellow else Color.White)
                             }
                         }
-                        view
-                    },
-                    modifier = Modifier.fillMaxWidth().height(54.dp),
-                )
+                    }
+                }
             }
             if (historyMode) TerminalHistory(historyText, ::openHistory, ::pasteClipboard) {
                 if (active && focused() && entity?.id == owner.id && !ownsInput())
@@ -508,6 +488,7 @@ internal class NativeTerminalPanel(
     }
 
     fun releaseInput() {
+        TermuxImeWindows.terminalInput(false)
         returnFocusToSession = 0L
         endIme()
         inputEpoch = null
@@ -628,6 +609,9 @@ internal class NativeTerminalPanel(
                         return@post
                     }
                 }
+                val raw = active && focused() && !historyMode && ownsInput() && status == "接続済み"
+                if (!raw && composing) endIme()
+                TermuxImeWindows.terminalInput(raw)
                 ensureSession()
                 ui.postDelayed(
                     { if (session == id) poll(id, bg) },
@@ -638,6 +622,7 @@ internal class NativeTerminalPanel(
     }
 
     private fun openHistory() {
+        TermuxImeWindows.terminalInput(false)
         val id = session
         val bg = modelHandler ?: return
         endIme()
@@ -693,32 +678,45 @@ internal class NativeTerminalPanel(
     private fun endIme() {
         screen?.preedit = ""
         composing = false
-        val old = editor
-        editor = null
-        old?.closeEditor()
+        ime?.close()
+        ime = null
+        imeReady = false
+        imeFrame = TerminalImeFrame()
+    }
+
+    private fun imeFailed() {
+        endIme()
+        imeError = "Termux の Mozc に接続できないか、入力が中断されました。「日本語入力」で再接続できます。"
     }
 
     private fun toggleIme() {
         if (composing) {
             endIme()
-            requestRawFocus()
             return
         }
         if (status != "接続済み" || !focused() || !active) return
-        if (historyMode) leaveHistory()
+        if (historyMode) { historyMode = false; ++historyRequest; historyText = null }
+        returnFocusToSession = 0L
         inputEpoch = NativeSessionHost.claimTerminalKeys()
+        val epoch = inputEpoch
+        val id = session
+        fun current() = composing && epoch == inputEpoch && session == id && active && focused() && ownsInput()
         composing = true
+        imeError = null
+        TermuxImeWindows.terminalInput(true)
+        ime = TerminalMozc(
+            ready = { if (current()) imeReady = true },
+            result = { frame, commit, fallback, mods ->
+                if (current()) {
+                    imeFrame = frame
+                    screen?.preedit = frame.preedit
+                    if (commit.isNotEmpty() && !submitText(id, commit, false)) imeFailed()
+                    else if (fallback != null && !enqueueInput(id) { NativeBridge.nativePtyKey(id, fallback, mods) == 1 }) imeFailed()
+                }
+            },
+            failed = { if (current()) imeFailed() },
+        ).also { it.start() }
     }
-
-    private fun acceptsIme(id: Long, epoch: Long?) =
-        composing &&
-            session == id &&
-            id != 0L &&
-            active &&
-            focused() &&
-            epoch != null &&
-            inputEpoch == epoch &&
-            NativeSessionHost.ownsTerminalKeys(epoch)
 
     // Keep key dispatch and the Android InputConnection off the model mutex. The
     // Handler orders accepted input and poll/resize work on this PTY's single worker.
@@ -765,7 +763,6 @@ internal class NativeTerminalPanel(
             enqueueInput(id) { NativeBridge.nativePtyKey(id, code, mods) == 1 }
         }
 
-    fun awaitingEditorFocus() = composing && editor?.hasWindowFocus() != true
 
     private fun ownsInput() = inputEpoch?.let(NativeSessionHost::ownsTerminalKeys) == true
 
@@ -796,13 +793,18 @@ internal class NativeTerminalPanel(
             inputEpoch = null
             return false
         }
-        if (historyMode || session == 0L || status != "接続済み" || composing) return false
+        if (historyMode || session == 0L || status != "接続済み") return false
+        if (composing) return terminalKey(event) { code, mods ->
+            if (ime?.key(code, mods) != true) imeFailed()
+            true
+        }
         return sendKey(session, event)
     }
 
     fun setActive(value: Boolean) {
         active = value
         if (!value) {
+            TermuxImeWindows.terminalInput(false)
             heldShortcuts.clear()
             returnFocusToSession = 0L
             endIme()
@@ -825,6 +827,9 @@ internal class NativeTerminalPanel(
     }
 
     private fun endSession() {
+        endIme()
+        imeError = null
+        TermuxImeWindows.terminalInput(false)
         generation++
         heldShortcuts.clear()
         returnFocusToSession = 0L
