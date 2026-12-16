@@ -36,6 +36,7 @@ internal class NativeTerminalPanel(
     private val focused: () -> Boolean,
     private val pickFont: (Int, Boolean) -> Unit,
     private val scene: () -> com.meta.spatial.runtime.Scene?,
+    private val dispatchWorkspaceKey: (KeyEvent) -> Boolean,
 ) {
     private val ui = Handler(Looper.getMainLooper())
     private val prefs = context.getSharedPreferences("native-terminal", Context.MODE_PRIVATE)
@@ -131,8 +132,11 @@ internal class NativeTerminalPanel(
                     presentation?.window?.let { window ->
                         window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
                         panelKeys =
-                            PanelKeyboardBridge(view, window) { event ->
-                                if (!historyMode && entity?.id == panel.id) key(event)
+                            PanelKeyboardBridge(view, window, linuxKeys = true) { event ->
+                                if (entity?.id != panel.id || !active || !focused()) false
+                                else if (key(event)) true
+                                // Android can deliver to this Presentation after a Wayland window takes focus.
+                                else if (!ownsInput() && NativeSessionHost.keyboardFocused()) dispatchWorkspaceKey(event)
                                 else false
                             }
                     }
@@ -245,7 +249,10 @@ internal class NativeTerminalPanel(
                     modifier = Modifier.fillMaxWidth().height(54.dp),
                 )
             }
-            if (historyMode) TerminalHistory(historyText, ::openHistory, ::pasteClipboard)
+            if (historyMode) TerminalHistory(historyText, ::openHistory, ::pasteClipboard) {
+                if (active && focused() && entity?.id == owner.id && !ownsInput())
+                    inputEpoch = NativeSessionHost.claimTerminalKeys()
+            }
             else
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     AndroidView(
@@ -634,7 +641,7 @@ internal class NativeTerminalPanel(
         val id = session
         val bg = modelHandler ?: return
         endIme()
-        inputEpoch = null
+        if (!ownsInput()) inputEpoch = NativeSessionHost.claimTerminalKeys()
         historyMode = true
         val request = ++historyRequest
         bg.post {
@@ -760,6 +767,8 @@ internal class NativeTerminalPanel(
 
     fun awaitingEditorFocus() = composing && editor?.hasWindowFocus() != true
 
+    private fun ownsInput() = inputEpoch?.let(NativeSessionHost::ownsTerminalKeys) == true
+
     private fun shortcut(event: KeyEvent): Boolean {
         val press = event.deviceId to event.keyCode
         if (heldShortcuts[press] == event.downTime) {
@@ -767,7 +776,7 @@ internal class NativeTerminalPanel(
             return true
         }
         if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0 || event.isCanceled ||
-            historyMode || !active || !focused() || status != "接続済み" || inputEpoch?.let(NativeSessionHost::ownsTerminalKeys) != true) return false
+            historyMode || !active || !focused() || status != "接続済み" || !ownsInput()) return false
         val label = ShortcutChord.fromEvent(event)?.label ?: return false
         val action = bindings.entries.firstOrNull { it.value == label }?.key ?: return false
         if (composing && action != TerminalAction.IME) return false
@@ -783,11 +792,11 @@ internal class NativeTerminalPanel(
     fun key(event: KeyEvent): Boolean {
         if (shortcut(event)) return true
         val epoch = inputEpoch ?: return false
-        if (historyMode || !active || !focused() || !NativeSessionHost.ownsTerminalKeys(epoch)) {
+        if (!active || !focused() || !NativeSessionHost.ownsTerminalKeys(epoch)) {
             inputEpoch = null
             return false
         }
-        if (session == 0L || status != "接続済み" || composing) return false
+        if (historyMode || session == 0L || status != "接続済み" || composing) return false
         return sendKey(session, event)
     }
 
