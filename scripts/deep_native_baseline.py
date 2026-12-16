@@ -1,5 +1,9 @@
 """Measure parser coverage on committed Rust/Kotlin blobs without running builds."""
+import hashlib
 import json
+import os
+from pathlib import Path
+import tempfile
 import re
 import subprocess
 from importlib.metadata import version
@@ -13,7 +17,20 @@ def git(*args):
     return subprocess.check_output(['git', *args])
 
 
-def measure(commit, extension, grammar):
+def cache_key(extension, path, oid):
+    packages = ('tree-sitter', 'tree-sitter-rust', 'tree-sitter-kotlin')
+    profile = [version(name).encode() for name in packages]
+    return hashlib.sha256(b'\0'.join([Path(__file__).read_bytes(), *profile,
+                                       extension, path, oid])).hexdigest()
+
+
+def save_row(dest, row):
+    with tempfile.NamedTemporaryFile(dir=dest.parent, mode='w', delete=False) as stream:
+        json.dump(row, stream)
+    os.replace(stream.name, dest)
+
+
+def measure(commit, extension, grammar, cache=None):
     parser = Parser(Language(grammar.language()))
     failures = []
     functions = []
@@ -27,6 +44,16 @@ def measure(commit, extension, grammar):
         if kind != b'blob' or not mode.startswith(b'100'):
             continue
         count += 1
+        base = len(functions)
+        start = len(calls)
+        if cache is not None:
+            dest = cache / cache_key(extension, path, oid)
+            if dest.is_file():
+                row = json.loads(dest.read_bytes())
+                functions.extend(row['functions'])
+                calls.extend(dict(c, caller=c['caller'] + base) for c in row['calls'])
+                failures.extend(row['failures'])
+                continue
         root = parser.parse(git('cat-file', 'blob', oid)).root_node
         package = re.search(rb'(?m)^package ([a-zA-Z0-9.]+)$', root.text)
         stack = [(root, None)]
@@ -65,6 +92,10 @@ def measure(commit, extension, grammar):
                 node = child
             failures.append({'path': path.decode(errors='surrogateescape'),
                              'line': node.start_point.row + 1, 'type': node.type})
+        if cache is not None:
+            save_row(dest, dict(functions=functions[base:],
+                                calls=[dict(c, caller=c['caller'] - base) for c in calls[start:]],
+                                failures=failures[-1:] if root.has_error else []))
     by_name = {}
     for index, function in enumerate(functions):
         by_name.setdefault(function['name'], []).append(index)
@@ -88,12 +119,18 @@ if __name__ == '__main__':
     parser.add_argument('--hops', type=int, choices=range(4), default=1)
     parser.add_argument('--javap', action='append', type=argparse.FileType('rb'),
                         help='one external javap -p -s -c listing; provenance not verified')
+    parser.add_argument('--incremental', action='store_true',
+                        help='reuse trusted per-blob syntax rows in the local Git directory')
     args = parser.parse_args()
     sha = git('rev-parse', 'HEAD').decode().strip()
     if args.symbol is not None and args.revision != sha:
         parser.error('missing or stale revision')
-    rust = measure(sha, b'.rs', tree_sitter_rust)
-    kotlin = measure(sha, b'.kt', tree_sitter_kotlin)
+    cache = None
+    if args.incremental:
+        cache = Path(os.fsdecode(git('rev-parse', '--absolute-git-dir').rstrip(b'\n'))) / 'deep-native-cache'
+        cache.mkdir(mode=0o700, exist_ok=True)
+    rust = measure(sha, b'.rs', tree_sitter_rust, cache)
+    kotlin = measure(sha, b'.kt', tree_sitter_kotlin, cache)
     exports = {}
     for index, f in enumerate(rust['functions']):
         exports.setdefault(f['name'], []).append(index)
