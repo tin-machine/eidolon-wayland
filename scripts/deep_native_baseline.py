@@ -79,7 +79,17 @@ def measure(commit, extension, grammar):
 
 
 if __name__ == '__main__':
+    import argparse
+    from deep_native_slice import neighborhood
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--symbol', help='revision-local ID, e.g. kotlin:10')
+    parser.add_argument('--revision', help='required full HEAD SHA for --symbol')
+    parser.add_argument('--hops', type=int, choices=range(4), default=1)
+    args = parser.parse_args()
     sha = git('rev-parse', 'HEAD').decode().strip()
+    if args.symbol is not None and args.revision != sha:
+        parser.error('missing or stale revision')
     rust = measure(sha, b'.rs', tree_sitter_rust)
     kotlin = measure(sha, b'.kt', tree_sitter_kotlin)
     exports = {}
@@ -88,6 +98,12 @@ if __name__ == '__main__':
     links = [{'kotlin': i, 'rust': target, 'resolution': 'short_name_candidate'}
              for i, f in enumerate(kotlin['functions'])
              for target in exports.get(f.get('jni_name'), [])]
-    print(json.dumps({'schema': 1, 'revision': sha, 'versions': {name: version(name) for name in
+    graph = {'schema': 1, 'revision': sha, 'versions': {name: version(name) for name in
                      ('tree-sitter', 'tree-sitter-kotlin', 'tree-sitter-rust')},
-                      'rust': rust, 'kotlin': kotlin, 'jni_candidates': links}, indent=2))
+                      'rust': rust, 'kotlin': kotlin, 'jni_candidates': links}
+    if args.symbol is not None:
+        try:
+            graph = neighborhood(graph, args.symbol, args.hops)
+        except ValueError as error:
+            parser.error(str(error))
+    print(json.dumps(graph, indent=2))
