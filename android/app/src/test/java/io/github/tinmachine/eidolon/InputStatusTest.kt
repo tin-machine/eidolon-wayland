@@ -2,9 +2,24 @@ package io.github.tinmachine.eidolon
 
 import org.junit.Assert.*
 import org.junit.Test
+import org.json.JSONObject
 
 class InputStatusTest {
     private val ready=InputConditions(true,true,true,"Ready",false,1,true,true,"2")
+    @Test fun termuxWindowOnASecondConnectionShowsItsOwnFocusAndReadiness() {
+        val primary = JSONObject("""{"state":"Ready","activity_visible":true,"xr_state":"FOCUSED","transport":{"state":"Idle"},"app":null}""")
+        val termux = JSONObject(primary.toString()).put("app", JSONObject("""{"windows":[{"window":"1"}]}"""))
+        termux.getJSONObject("transport").put("state", "Ready").put("profile_id", "termux-local")
+        val device = InputConditions(keyboards = 1)
+        fun badge(runtime: JSONObject, targetReady: Boolean, focus: String?): WindowMode {
+            val c = device.forRuntime(runtime, targetReady, focus)
+            return WindowMode.from(c.targetReady, c.visible, c.editing, null, InputStatus.from(c).reason, c.focusedWindow != null)
+        }
+        assertEquals(WindowMode.PAUSED, badge(primary, false, null))
+        assertEquals(WindowMode.SELECT, badge(termux, true, null))
+        assertEquals(WindowMode.RAW, badge(termux, true, "1"))
+        assertEquals(WindowMode.PREPARING, badge(termux, false, null))
+    }
     @Test fun overlappingReasonsFollowReadinessBeforeModeAndDevice() {
         assertEquals("READY",InputStatus.from(ready).reason)
         assertEquals("BACKGROUND",InputStatus.from(ready.copy(xrFocused=false,editing=true,keyboards=0)).reason)

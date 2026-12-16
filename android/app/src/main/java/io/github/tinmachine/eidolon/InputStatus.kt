@@ -1,5 +1,7 @@
 package io.github.tinmachine.eidolon
 
+import org.json.JSONObject
+
 /** 状態表示は入力gateの観測値から作り、文字・キー列を保持しない。 */
 data class InputConditions(
     val visible: Boolean = false,
@@ -14,7 +16,19 @@ data class InputConditions(
     val panelEditing: Boolean = false,
     val imeProbe: Boolean = false,
     val linuxDesktop: Boolean = false,
-)
+) {
+    fun forRuntime(state: JSONObject, ready: Boolean, window: String?, startingTermux: Boolean = false): InputConditions {
+        val connection = state.getJSONObject("transport")
+        return copy(
+            visible = state.getBoolean("activity_visible"), xrFocused = state.getString("xr_state") == "FOCUSED",
+            runtimeReady = state.getString("state") == "Ready",
+            transport = if (startingTermux) "StartingTermux" else connection.getString("state"),
+            hasWindows = (state.optJSONObject("app")?.optJSONArray("windows")?.length() ?: 0) > 0,
+            targetReady = ready, focusedWindow = window,
+            linuxDesktop = connection.optString("profile_id") == LinuxConnectionProfile.ID,
+        )
+    }
+}
 
 data class InputStatus(val reason: String, val message: String, val action: Action = Action.NONE) {
     enum class Action { NONE, OPEN, FOCUS, FINISH_EDITING }

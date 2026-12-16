@@ -106,7 +106,7 @@ class WindowMenuController(private val parent:Entity,private val target:String,p
         if(c.phase==WindowSizeCapture.Phase.RETURNING) {
             val input=state.optJSONObject("app")?.optJSONObject("input")
             val focused=input!=null && input.optString("focus_window")==JSONObject(target).getString("window") && !input.isNull("focus_token") &&
-                NativeSessionHost.keyboardFocusMatches(JSONObject(target),input.getString("focus_token"))
+                NativeSessionHost.keyboardFocusMatches(JSONObject(target),input.getString("focus_token"),runtime)
             c.focusObserved(identity(ticket),now,state.getLong("input_resets"),focused)
         }
         when(c.phase) {
@@ -203,7 +203,7 @@ class WindowMenuController(private val parent:Entity,private val target:String,p
         if(geometry!=null && c.phase==WindowRecenterCapture.Phase.RETURNING) {
             val input=state.optJSONObject("app")?.optJSONObject("input")
             val focused=input!=null && input.optString("focus_window")==key.getString("window") && !input.isNull("focus_token") &&
-                NativeSessionHost.keyboardFocusMatches(key,input.getString("focus_token"))
+                NativeSessionHost.keyboardFocusMatches(key,input.getString("focus_token"),runtime)
             c.focusObserved(identity(ticket),now,state.getLong("input_resets"),focused && applied,geometry)
         }
         if(c.phase in setOf(WindowRecenterCapture.Phase.COMPLETE,WindowRecenterCapture.Phase.CANCELLED)) end()

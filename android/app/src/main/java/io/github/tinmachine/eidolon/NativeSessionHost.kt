@@ -641,9 +641,10 @@ object NativeSessionHost {
             ui.post { ready(id ?: 0L) }
         }
     }
+    private var terminalKeyEpoch: Long? = null // guarded by inputIntents
     internal fun claimTerminalKeys(): Long = inputIntents.serial {
         resetInputLocked()
-        inputIntents.get()
+        inputIntents.get().also { terminalKeyEpoch = it }
     }
     internal fun ownsTerminalKeys(epoch: Long): Boolean = inputIntents.serial {
         epoch == inputIntents.get() && activityVisible.get() && xrState.get() == "FOCUSED" &&
@@ -3015,9 +3016,19 @@ object NativeSessionHost {
     fun requestSnapshot() { worker.execute { safely { publish() } } }
     fun currentHandle(): Long = handle
     fun keyboardFocused(): Boolean = keyboardFocus != null
-    fun keyboardFocusMatches(target: JSONObject, token: String): Boolean {
+    fun keyboardFocusMatches(target: JSONObject, token: String, runtime: Long = handle): Boolean {
         val focus=keyboardFocus ?: return false
-        return focus.runtime==handle && focus.token==token && targetIdentity(JSONObject(focus.target))==targetIdentity(target)
+        return focus.runtime==runtime && focus.token==token && targetIdentity(JSONObject(focus.target))==targetIdentity(target)
+    }
+    private fun inputConditions(state: JSONObject, targetReady: Boolean, window: String?, startingTermux: Boolean = false) =
+        InputConditions(editing = editing.get(), keyboards = keyboardCount.get(), panelEditing = panelTextInputs.isNotEmpty(),
+            imeProbe = BuildHooks.imeProbeActive()).forRuntime(state, targetReady, window, startingTermux)
+
+    internal fun windowInputReason(runtime: Long, state: JSONObject, target: JSONObject, ready: Boolean, focused: Boolean): String {
+        val ime = imeConnection
+        if (ime != null && ime.runtime == runtime && ime.target == strictImeSdkTarget(target))
+            imeInputMessage?.let { return it.reason }
+        return InputStatus.from(inputConditions(state, ready, target.getString("window").takeIf { focused })).reason
     }
     fun publishCheck(value: JSONObject) { val copy = value.toString(); worker.execute { safely { store?.publishCheck(JSONObject(copy)) } } }
     fun publishAdapter(value: JSONObject) { val copy = value.toString(); adapterSnapshot.set(copy); worker.execute { safely { store?.publishAdapter(JSONObject(copy)) } } }
@@ -4838,12 +4849,19 @@ object NativeSessionHost {
                 it.getJSONObject("target").getString("window") == focusedWindow &&
                 it.getJSONObject("target").optString("session") == runtime.optJSONObject("app")?.optString("session")
         }
-        keyboardFocus = if (!debugSdkLease.blocksProduct() && !editing.get() && runtime.getString("state") == "Ready" && runtime.getBoolean("activity_visible") &&
-            runtime.getString("xr_state") == "FOCUSED" && focused != null && !movementBlocksKeyboard(focused.getJSONObject("target").toString()) && windowGroupInputAllowed(handle,focused.getJSONObject("target")))
-            KeyboardFocus(handle, runtime.getLong("input_resets"), focused.getJSONObject("target").toString(), runtime.getJSONObject("app").getJSONObject("input").getString("focus_token")) else null
-        inputIntents.serial {
-            if (keyboardOwnerRuntime in otherWorkspaceRuntimes()) keyboardFocus = companionKeyboardFocus()
-            else if (!ownsWorkspaceRuntime(keyboardOwnerRuntime)) keyboardOwnerRuntime = 0L
+        val activeFocus = inputIntents.serial {
+            if (!ownsWorkspaceRuntime(keyboardOwnerRuntime)) keyboardOwnerRuntime = 0L
+            keyboardFocus = when {
+                terminalKeyEpoch == inputIntents.get() -> null
+                keyboardOwnerRuntime != 0L && keyboardOwnerRuntime != handle -> companionKeyboardFocus()
+                focused != null && !debugSdkLease.blocksProduct() && !editing.get() && runtime.getString("state") == "Ready" &&
+                    runtime.getBoolean("activity_visible") && runtime.getString("xr_state") == "FOCUSED" &&
+                    !movementBlocksKeyboard(focused.getJSONObject("target").toString()) && windowGroupInputAllowed(handle, focused.getJSONObject("target")) ->
+                    KeyboardFocus(handle, runtime.getLong("input_resets"), focused.getJSONObject("target").toString(),
+                        runtime.getJSONObject("app").getJSONObject("input").getString("focus_token"))
+                else -> null
+            }
+            keyboardFocus
         }
         val eligibleIme = imeReady() && keyboardFocus?.let { focus ->
             val state = if (focus.runtime == handle) runtime else secondarySnapshot(focus.runtime)
@@ -4853,12 +4871,16 @@ object NativeSessionHost {
         syncTermuxImeRoute(runtime, eligibleIme)
         if (publishDiagnostics) sampleHudTiming(runtime)
         pumpIme(runtime)
-        val keyboardLabel = if (keyboardFocus == null) "操作パネルへ入力" else if(selectedProfileId==LinuxConnectionProfile.ID) "Linuxアプリへ入力" else "ターミナルへ入力"
-        val inputConditions=InputConditions(runtime.getBoolean("activity_visible"),runtime.getString("xr_state")=="FOCUSED",
-            runtime.getString("state")=="Ready",if(terminalOpen?.startupWaiting==true) "StartingTermux" else runtime.getJSONObject("transport").getString("state"),editing.get(),keyboardCount.get(),
-            (runtime.optJSONObject("app")?.optJSONArray("windows")?.length() ?: 0)>0,inputTargets.isNotEmpty(),
-            focusedWindow.takeIf {keyboardFocus!=null},panelEditing=panelTextInputs.isNotEmpty(),imeProbe=BuildHooks.imeProbeActive(),
-            linuxDesktop=selectedProfileId==LinuxConnectionProfile.ID)
+        val secondary = activeFocus?.takeIf { it.runtime != handle }?.let { secondarySnapshot(it.runtime) }
+        val activeWindow = activeFocus?.let { JSONObject(it.target).getString("window") }
+        val inputConditions = inputConditions(secondary ?: runtime,
+            if (secondary != null) true else inputTargets.isNotEmpty(), activeWindow,
+            startingTermux = secondary == null && terminalOpen?.startupWaiting == true)
+        val keyboardLabel = when {
+            activeFocus == null -> "操作パネルへ入力"
+            inputConditions.linuxDesktop -> "Linuxアプリへ入力"
+            else -> "ターミナルへ入力"
+        }
         val status=if(debugSdkLease.blocksProduct()) InputStatus("FIXED_LINUX_PROBE","Linux描画の固定検査中 · 通常操作と文字入力を停止")
         else if(inputConditions.visible && inputConditions.xrFocused) {
             val move=windowOperation.get()
@@ -4877,7 +4899,8 @@ object NativeSessionHost {
         } else InputStatus.from(inputConditions)
         if (publishDiagnostics) store?.updateInterface(JSONObject().put("input_reason",status.reason).put("input_action",status.action.name)
             .put("editing",editing.get()).put("keyboard_count",keyboardCount.get() ?: JSONObject.NULL)
-            .put("focus_window",focusedWindow ?: JSONObject.NULL).put("device",latestMetrics.get().json())
+            .put("focus_window",activeWindow ?: JSONObject.NULL).put("focus_runtime",activeFocus?.runtime ?: JSONObject.NULL)
+            .put("device",latestMetrics.get().json())
             .put("keyboard_ingress",KeyboardIngress.json())
             .put("dropped_pointer_moves",droppedPointerMoves.get())
             .put("companion_linux",companionLinux.diagnostics())
