@@ -9,9 +9,10 @@ internal data class TerminalConnectionStatus(
     companion object {
         val Opening = TerminalConnectionStatus("接続中")
         val Ready = TerminalConnectionStatus("接続済み")
-        val OpenTimeout = TerminalConnectionStatus("接続できません", "Termux の端末接続を準備できませんでした（時間切れ）", reconnect = true)
+        val OpenTimeout = openTimeout("Termux")
+        fun openTimeout(host: String) = TerminalConnectionStatus("接続できません", "${host} の端末接続を準備できませんでした（時間切れ）", reconnect = true)
 
-        fun fromWire(code: String): TerminalConnectionStatus {
+        fun fromWire(code: String, host: String = "Termux"): TerminalConnectionStatus {
             if (code == "ready") return Ready
             if (code == "opening") return Opening
             if (code.startsWith("exit ")) {
@@ -25,7 +26,7 @@ internal data class TerminalConnectionStatus(
                 "setup_timeout" -> "端末またはシェルの開始応答が時間切れになりました"
                 "pty_rejected" -> "接続先が仮想端末の割り当てを拒否しました"
                 "shell_rejected" -> "接続先がシェルの起動を拒否しました"
-                "disconnected" -> "Termux との SSH セッションが終了しました"
+                "disconnected" -> "${host} との SSH セッションが終了しました"
                 "missing_exit_status" -> "シェルの終了コードを受け取る前に SSH チャネルが閉じました"
                 "exit_signal" -> "シェルがシグナルで終了しました"
                 "channel_failure" -> "SSH チャネルからエラー応答を受け取りました"

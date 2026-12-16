@@ -1002,7 +1002,7 @@ impl Controller {
         self.signals.notify.notify_one();
         Status::Accepted
     }
-    pub fn termux_pty_endpoint(&self) -> Option<crate::pty::Endpoint> {
+    pub fn pty_endpoint(&self, linux: bool) -> Option<crate::pty::Endpoint> {
         let s = self
             .signals
             .shared
@@ -1010,7 +1010,10 @@ impl Controller {
             .unwrap_or_else(|e| e.into_inner());
         s.pty_endpoint
             .as_ref()
-            .filter(|_| s.report.authenticated_termux)
+            .filter(|_| {
+                s.report.authenticated_termux != linux
+                    && !matches!(s.report.state, State::CleanupPending | State::Disconnecting)
+            })
             .cloned()
     }
     pub fn termux_ime_endpoint(&self) -> Option<crate::input_method::Endpoint> {
@@ -2462,6 +2465,7 @@ async fn connection(
         signals.update(|s| s.report.authenticated_termux = true);
     }
     reconcile(signals, &client, connect, journal, &binding, uid).await?;
+    let (pty_endpoint, mut pty_requests) = crate::pty::Endpoint::channel(&connect.cancel);
     if let Some(DesktopConfig::Systemd {
         profile,
         binding,
@@ -2491,35 +2495,45 @@ async fn connection(
             s.catalog.ubuntu_systemd_installed = owner.catalog().map(<[_]>::to_vec);
             s.systemd_requests = Some(sender);
             s.systemd_ticks = Some(tick_sender);
+            s.pty_endpoint = Some(pty_endpoint);
         });
-        return linux_desktop::systemd::serve(owner, requests, ticks, &connect.cancel, |report| {
-            use linux_desktop::systemd::Phase;
-            signals.update(|s| {
-                if report.phase == Phase::Starting {
-                    s.report.systemd_last_stop = None;
-                } else if report.phase == Phase::Stopping && s.report.systemd_last_stop.is_none() {
-                    s.report.systemd_last_stop = report.reason;
-                }
-                s.report.systemd_chrome = Some(report.clone());
-                s.report.state = match report.phase {
-                    Phase::Available | Phase::Starting | Phase::Forwarded | Phase::Running => {
-                        State::DesktopReady
+        let desktop =
+            linux_desktop::systemd::serve(owner, requests, ticks, &connect.cancel, |report| {
+                use linux_desktop::systemd::Phase;
+                signals.update(|s| {
+                    if report.phase == Phase::Starting {
+                        s.report.systemd_last_stop = None;
+                    } else if report.phase == Phase::Stopping
+                        && s.report.systemd_last_stop.is_none()
+                    {
+                        s.report.systemd_last_stop = report.reason;
                     }
-                    Phase::Stopping | Phase::Complete => State::Disconnecting,
-                    Phase::CleanupPending => State::CleanupPending,
-                };
+                    s.report.systemd_chrome = Some(report.clone());
+                    s.report.state = match report.phase {
+                        Phase::Available | Phase::Starting | Phase::Forwarded | Phase::Running => {
+                            State::DesktopReady
+                        }
+                        Phase::Stopping | Phase::Complete => State::Disconnecting,
+                        Phase::CleanupPending => State::CleanupPending,
+                    };
+                });
             });
-        })
-        .await;
+        return tokio::select! {
+            outcome = desktop => outcome,
+            () = crate::pty::serve(&client, &mut pty_requests) => unreachable!(),
+        };
     }
 
     let (ime_endpoint, mut ime_requests) = crate::input_method::Endpoint::channel(&connect.cancel);
-    let (pty_endpoint, mut pty_requests) = crate::pty::Endpoint::channel(&connect.cancel);
     let ime_enabled = connect.profile.helper_supported;
+    let pty_enabled =
+        ime_enabled || matches!(connect.profile.desktop, Some(DesktopConfig::V3 { .. }));
+    if pty_enabled {
+        signals.update(|s| s.pty_endpoint = Some(pty_endpoint));
+    }
     if ime_enabled {
         signals.update(|s| {
             s.ime_endpoint = Some(ime_endpoint.clone());
-            s.pty_endpoint = Some(pty_endpoint);
         });
     }
     loop {
@@ -2665,6 +2679,7 @@ async fn connection(
                     let mut outcome = tokio::select! {
                         result = serve => result,
                         _ = refresh_menu => unreachable!(),
+                        () = crate::pty::serve(&client, &mut pty_requests) => unreachable!(),
                     };
                     let mut no_local_allocation = admission.seal_without_local_allocation();
                     if let Some(handoff) = outcome.handoff.as_mut() {
@@ -3053,11 +3068,7 @@ async fn connection(
                         crate::input_method::start(&client, request).await;
                     }
                 };
-                let pty = async {
-                    while let Some(request) = pty_requests.recv().await {
-                        crate::pty::start(&client, request).await;
-                    }
-                };
+                let pty = crate::pty::serve(&client, &mut pty_requests);
                 tokio::select! { value = forward_app => value, _ = refresh => unreachable!(),
                 _ = ime, if ime_enabled => unreachable!(), _ = pty, if ime_enabled => unreachable!() }
             };
@@ -3108,7 +3119,7 @@ async fn connection(
         } else {
             tokio::select! { biased;
                 _=connect.cancel.cancelled()=>return Err("CANCELLED"),
-                request = pty_requests.recv(), if ime_enabled => {
+                request = pty_requests.recv(), if pty_enabled => {
                     if let Some(request) = request { crate::pty::start(&client, request).await; }
                 }
                 request = ime_requests.recv(), if ime_enabled => {

@@ -46,7 +46,8 @@ object NativeBridge {
     /** 本文を含むUI専用。DiagnosticsStore・logへ渡さない。 */
     @JvmStatic external fun nativeTerminalSetFont(slot: Int, path: String): Int
     @JvmStatic external fun nativeTerminalGlyph(slot: Int, code: Int, size: Int): ByteArray?
-    @JvmStatic external fun nativePtyOpen(source: Long, cols: Int, rows: Int, width: Int, height: Int): Long
+    @JvmStatic external fun nativePtyOpen(source: Long, linux: Boolean, cols: Int, rows: Int, width: Int, height: Int): Long
+    @JvmStatic external fun nativePtyImage(id: Long, index: Int): ByteArray?
     @JvmStatic external fun nativePtyPoll(id: Long): String?
     @JvmStatic external fun nativePtyResize(id: Long, cols: Int, rows: Int, width: Int, height: Int): Int
     @JvmStatic external fun nativePtyKey(id: Long, code: Int, mods: Int): Int

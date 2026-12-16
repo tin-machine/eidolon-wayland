@@ -54,7 +54,13 @@ fn rgb(color: SrgbaTuple) -> u32 {
     let (r, g, b, _) = color.as_rgba_u8();
     u32::from_be_bytes([0, r, g, b])
 }
-fn frame_json(model: &Terminal, status: &str) -> String {
+fn frame_json(
+    model: &Terminal,
+    status: &str,
+    images: &mut Vec<Arc<wezterm_term::image::ImageData>>,
+) -> String {
+    images.clear();
+    let mut tiles = Vec::new();
     let screen = model.screen();
     let range = screen.phys_range(&(0..screen.physical_rows as i64));
     let palette = model.palette();
@@ -68,6 +74,30 @@ fn frame_json(model: &Terminal, status: &str) -> String {
         for (y, line) in lines.iter().enumerate() {
             for cell in line.visible_cells() {
                 let a = cell.attrs();
+                if let Some(attached) = a.images() {
+                    for tile in attached {
+                        let image = tile.image_data();
+                        let index = images
+                            .iter()
+                            .position(|i| Arc::ptr_eq(i, image))
+                            .unwrap_or_else(|| {
+                                images.push(image.clone());
+                                images.len() - 1
+                            });
+                        let tl = tile.top_left();
+                        let br = tile.bottom_right();
+                        tiles.push((
+                            index,
+                            cell.cell_index(),
+                            y,
+                            *tl.x,
+                            *tl.y,
+                            *br.x,
+                            *br.y,
+                            tile.padding(),
+                        ));
+                    }
+                }
                 let fg = rgb(palette.resolve_fg(a.foreground()));
                 let bg = rgb(palette.resolve_bg(a.background()));
                 let (foreground, background) = if a.reverse() ^ model.get_reverse_video() {
@@ -103,13 +133,28 @@ fn frame_json(model: &Terminal, status: &str) -> String {
             }
         }
     });
-    out.extend_from_slice(b"]}");
+    out.extend_from_slice(b"],\"tiles\":");
+    serde_json::to_writer(&mut out, &tiles).expect("writing into memory");
+    out.extend_from_slice(b",\"images\":");
+    let keys: Vec<_> = images
+        .iter()
+        .map(|image| {
+            let data = image.data();
+            let wezterm_term::image::ImageDataType::Rgba8 { width, height, .. } = &*data else {
+                return String::new();
+            };
+            let hash: String = image.hash().iter().map(|b| format!("{b:02x}")).collect();
+            format!("{width}x{height}:{hash}")
+        })
+        .collect();
+    serde_json::to_writer(&mut out, &keys).expect("writing into memory");
+    out.push(b'}');
     String::from_utf8(out).expect("JSON is UTF-8")
 }
 
 #[cfg(test)]
 fn content(model: &Terminal) -> serde_json::Value {
-    serde_json::from_str(&frame_json(model, "ready")).unwrap()
+    serde_json::from_str(&frame_json(model, "ready", &mut Vec::new())).unwrap()
 }
 
 // The history viewer takes one immutable text snapshot on demand. Keep the newest
@@ -155,6 +200,7 @@ fn history_text(model: &Terminal) -> String {
 struct Session {
     pty: Option<Pty>,
     model: Terminal,
+    images: Vec<Arc<wezterm_term::image::ImageData>>,
     send: Outbox,
     status: String,
     dirty: bool,
@@ -172,6 +218,7 @@ impl Session {
         Self {
             pty: Some(pty),
             model,
+            images: Vec::new(),
             send,
             status: "opening".into(),
             dirty: true,
@@ -229,7 +276,7 @@ impl Session {
         if !std::mem::take(&mut self.dirty) {
             return None;
         }
-        Some(frame_json(&self.model, &self.status))
+        Some(frame_json(&self.model, &self.status, &mut self.images))
     }
     fn resize(&mut self, size: Size) -> bool {
         if !self.pty.as_ref().is_some_and(|p| p.resize(size)) {
@@ -344,6 +391,26 @@ pub(super) fn history(id: i64) -> Option<String> {
 pub(super) fn input_text(id: i64, text: &str, paste: bool) -> bool {
     with(id, |s| s.input_text(text, paste))
 }
+pub(super) fn image_pixels(id: i64, index: i32) -> Option<Vec<u8>> {
+    with(id, |session| {
+        let image = session.images.get(usize::try_from(index).ok()?)?;
+        let data = image.data();
+        let wezterm_term::image::ImageDataType::Rgba8 {
+            data,
+            width,
+            height,
+            ..
+        } = &*data
+        else {
+            return None;
+        };
+        let mut result = Vec::with_capacity(data.len() + 8);
+        result.extend_from_slice(&width.to_le_bytes());
+        result.extend_from_slice(&height.to_le_bytes());
+        result.extend_from_slice(data);
+        Some(result)
+    })
+}
 pub(super) fn resize(id: i64, size: Size) -> bool {
     with(id, |s| s.resize(size))
 }
@@ -401,19 +468,25 @@ mod tests {
     }
 
     #[test]
-    fn profile_consumes_fragmented_image_strings_and_advertises_text_capabilities() {
+    fn fragmented_sixel_attaches_pixels_while_osc_and_apc_remain_disabled() {
         let send = Outbox::default();
         let mut term = Terminal::new(
-            TerminalSize::default(),
+            TerminalSize {
+                cols: 20,
+                rows: 8,
+                pixel_width: 200,
+                pixel_height: 128,
+                dpi: 96,
+            },
             Arc::new(Config),
             "test",
             "1",
             Box::new(send.clone()),
         );
         for piece in [
-            b"\x1bPq#1".as_slice(),
+            b"\x1bPq#1;2;100;0;0#1".as_slice(),
             b"~\x1b",
-            b"\\A\x1b]1337;File=:",
+            b"\\\r\nA\x1b]1337;File=:",
             b"QQ==\x07B\x1b_G",
             b"unused\x1b\\C\x1b[c",
         ] {
@@ -427,6 +500,26 @@ mod tests {
             .map(|c| c[3].as_str().unwrap())
             .collect();
         assert_eq!(chars, "ABC");
-        assert_eq!(&send.0.lock().unwrap().bytes, b"\x1b[?65;6;18;22c");
+        assert_eq!(frame["tiles"].as_array().unwrap().len(), 1);
+        let mut images = Vec::new();
+        frame_json(&term, "ready", &mut images);
+        assert_eq!(images.len(), 1);
+        {
+            let image = images[0].data();
+            let wezterm_term::image::ImageDataType::Rgba8 {
+                width,
+                height,
+                data,
+                ..
+            } = &*image
+            else {
+                panic!("expected RGBA")
+            };
+            assert_eq!((*width, *height), (1, 6));
+            assert_eq!(data.as_slice(), [255, 0, 0, 255].repeat(6));
+        }
+        assert_eq!(&send.0.lock().unwrap().bytes, b"\x1b[?65;4;6;18;22c");
+        term.advance_bytes(b"\x1b[2J\x1b[H\x1bPq!999999999~\x1b\\");
+        assert!(content(&term)["tiles"].as_array().unwrap().is_empty());
     }
 }

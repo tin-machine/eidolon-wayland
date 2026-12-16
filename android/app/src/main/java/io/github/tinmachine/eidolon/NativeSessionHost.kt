@@ -632,11 +632,17 @@ object NativeSessionHost {
         ui.post { launcherPlacementMessage.value = message }
         return null
     }
-    internal fun openPty(grid: TerminalGrid, ready: (Long) -> Unit) {
+    internal fun openPty(source: LauncherSource, grid: TerminalGrid, ready: (Long) -> Unit) {
         productWorker.execute {
-            val sourceHandles = listOf(handle, termuxRuntime()) + additionalTermux.map { it.handle }
+            val sourceHandles = when {
+                !registered(source.profile) -> emptyList()
+                source == LauncherSource.TERMUX -> listOfNotNull(handle.takeIf { selectedProfileId == source.profile }, termuxRuntime()) + additionalTermux.map { it.handle }
+                source == LauncherSource.UBUNTU -> listOfNotNull(handle.takeIf { selectedProfileId == source.profile }) + linuxSessions.filter { it.connection == null }.map { it.handle }
+                source.linux -> linuxSessions.filter { it.connection?.id == source.profile }.map { it.handle }
+                else -> emptyList()
+            }
             val id = if (runtimeAdmission.open()) sourceHandles.distinct().filter { it > 0 }.firstNotNullOfOrNull {
-                NativeBridge.nativePtyOpen(it, grid.cols, grid.rows, grid.width, grid.height).takeIf { shell -> shell > 0 }
+                NativeBridge.nativePtyOpen(it, source.linux, grid.cols, grid.rows, grid.width, grid.height).takeIf { shell -> shell > 0 }
             } else null
             ui.post { ready(id ?: 0L) }
         }

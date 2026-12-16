@@ -4222,8 +4222,8 @@ impl Runtime {
         Ok(())
     }
     /// この返り値はUI接続専用。通常snapshot・診断・disk保存の経路から隔離する。
-    pub fn termux_pty_endpoint(&self) -> Option<eidolon_transport::pty::Endpoint> {
-        self.transport.termux_pty_endpoint()
+    pub fn pty_endpoint(&self, linux: bool) -> Option<eidolon_transport::pty::Endpoint> {
+        self.transport.pty_endpoint(linux)
     }
     pub fn termux_ime_endpoint(&self) -> Option<eidolon_transport::input_method::Endpoint> {
         self.transport.termux_ime_endpoint()

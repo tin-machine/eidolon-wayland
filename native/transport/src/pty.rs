@@ -1,4 +1,4 @@
-//! Interactive PTY on the already authenticated Termux connection.
+//! Interactive PTY on the already authenticated SSH connection.
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -171,6 +171,16 @@ async fn acknowledged(
             _ => return Err(Failure::ChannelFailure),
         }
     }
+}
+
+pub(crate) async fn serve<H: client::Handler>(
+    client: &client::Handle<H>,
+    requests: &mut mpsc::Receiver<Request>,
+) {
+    while let Some(request) = requests.recv().await {
+        start(client, request).await;
+    }
+    std::future::pending().await
 }
 
 pub(crate) async fn start<H: client::Handler>(client: &client::Handle<H>, request: Request) {

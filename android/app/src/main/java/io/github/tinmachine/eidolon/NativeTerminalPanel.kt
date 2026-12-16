@@ -192,7 +192,7 @@ internal class NativeTerminalPanel(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "Termux · ${status.label}",
+                    "${terminalHostName} · ${status.label}",
                     Modifier.weight(1f).padding(start = 8.dp),
                     color = Color.White,
                 )
@@ -317,6 +317,9 @@ internal class NativeTerminalPanel(
     fun Settings(spatial: SpatialInputBindings) {
         Column(Modifier.fillMaxWidth().padding(8.dp)) {
             Text("専用ターミナル", style = MaterialTheme.typography.titleMedium, color = Color.White)
+            NativeSessionHost.launcherConnectionsUi.value.filter { it.source.linux }.forEach { connection ->
+                TextButton(onClick = { show(connection.source) }) { Text("端末を開く · " + connection.name) }
+            }
             TerminalShortcutSettings(bindings, spatial) { next ->
                 val editor = prefs.edit()
                 next.forEach { (action, value) -> editor.putString("shortcut.${action.name}", value) }
@@ -485,7 +488,15 @@ internal class NativeTerminalPanel(
 
     private var pendingShow = false
 
-    fun show() {
+    private var source = LauncherSource.TERMUX
+    private val terminalHostName get() = if (source == LauncherSource.TERMUX) "Termux" else NativeSessionHost.connectionName(source)
+
+    fun show(target: LauncherSource = LauncherSource.TERMUX) {
+        if (entity != null && source.profile != target.profile) {
+            notice("接続先を変更するには現在の専用端末を閉じてください")
+            return
+        }
+        source = target
         if (!focused()) {
             pendingShow = true
             return
@@ -506,7 +517,7 @@ internal class NativeTerminalPanel(
         }
         expires = SystemClock.elapsedRealtime() + 25000
         entity = Entity.create(listOf(Panel(R.id.native_terminal_panel), Transform(pose)))
-        NativeSessionHost.refreshShelfHost(LauncherSource.TERMUX)
+        NativeSessionHost.refreshShelfHost(source)
     }
 
     fun releaseInput() {
@@ -548,7 +559,7 @@ internal class NativeTerminalPanel(
         endSession()
         expires = SystemClock.elapsedRealtime() + 25000
         status = TerminalConnectionStatus.Opening
-        NativeSessionHost.refreshShelfHost(LauncherSource.TERMUX)
+        NativeSessionHost.refreshShelfHost(source)
         ensureSession()
     }
 
@@ -577,12 +588,12 @@ internal class NativeTerminalPanel(
             return
         }
         if (openPending || SystemClock.elapsedRealtime() > expires) {
-            if (!openPending) status = TerminalConnectionStatus.OpenTimeout
+            if (!openPending) status = TerminalConnectionStatus.openTimeout(terminalHostName)
             return
         }
         openPending = true
         val gen = generation
-        NativeSessionHost.openPty(g) { id ->
+        NativeSessionHost.openPty(source, g) { id ->
             if (generation != gen || entity == null) {
                 if (id != 0L && modelHandler?.post { NativeBridge.nativePtyClose(id) } != true) {
                     NativeBridge.nativePtyClose(id)
@@ -601,20 +612,20 @@ internal class NativeTerminalPanel(
             worker = thread
             val bg = Handler(thread.looper)
             modelHandler = bg
-            poll(id, bg)
+            poll(id, bg, TerminalImages(id))
             Log.i(TAG, "PTY opened ${g.cols}x${g.rows}")
         }
     }
 
-    private fun poll(id: Long, bg: Handler) {
+    private fun poll(id: Long, bg: Handler, images: TerminalImages) {
         bg.post {
-            val f = NativeBridge.nativePtyPoll(id)?.let(TerminalFrame::decode)
+            val f = NativeBridge.nativePtyPoll(id)?.let { TerminalFrame.decode(it, images::load) }
             ui.post {
                 if (session != id) return@post
                 if (f != null) {
                     latest = f
                     screen?.frame = f
-                    val next = TerminalConnectionStatus.fromWire(f.status)
+                    val next = TerminalConnectionStatus.fromWire(f.status, terminalHostName)
                     if (status != next) Log.i(TAG, "PTY state=${f.status}")
                     status = next
                     if (next.shellExited && !keepExited) {
@@ -627,7 +638,7 @@ internal class NativeTerminalPanel(
                 TermuxImeWindows.terminalInput(raw)
                 ensureSession()
                 ui.postDelayed(
-                    { if (session == id) poll(id, bg) },
+                    { if (session == id) poll(id, bg, images) },
                     if (!active) 160 else if (f == null) 42 else 16,
                 )
             }
@@ -837,7 +848,7 @@ internal class NativeTerminalPanel(
             inputEpoch = null
             grip?.cancel()
         } else {
-            if (pendingShow) show()
+            if (pendingShow) show(source)
             ensureSession()
         }
     }
