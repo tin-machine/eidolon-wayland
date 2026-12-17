@@ -50,6 +50,11 @@ cargo rustc --offline --locked -p eidolon-model --lib -- --emit=mir="$out/model.
 
 LSIF は 0.5、UTF-16、rust-analyzer の出力順と item 参照に限定。診断は別途確認する。
 rust_analyzer_reference は宣言位置への参照であり、動的ディスパッチ先の断定ではない。
+`trait_member` は構文上の required / default / implementation と単純な名前を記録する。
+`trait_impl_candidates` は一意な LSIF 定義が impl 内のメソッドを指す場合だけその添字を含む。
+trait 宣言への参照から同名の impl を補わない。実行時の選択は `dispatch_unknown`。
+LSIF から式の型・受信者型・全実装集合は取得していない。Cargo の features は metadata の観測で、
+空配列は有効な機能なし、null は resolve 情報の欠測。これだけで cfg や LSIF のビルド条件を推定しない。
 `mir` は eidolon-model のテキスト MIR の一部。パスと関数名が一意な候補のみ。行は MIR 上の位置。
 借用生成・move・drop・cleanup・unwind とブロック内の直接の def-use のみを観測し、借用期間・別名・経路実現性は保証しない。
 
@@ -72,12 +77,37 @@ android/gradlew -p android --offline --no-daemon --no-build-cache \
 javap -p -s -c "$bridge_class" > "$out/bridge.javap"
 ```
 
-K2 IR の宣言位置・型・引数位置、分岐・例外・suspend・局所変数参照を取得する。
+K2 IR の宣言位置・呼出式の結果型・引数位置、分岐・例外・suspend・局所変数参照を取得する。
+`ir_declaration_offset` は IR が示した宣言の開始位置、`result_type` は対応する呼出式の型の render 結果。
+選択された overload への参照であり、候補集合・選択理由・任意のソース式の型や診断は取得しない。
+`semantic_scope.kotlin.analysis_api` は `not_collected`。Analysis API との同等性は未検証。
 k2_ir_reference は同じ module の対応するソース宣言が一意な場合のみ。生成コードや暗黙の呼出、外部 API、
 別 variant・test 等の module 外は網羅しない。ネストした lambda の実行時期やスレッドは推定しない。
 JNI は明示的な object の external と Rust の no_mangle wrapper、リテラルの登録配列と静的 callback の一部が対象。
 compatible_shape は引数と戻り型の単純な形状比較であり、ABI の証明ではない。
 `jni_flow_candidates` は対応する K2 呼出の引数 offset → Rust 仮引数番号（環境と class を含む）と戻り先の候補。
+
+### 欠測と構成差の読み方
+
+全件の `semantic_scope` と各言語の `lsif_files` / `k2_files` で入力の有無と観測範囲を区別する。
+`reference_unknown` は入力なし、ファイル・位置・参照・定義の欠測、競合等の理由。未観測は未使用を意味しない。
+当該言語の意味解析入力がない場合は語彙候補を残す。入力があって対応しない場合は、名前だけの一致を
+`syntax_only` に分離して探索辺にはしない。slice の `reference_gaps` は候補なしの呼出の理由別件数。
+LSIF の既知の呼出位置に文書の欠落・不一致を含む参照があれば、正常な参照が併存しても
+`lsif_reference_document_mismatch` とし、実装候補を確定しない。
+K2 の呼出観測が同じ開始位置の構文呼出の末尾を越える場合は原則 `k2_call_span_mismatch` とし、
+外側の演算子の宣言や結果型を内側の呼出に付与しない。外側の式と開始位置を共有しない直接の文・
+初期化式で、一意な同名の `@JvmStatic external` 宣言に対応する場合だけは参照を残す。
+この場合も IR の末尾を構文末尾に丸めず、呼出元の範囲を越える JNI 転送は棄却する。
+`k2_files` がある場合は、未観測ファイルの IR イベントを関数要約から除外し、除外数があれば
+`ir_events_outside_k2_files` に記録する。未観測の external 宣言は `k2_file_missing` とし、
+静的 JNI・動的登録・callback の探索辺に使わない。K2 入力がない場合の構文候補は従来どおり残す。
+
+別の Rust target・features や Kotlin variant・source set・classpath は、別ディレクトリと別 profile で
+それぞれ生成し、同じ SHA でも混ぜない。`evidence.profile`・`producer`、`cargo`、`evidence.classpath` と
+各観測ファイルを照合する。classpath の未記録は `classpath_recorded: false`。プロファイル名の一致や
+ファイルの欠測だけから構成の同一性・除外理由は確定しない。別構成の fixture は読込の分離を検査するもので、
+製品の別 variant やコンパイラ間の同等性の実測ではない。
 
 ### 生成条件を固定する
 

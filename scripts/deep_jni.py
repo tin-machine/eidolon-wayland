@@ -38,10 +38,20 @@ def check_shape(export, descriptor):
     return 'compatible_shape'
 
 
+def _unobserved_kotlin(data):
+    # Keep original graph indices. Without K2 input all syntax declarations
+    # remain eligible for the existing name-only candidate profile.
+    if 'k2_files' not in data:
+        return set()
+    files = set(data['k2_files'])
+    return {i for i, fn in enumerate(data['functions']) if fn.get('path') not in files}
+
+
 def dynamic_links(graph, evidence):
     """Resolve only literal registration and static callback shapes."""
     rust = graph['rust']['functions']
     kotlin = graph['kotlin']['functions']
+    excluded = _unobserved_kotlin(graph['kotlin'])
     missing = {r['kotlin'] for r in graph['jni_unresolved']
                if r['reason'] == 'missing_or_ambiguous_rust_name'}
     for row in graph['rust'].get('boundaries', []):
@@ -49,7 +59,8 @@ def dynamic_links(graph, evidence):
             continue
         registration = 'implementation' in row
         matches = [i for i, fn in enumerate(kotlin)
-                   if fn.get('jvm_owner') == row['owner'] and fn['name'] == row['name']
+                   if i not in excluded and fn.get('jvm_owner') == row['owner']
+                   and fn['name'] == row['name']
                    and signature(fn.get('kotlin_types', [])) == row['descriptor']]
         if len(matches) != 1:
             continue
@@ -113,10 +124,15 @@ def refine(graph, listings):
             plain_names[function['name']] += 1
     declarations = defaultdict(list)
     kotlin = graph['kotlin']['functions']
-    for i, function in enumerate(kotlin):
-        if 'jni_name' in function:
-            declarations[function['jni_name']].append(i)
+    excluded = _unobserved_kotlin(graph['kotlin'])
     links, unresolved = [], []
+    for i, function in enumerate(kotlin):
+        if 'jni_name' not in function:
+            continue
+        if i in excluded:
+            unresolved.append(dict(name=function['jni_name'], kotlin=i, reason='k2_file_missing'))
+            continue
+        declarations[function['jni_name']].append(i)
     for short, indices in declarations.items():
         for index in indices:
             def reject(reason):

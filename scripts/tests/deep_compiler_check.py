@@ -330,6 +330,18 @@ public final class FieldGate {
             print(lang, 'observed:', observed, 'expected:', expected)
             if observed != expected:
                 raise SystemExit('compiler fixture mismatch: ' + lang)
+        rust = graph['rust']
+        which = [c for c in rust['calls'] if c['spelling'] == 'which']
+        if (len(which) != 2 or any(c.get('trait_impl_candidates') != c['candidates']
+                or c.get('dispatch_unknown') != 'lsif_reference_only' for c in which)
+                or [rust['functions'][c['candidates'][0]]['trait_member']['self_type']
+                    for c in which] != ['A', 'B']):
+            raise SystemExit('LSIF trait implementation evidence mismatch')
+        results = [c.get('result_type') for c in graph['kotlin']['calls']
+                   if c['spelling'] == 'which' and c['resolution'] == 'k2_ir_reference']
+        if (results != ['kotlin.Int', 'kotlin.Int']
+                or graph['semantic_scope']['kotlin']['analysis_api'] != 'not_collected'):
+            raise SystemExit('K2 IR call result evidence mismatch')
         # The captured call must lack local evidence. Control and constructor
         # probes retain direct local evidence but must not produce a handle path.
         kotlin = graph['kotlin']

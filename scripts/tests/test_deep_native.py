@@ -1,4 +1,5 @@
 """Native profile integration checks, including degradation without optional wheels."""
+import base64
 import hashlib
 import importlib.util
 import json
@@ -35,6 +36,10 @@ STATUS_RULE = '''macro_rules! status_entry {
 STATUS_CALL = f'status_entry!(\n    {DESTROY},\n    destroy\n);\n'
 STATUS_DIRECT = ('#[unsafe(no_mangle)]\npub extern "system" fn ' + DESTROY
                  + '(_: EnvUnowned, _: JClass, handle: jlong) -> jint { 0 }\n')
+
+
+def k2_row(*fields):
+    return b'\t'.join(base64.b64encode(str(field).encode()) for field in fields) + b'\n'
 
 
 class Native(unittest.TestCase):
@@ -82,6 +87,18 @@ class Native(unittest.TestCase):
             self.assertNotEqual(run('targeted-deep', *args).returncode, 0)
         (self.repo / 'b.rs').write_text('fn changed() {}')
         self.assertNotEqual(run('repository-deep').returncode, 0)
+
+    def compiler_fixture(self, rev, profile, inputs, *options):
+        directory = self.repo / '.git'
+        hashes = {}
+        for name, payload in inputs.items():
+            (directory / name).write_bytes(payload)
+            hashes[name] = hashlib.sha256(payload).hexdigest()
+        manifest = directory / 'manifest.json'
+        manifest.write_text(json.dumps(dict(schema=1, revision=rev, profile=profile,
+            producer=dict(fixture=profile), inputs=hashes)))
+        return json.loads(self.cli('--incremental', '--profile', profile,
+                                   '--evidence', manifest, *options))
 
     def test_manifest_integrity(self):
         manifest = self.repo / 'input.json'
@@ -397,6 +414,324 @@ fn bind(env: Env) {
                          ['dynamic_unknown'])
         self.assertFalse(suspended['jni_candidates'])
         self.assertFalse(suspended['jni_flow_candidates'])
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_trait_references_are_profile_local_and_incomplete_lsif_is_not_unique(self):
+        source = '''trait Select { fn which(&self) -> i32; }
+struct A;
+#[cfg(feature = "one")]
+impl Select for A { fn which(&self) -> i32 { 1 } }
+#[cfg(not(feature = "one"))]
+impl Select for A { fn which(&self) -> i32 { 2 } }
+fn concrete() { A.which(); }
+fn erased(x: &dyn Select) { x.which(); }
+fn gaps() {
+    A.which();
+    A.which();
+    A.which();
+    A.which();
+    A.which();
+}
+fn a() {}
+'''
+        (self.repo / 'a.rs').write_text(source)
+        rev = self.commit()
+        syntax = json.loads(self.cli())['rust']
+        self.assertTrue(all(c['reference_unknown'] == 'lsif_not_supplied' for c in syntax['calls']))
+        self.assertEqual(syntax['calls'][0]['resolution'], 'ambiguous')
+        lines = source.splitlines()
+        for profile, chosen, features in [('host-one', 4, ['one']), ('host-default', 6, [])]:
+            with self.subTest(profile=profile):
+                rows = [dict(label='metaData', projectRoot='file:///x', version='0.5.0',
+                             positionEncoding='utf-16', toolInfo=dict(name='rust-analyzer')),
+                        dict(label='document', id=100, uri='file:///x/a.rs')]
+                for line in (1, 2, 4, 6, 7, 8, 10, 11, 12, 13):
+                    column = lines[line - 1].index('A' if line == 2 else 'which')
+                    rows.append(dict(label='range', id=line,
+                                     start=dict(line=line - 1, character=column)))
+                for group, definitions, references in [
+                        (200, [chosen], [7]), (201, [1], [8]), (202, [], [11]),
+                        (203, [4, 6], [12]), (204, [chosen, 2], [13])]:
+                    for role, ids in [('definitions', definitions), ('references', references)]:
+                        if ids:
+                            rows.append(dict(label='item', document=100, outV=group,
+                                             inVs=ids, property=role))
+                cargo = dict(workspace_root='/x', workspace_members=['lib'],
+                    resolve=dict(nodes=[dict(id='lib', features=features)]),
+                    packages=[dict(id='lib', name='lib', dependencies=[],
+                                   targets=[dict(src_path='/x/a.rs')])])
+                inputs = {'host.lsif': ''.join(json.dumps(r) + '\n' for r in rows).encode(),
+                          'cargo-host.json': json.dumps(cargo).encode()}
+                graph = self.compiler_fixture(rev, profile, inputs)
+                self.assertEqual(graph['cargo'][0]['features'], features)
+                self.assertEqual(graph['evidence']['profile'], profile)
+                self.assertEqual(graph['semantic_scope']['rust']['result_type'], 'not_imported')
+                self.assertEqual(graph['semantic_scope']['rust']['unobserved_files'], 1)
+                data = graph['rust']
+                concrete, erased, *gaps = data['calls']
+                target = concrete['candidates'][0]
+                self.assertEqual(concrete['resolution'], 'rust_analyzer_reference')
+                self.assertEqual(concrete['trait_impl_candidates'], [target])
+                self.assertEqual(concrete['dispatch_unknown'], 'lsif_reference_only')
+                self.assertEqual(data['functions'][target]['line'], chosen)
+                member = data['functions'][target]['trait_member']
+                self.assertEqual((member['role'], member['trait'], member['self_type']),
+                                 ('implementation', 'Select', 'A'))
+                self.assertEqual(erased['resolution'], 'rust_analyzer_reference')
+                self.assertEqual(data['functions'][erased['candidates'][0]]['line'], 1)
+                self.assertEqual(erased['trait_impl_candidates'], [])
+                self.assertEqual(erased['dispatch_unknown'], 'trait_declaration_only')
+                self.assertEqual([c['reference_unknown'] for c in gaps], [
+                    'lsif_reference_missing', 'lsif_definition_missing',
+                    'lsif_ambiguous_definition', 'lsif_unmapped_definition',
+                    'lsif_range_missing', 'lsif_file_missing'])
+                for call in gaps:
+                    self.assertEqual(call['resolution'], 'unresolved')
+                    self.assertFalse(call['candidates'])
+                    self.assertTrue(call['syntax_only']['candidates'])
+                    self.assertNotIn('trait_impl_candidates', call)
+                symbol = 'rust:' + str(gaps[0]['caller'])
+                sliced = self.compiler_fixture(rev, profile, inputs, '--symbol', symbol,
+                                               '--revision', rev, '--direction', 'out')
+                self.assertFalse(sliced['edges'])
+                self.assertEqual(sliced['nodes'][symbol]['reference_gaps'],
+                                 {c['reference_unknown']: 1 for c in gaps[:-1]})
+                self.cli('--evidence', self.repo / '.git' / 'manifest.json',
+                         '--profile', 'other-host', ok=False)
+                # Range 7 already has a valid reference to the selected impl.
+                # A second group points to the other impl, but its reference
+                # item lacks the correct document. Neither group is sufficient.
+                for document in ({}, {'document': 101}):
+                    with self.subTest(document=document):
+                        competing = [
+                            dict(label='document', id=101, uri='file:///x/b.rs'),
+                            dict(label='item', document=100, outV=205, property='definitions',
+                                 inVs=[6 if chosen == 4 else 4]),
+                            dict(label='item', outV=205, property='references', inVs=[7],
+                                 **document)]
+                        lsif = inputs['host.lsif'] + ''.join(
+                            json.dumps(r) + '\n' for r in competing).encode()
+                        mixed = self.compiler_fixture(rev, profile, inputs | {'host.lsif': lsif})
+                        rejected, unaffected = mixed['rust']['calls'][:2]
+                        self.assertEqual(rejected['reference_unknown'],
+                                         'lsif_reference_document_mismatch')
+                        self.assertEqual(rejected['resolution'], 'unresolved')
+                        self.assertFalse(rejected['candidates'])
+                        self.assertNotIn('trait_impl_candidates', rejected)
+                        self.assertEqual(unaffected['resolution'], 'rust_analyzer_reference')
+                        self.assertEqual(unaffected['trait_impl_candidates'], [])
+        cargo['resolve'] = None
+        graph = self.compiler_fixture(rev, 'metadata-only',
+                                      {'cargo-host.json': json.dumps(cargo).encode()})
+        self.assertIsNone(graph['cargo'][0]['features'])
+        self.assertEqual(graph['rust']['calls'][0]['reference_unknown'], 'lsif_not_supplied')
+        self.assertNotIn('trait_impl_candidates', graph['rust']['calls'][0])
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_k2_ir_overload_and_unobserved_variant_are_not_analysis_api(self):
+        shared = ('fun use() = pick(1)\nfun wrongSet() = pick(1)\n'
+                  'fun conflict() = pick(1)\nfun missing() = pick(1)\n'
+                  'fun opaque() = pick(1)\n')
+        prefix = 'fun pick(x: String) = x\n'
+        (self.repo / 'Common.kt').write_text(shared)
+        for name, body in [('Debug.kt', 'x'), ('Release.kt', '1L')]:
+            (self.repo / name).write_text(prefix + 'fun pick(x: Int) = ' + body
+                                          + '\nfun extra() = pick(0)\n')
+        rev = self.commit()
+
+        row = k2_row
+        read = prefix.rindex('x')
+        sites = [shared.index('pick', shared.index('fun ' + name + '('))
+                 for name in ('use', 'wrongSet', 'conflict', 'missing', 'opaque')]
+        for profile, current, other, result, fingerprint in [
+                ('debug', 'Debug.kt', 'Release.kt', 'kotlin.Int', 'a' * 64),
+                ('release', 'Release.kt', 'Debug.kt', 'kotlin.Long', 'b' * 64)]:
+            with self.subTest(profile=profile):
+                def call(site, dest, position):
+                    return row('call', 'Common.kt', site, site + 7, dest, position,
+                               'pick', result, 'false', site + 5)
+
+                observations = (row('file', 'Common.kt') + call(sites[0], current, len(prefix))
+                    + call(sites[1], other, len(prefix)) + call(sites[2], current, len(prefix))
+                    + call(sites[2], current, 0)
+                    + row('unmatched_ir_call', 'Common.kt', sites[4], sites[4] + 7)
+                    # Both offsets are valid in tracked files, but only one file
+                    # is observed. Its file record intentionally comes last.
+                    + row('read', current, read, read + 1, prefix.index('x'))
+                    + row('read', other, read, read + 1, prefix.index('x'))
+                    + row('file', current))
+                inputs = {'kotlin.tsv': observations,
+                          'kotlin.tsv.classpath': fingerprint.encode()}
+                graph = self.compiler_fixture(rev, profile, inputs)
+                self.assertEqual(graph['evidence']['profile'], profile)
+                self.assertEqual(graph['evidence']['classpath'], fingerprint)
+                scope = graph['semantic_scope']['kotlin']
+                self.assertEqual(scope['analysis_api'], 'not_collected')
+                self.assertEqual(scope['result_type'], 'ir_call_render_only')
+                self.assertTrue(scope['classpath_recorded'])
+                self.assertEqual(scope['unobserved_files'], 1)
+                data = graph['kotlin']
+                self.assertEqual(data['k2_files'], sorted(['Common.kt', current]))
+                self.assertEqual(data['ir_events_outside_k2_files'], 1)
+                self.assertTrue(all(e['path'] in data['k2_files'] for e in data['ir_events']))
+                summaries = graph['kotlin_flow']['by_kotlin_index']
+                defuses = [(data['functions'][int(i)]['path'], edge)
+                           for i, summary in summaries.items() for edge in summary['data']]
+                self.assertEqual(defuses, [(current, ['read', prefix.index('x'), read])])
+                selected, wrong, conflict, missing, opaque = data['calls'][:5]
+                self.assertEqual(selected['resolution'], 'k2_ir_reference')
+                self.assertEqual(selected['result_type'], result)
+                self.assertEqual(selected['ir_declaration_offset'], len(prefix))
+                self.assertEqual(selected['candidate_count'], 1)
+                target = data['functions'][selected['candidates'][0]]
+                self.assertEqual((target['path'], target['line']), (current, 2))
+                self.assertNotIn('reference_unknown', selected)
+                self.assertEqual([c['reference_unknown'] for c in (wrong, conflict, missing, opaque)],
+                                 ['k2_target_file_missing', 'k2_conflicting_observations',
+                                  'k2_call_missing', 'k2_unmatched_ir_call'])
+                extra = {data['functions'][c['caller']]['path']: c for c in data['calls'][5:]}
+                self.assertEqual(extra[other]['reference_unknown'], 'k2_file_missing')
+                self.assertEqual(extra[current]['reference_unknown'], 'k2_call_missing')
+                for rejected in data['calls'][1:]:
+                    self.assertFalse(rejected['candidates'])
+                    self.assertNotIn('result_type', rejected)
+                    self.assertNotIn('ir_declaration_offset', rejected)
+                    self.assertTrue(rejected['syntax_only']['candidates'])
+                self.cli('--evidence', self.repo / '.git' / 'manifest.json',
+                         '--profile', 'release' if profile == 'debug' else 'debug', ok=False)
+        syntax = json.loads(self.cli('--incremental'))
+        self.assertEqual(syntax['semantic_scope']['kotlin']['result_type'], 'not_observed')
+        self.assertTrue(all(c['reference_unknown'] == 'k2_ir_not_supplied'
+                            and 'result_type' not in c for c in syntax['kotlin']['calls']))
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_k2_outer_operator_cannot_supply_missing_inner_call(self):
+        source = ('fun pick(x: Int) = x\n'
+                  'operator fun Int.plus(x: String) = x\n'
+                  'fun lost(x: String) = pick(1) + x\n'
+                  'fun kept(x: Int) = pick(1) + x\n')
+        path = 'Common.kt'
+        (self.repo / path).write_text(source)
+        rev = self.commit()
+        lost, kept = source.index('pick(1)'), source.rindex('pick(1)')
+        lost_end = source.index('\n', lost)
+        kept_end = source.index('\n', kept)
+        owner = ('@owner', source.index('fun kept'), kept_end)
+        observations = (
+            k2_row('file', path)
+            # The inner pick is absent; only the enclosing user-defined plus remains.
+            + k2_row('call', path, lost, lost_end, '@owner', source.index('fun lost'), lost_end,
+                     path, source.index('fun Int.plus'), 'plus', 'kotlin.String', 'false',
+                     f'{lost},{lost_end - 1}')
+            # The matching inner call must survive a larger unmatched operator.
+            + k2_row('unmatched_ir_call', path, kept, kept_end, *owner)
+            + k2_row('call', path, kept, kept + 7, *owner, path, 0, 'pick',
+                     'kotlin.Int', 'false', kept + 5))
+        graph = self.compiler_fixture(rev, 'operators', {'kotlin.tsv': observations})
+        data = graph['kotlin']
+        rejected, accepted = data['calls']
+        self.assertEqual(rejected['syntax_end'], lost + 7)
+        self.assertEqual(rejected['reference_unknown'], 'k2_call_span_mismatch')
+        self.assertEqual(rejected['resolution'], 'unresolved')
+        self.assertFalse(rejected['candidates'])
+        self.assertNotIn('result_type', rejected)
+        self.assertNotIn('ir_declaration_offset', rejected)
+        targets = [data['functions'][e['rejected_target']]['name'] for e in data['ir_events']
+                   if e['start'] == lost and 'rejected_target' in e]
+        self.assertEqual(targets, ['plus'])
+        self.assertEqual(accepted['resolution'], 'k2_ir_reference')
+        self.assertEqual(accepted['result_type'], 'kotlin.Int')
+        self.assertEqual(accepted['ir_end'], accepted['syntax_end'])
+        self.assertEqual(data['functions'][accepted['candidates'][0]]['name'], 'pick')
+        self.assertTrue(any(e['kind'] == 'unmatched_ir_call' and e['start'] == kept
+                            and e['end'] == kept_end for e in data['ir_events']))
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_k2_direct_native_span_preserves_caller_bounds_but_not_outer_expression(self):
+        source = ('package io.github.tinmachine.eidolon\n'
+                  'fun within() { val status = NativeBridge.nativeDestroy(1L) }\n'
+                  'fun outside() { NativeBridge.nativeDestroy(1L) }\n'
+                  'fun operand() = NativeBridge.nativeDestroy(1L) + 1\n')
+        (self.repo / 'Use.kt').write_text(source)
+        rev = self.status_fixture(STATUS_DIRECT)
+        bridge = (self.repo / 'NativeBridge.kt').read_text()
+        position = bridge.index('fun nativeDestroy')
+        observations = k2_row('file', 'Use.kt') + k2_row('file', 'NativeBridge.kt')
+        for name, extra in [('within', 0), ('outside', 1), ('operand', 0)]:
+            start = source.index('fun ' + name)
+            receiver = source.index('NativeBridge', start)
+            site = source.index('nativeDestroy', receiver)
+            end = source.index('\n', site) + extra
+            observations += k2_row('call', 'Use.kt', site, end, 'NativeBridge.kt',
+                                   position, 'nativeDestroy', 'kotlin.Int', 'false',
+                                   f"{receiver},{source.index('1L', site)}")
+        listing = (b'class io.github.tinmachine.eidolon.NativeBridge {\n'
+                   b'  public static native int nativeDestroy(long);\n'
+                   b'    descriptor: (J)I\n}\n')
+        graph = self.compiler_fixture(rev, 'native-spans',
+                                      {'kotlin.tsv': observations, 'bridge.javap': listing})
+        data = graph['kotlin']
+        within, outside, operand = data['calls']
+        for call, extra in [(within, 0), (outside, 1)]:
+            caller = data['functions'][call['caller']]
+            self.assertEqual(call['resolution'], 'k2_ir_reference')
+            self.assertEqual(call['ir_end'], caller['end'] + extra)
+            self.assertGreater(call['ir_end'], call['syntax_end'])
+            self.assertEqual(call['result_type'], 'kotlin.Int')
+        self.assertEqual([(r['caller'], r['call_end']) for r in graph['jni_flow_candidates']],
+                         [(within['caller'], within['ir_end'])])
+        self.assertEqual(operand['reference_unknown'], 'k2_call_span_mismatch')
+        self.assertEqual(operand['resolution'], 'unresolved')
+        self.assertFalse(operand['candidates'])
+        self.assertNotIn('result_type', operand)
+        self.assertNotIn('ir_declaration_offset', operand)
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_k2_source_set_bounds_static_registration_and_callback_edges(self):
+        (self.repo / 'Debug.kt').write_text('package demo\nfun debugOnly() = 1\n')
+        (self.repo / 'Release.kt').write_text('''package demo
+object Bridge {
+ @JvmStatic external fun direct()
+ @JvmStatic external fun registered()
+ @JvmStatic fun receive() {}
+}
+''')
+        (self.repo / 'a.rs').write_text('''#[unsafe(no_mangle)]
+pub extern "system" fn Java_demo_Bridge_direct(_: EnvUnowned, _: JClass) {}
+extern "system" fn imp(_: EnvUnowned, _: JClass) {}
+fn bind(env: Env) {
+    env.register_native_methods("demo/Bridge", &[NativeMethod {
+        name: "registered".into(), sig: "()V".into(), fn_ptr: imp as *mut _
+    }]);
+    env.call_static_method("demo/Bridge", "receive", "()V", &[]);
+}
+''')
+        rev = self.commit()
+        syntax = json.loads(self.cli())
+        release = self.compiler_fixture(rev, 'release',
+                                        {'kotlin.tsv': k2_row('file', 'Release.kt')})
+        links = release['jni_candidates']
+        self.assertEqual(links, syntax['jni_candidates'])
+        self.assertEqual([link['resolution'] for link in links],
+                         ['short_name_candidate', 'registration_candidate', 'callback_candidate'])
+        inputs = {'kotlin.tsv': k2_row('file', 'Debug.kt')}
+        debug = self.compiler_fixture(rev, 'debug', inputs)
+        self.assertFalse(debug['jni_candidates'])
+        self.assertEqual([r['reason'] for r in debug['jni_unresolved']],
+                         ['k2_file_missing', 'k2_file_missing'])
+        self.assertEqual([r['resolution'] for r in debug['rust']['boundaries']],
+                         ['dynamic_unknown', 'dynamic_unknown'])
+        self.assertFalse(debug['jni_flow_candidates'])
+        for link in links:
+            source = 'rust' if link['resolution'] == 'callback_candidate' else 'kotlin'
+            for language in ('rust', 'kotlin'):
+                symbol = f'{language}:{link[language]}'
+                direction = 'out' if language == source else 'in'
+                with self.subTest(link=link['resolution'], direction=direction):
+                    result = self.compiler_fixture(rev, 'debug', inputs, '--symbol', symbol,
+                                                   '--revision', rev, '--direction', direction)
+                    self.assertFalse(result['edges'])
+                    self.assertEqual(list(result['nodes']), [symbol])
 
     @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
     def test_utf16_lsif_and_ambiguous_names(self):

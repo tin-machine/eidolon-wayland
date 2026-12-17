@@ -156,6 +156,9 @@ def attach(graph, data, root):
     by_name = defaultdict(list)
     declarations = Counter()
     for i, item in enumerate(graph['rust']['functions']):
+        if item.get('trait_member', {}).get('role') == 'required':
+            # A required trait signature has no body to match against MIR.
+            continue
         by_name[item['path'], item['name']].append(i)
         if item['name'].startswith('Java_'):
             # Non-exported declarations can still supply a same-named MIR body.

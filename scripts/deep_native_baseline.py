@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-from deep_evidence import apply, digest
+from deep_evidence import apply, digest, semantic_scope
 from deep_flow import summarize
 from deep_jni import refine
 from deep_native_slice import neighborhood
@@ -113,6 +113,7 @@ def build(sha, cache, evidence, profile, listings):
         graph[language] = measure(language, sources, cache, identity, graph['versions'])
     if evidence:
         listings = apply(graph, evidence, profile)
+    semantic_scope(graph)
     refine(graph, listings)
     summarize(graph)
     for language in LANGUAGES:

@@ -16,6 +16,12 @@ def kotlin(data):
     def summary_for(index):
         return summaries.setdefault(str(index), dict(control=[], data=[], exits=[]))
 
+    # Rejected observations outside the K2 file set carry no flow facts,
+    # but an observed unmatched call still vetoes a complete caller summary.
+    for call in data.get('calls', ()):
+        if call.get('unmatched_ir_call'):
+            summary_for(call['caller'])['unmatched_ir_call'] = True
+
     for event in data.get('ir_events', []):
         path, pos = event['path'], event['start']
         operands = event['operands']

@@ -15,6 +15,7 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
     nodes = {}
     adjacency = defaultdict(list)
     unresolved = Counter()
+    gaps = defaultdict(Counter)
     omitted = 0
 
     def connect(source, target, evidence):
@@ -30,9 +31,12 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
             nodes[f'{language}:{index}'] = function
         for call in data['calls']:
             source = f"{language}:{call['caller']}"
-            omitted += call['candidate_count'] - len(call['candidates'])
+            syntax = call.get('syntax_only', call)
+            omitted += syntax['candidate_count'] - len(syntax['candidates'])
             if not call['candidates']:
                 unresolved[source] += 1
+                if 'reference_unknown' in call:
+                    gaps[source][call['reference_unknown']] += 1
             for target in call['candidates']:
                 connect(source, f'{language}:{target}',
                         {k: v for k, v in call.items() if k not in ('caller', 'candidates')})
@@ -51,9 +55,12 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
 
     def describe(key):
         node = nodes[key]
-        return dict(node, unresolved_calls=unresolved[key],
-                    test_candidate=any(part.lower().startswith('test')
-                                       for part in node['path'].split('/')))
+        result = dict(node, unresolved_calls=unresolved[key],
+                      test_candidate=any(part.lower().startswith('test')
+                                         for part in node['path'].split('/')))
+        if key in gaps:
+            result['reference_gaps'] = dict(gaps[key])
+        return result
 
     selected = {symbol: describe(symbol)}
     edges = []
@@ -64,6 +71,8 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
                   coverage={k: graph[k]['status'] for k in ('rust', 'kotlin')})
     if 'evidence' in graph:
         result['evidence'] = graph['evidence']
+        if 'semantic_scope' in graph:
+            result['semantic_scope'] = graph['semantic_scope']
     if 'external_javap' in graph:
         result['external_revision_verified'] = False
     used = encoded_size(result)

@@ -203,6 +203,28 @@ def rust_export(node, registered=False):
     return {'parameters': types, 'return': result.text.decode().split('<')[0] if result else '()'}
 
 
+def _trait_member(node):
+    """Record the enclosing syntax, not a resolved trait or receiver type."""
+    owner = node.parent.parent if node.parent else None
+    if not owner or owner.type not in ('trait_item', 'impl_item'):
+        return None
+    implementation = owner.type == 'impl_item'
+    trait = owner.child_by_field_name('trait' if implementation else 'name')
+    if trait is None:
+        return None
+
+    def simple(part):
+        if part and re.fullmatch(rb'(?:::)?\w+(?:::\w+)*', part.text):
+            return part.text.decode()
+        return None
+
+    role = ('implementation' if implementation else
+            'required' if node.type == 'function_signature_item' else 'default')
+    return dict(role=role, trait=simple(trait), line=owner.start_point.row + 1,
+                self_type=simple(owner.child_by_field_name('type')) if implementation else None,
+                candidate_only=True)
+
+
 def declaration(node, path, positions, package):
     name = node.child_by_field_name('name')
     if not name or name.has_error:
@@ -210,9 +232,15 @@ def declaration(node, path, positions, package):
     item = dict(name=name.text.decode(), path=path, byte=node.start_byte,
                 start=positions.locate(node.start_byte)['offset'],
                 end=positions.locate(node.end_byte)['offset'], **positions.locate(name.start_byte))
-    if node.type == 'function_item':
+    if node.type in ('function_item', 'function_signature_item'):
+        member = _trait_member(node)
+        if member:
+            item['trait_member'] = member
+        elif node.type == 'function_signature_item':
+            # Foreign function declarations are not trait methods or local bodies.
+            return None
         if name.text.startswith(b'Java_'):
-            item['export'] = rust_export(node)
+            item['export'] = rust_export(node) if node.type == 'function_item' else None
             # An unsupported attributed declaration may still export this symbol.
             if item['export'] is None and _attributed(node):
                 item['export_unknown'] = True
@@ -254,7 +282,7 @@ def analyze(parser, path, source):
     stack = [(root, None, False)]
     while stack:
         node, owner, nested = stack.pop()
-        if node.type in ('function_item', 'function_declaration'):
+        if node.type in ('function_item', 'function_signature_item', 'function_declaration'):
             owner = None
             nested = False
             if not node.has_error:
@@ -286,6 +314,12 @@ def analyze(parser, path, source):
                 if path.endswith('.kt'):
                     # An enclosing IR operator can share the selector's start.
                     result['calls'][-1]['syntax_end'] = positions.locate(node.end_byte)['offset']
+                    # A direct statement or initializer is not the left operand
+                    # of a larger expression sharing this call's start.
+                    if (node.parent.type in ('block', 'statements', 'property_declaration',
+                                             'function_body')
+                            and node.parent.start_byte < node.start_byte):
+                        result['calls'][-1]['standalone_call'] = True
                 if name in ('register_native_methods', 'RegisterNatives', 'call_method',
                             'call_static_method', 'GetMethodID', 'GetStaticMethodID'):
                     entries = literal_arguments(node, name) if path.endswith('.rs') else []

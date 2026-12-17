@@ -23,21 +23,23 @@ def resolve(call, target, kind):
 
 def rust_references(data, source):
     """Join rust-analyzer LSIF 0.5 item edges on referenceResult, not spelling."""
-    declarations = {}
-    calls = {}
+    declarations = defaultdict(set)
+    calls = defaultdict(list)
     for i, f in enumerate(data['functions']):
-        declarations[f['path'], f['line'], f['column']] = i
+        declarations[f['path'], f['line'], f['column']].add(i)
     for call in data['calls']:
         path = data['functions'][call['caller']]['path']
-        calls[path, call['line'], call['column']] = call
+        calls[path, call['line'], call['column']].append(call)
     docs = {}
     positions = {}
     definitions = defaultdict(set)
+    incomplete = set()
+    inconsistent_references = set()
     references = defaultdict(set)
     root = None
-    # Keep only ranges for tracked declaration and invocation positions.
-    paths = {f['path'] for f in data['functions']}
-    current = None
+    # File coverage includes tracked files with no indexed functions.
+    paths = set(data['sources']) if 'sources' in data else {f['path'] for f in data['functions']}
+    current = current_doc = None
     for raw in source:
         record = json.loads(raw)
         label = record['label']
@@ -52,29 +54,72 @@ def rust_references(data, source):
                 raise ValueError('missing LSIF metadata')
             path = PurePosixPath(unquote(urlsplit(record['uri']).path))
             current = str(path.relative_to(root)) if path.is_relative_to(root) else None
+            current_doc = record['id']
             if current in paths:
-                docs[record['id']] = current
+                docs[current_doc] = current
         elif label == 'range' and current in paths:
             key = (current, record['start']['line'] + 1, record['start']['character'])
             if key in declarations or key in calls:
-                positions[record['id']] = key
-        elif label == 'item' and record.get('document') in docs:
-            kind = record.get('property')
+                positions[record['id']] = (current_doc, key)
+        elif label == 'item' and record.get('property') in ('definitions', 'references'):
+            kind, group = record['property'], record['outV']
             for identifier in record['inVs']:
-                key = positions.get(identifier)
-                if not key or key[0] != docs[record['document']]:
-                    continue
-                if kind == 'definitions' and key in declarations:
-                    definitions[record['outV']].add(declarations[key])
-                elif kind == 'references' and key in calls:
-                    references[key].add(record['outV'])
+                position = positions.get(identifier)
+                key = position[1] if position and position[0] == record.get('document') else None
+                if kind == 'definitions':
+                    if key in declarations:
+                        definitions[group].update(declarations[key])
+                    else:
+                        # An external, unindexed or mismatched definition must not
+                        # make the remaining local definition appear unique.
+                        incomplete.add(group)
+                elif key in calls:
+                    references[key].add(group)
+                elif position and position[1] in calls:
+                    # The range still identifies a call site. Dropping a conflicting
+                    # document would make another reference group look unique.
+                    inconsistent_references.add(position[1])
     if not root:
         raise ValueError('empty LSIF')
-    for key, groups in references.items():
-        candidates = set().union(*(definitions[group] for group in groups))
-        if len(groups) == len(candidates) == 1:
-            resolve(calls[key], candidates.pop(), 'rust_analyzer_reference')
-    data['lsif_files'] = sorted(set(docs.values()))
+    covered = set(docs.values())
+    ranges = {key for _, key in positions.values()}
+    for key, sites in calls.items():
+        groups = references.get(key, set())
+        candidates = {i for group in groups for i in definitions.get(group, ())}
+        if len(sites) != 1:
+            reason = 'lsif_ambiguous_syntax_site'
+        elif key[0] not in covered:
+            reason = 'lsif_file_missing'
+        elif key not in ranges:
+            reason = 'lsif_range_missing'
+        elif key in inconsistent_references:
+            reason = 'lsif_reference_document_mismatch'
+        elif not groups:
+            reason = 'lsif_reference_missing'
+        elif len(groups) != 1:
+            reason = 'lsif_ambiguous_reference'
+        elif groups & incomplete:
+            reason = 'lsif_unmapped_definition'
+        elif not candidates:
+            reason = 'lsif_definition_missing'
+        elif len(candidates) != 1:
+            reason = 'lsif_ambiguous_definition'
+        else:
+            reason = None
+        for call in sites:
+            if reason:
+                call['reference_unknown'] = reason
+            else:
+                target = next(iter(candidates))
+                resolve(call, target, 'rust_analyzer_reference')
+                member = data['functions'][target].get('trait_member')
+                if member:
+                    # A trait signature is not an implementation. Never enumerate
+                    # same-spelled methods as possible dispatch targets.
+                    call['trait_impl_candidates'] = [target] if member['role'] == 'implementation' else []
+                    call['dispatch_unknown'] = ('lsif_reference_only' if call['trait_impl_candidates']
+                                                else 'trait_declaration_only')
+    data['lsif_files'] = sorted(covered)
 
 
 def kotlin_references(data, source):
@@ -82,7 +127,11 @@ def kotlin_references(data, source):
     declarations = defaultdict(list)
     for i, fn in enumerate(data['functions']):
         declarations[fn['path'], fn['name']].append(i)
-    calls = {(data['functions'][c['caller']]['path'], c['offset']): c for c in data['calls']}
+    calls = {}
+    for call in data['calls']:
+        key = (data['functions'][call['caller']]['path'], call['offset'])
+        calls[key] = None if key in calls else call
+    gaps = {}
     observed = defaultdict(list)
     unmatched_sites = defaultdict(list)
     events = []
@@ -132,15 +181,16 @@ def kotlin_references(data, source):
         if foreign_site:
             # This is a boundary of the IR owner, not a reference at the
             # coincident syntax site in a different function.
+            gaps[path, start] = 'k2_foreign_owner'
             events.append(dict(kind='unmatched_ir_call', path=path, start=start,
                                end=end, operands=[], **scope))
             continue
         # Retain failed joins too: a syntax index can omit recursive or implicit calls.
-        observed[path, start].append((end, dest, targets, result, suspend, offsets, scope))
+        observed[path, start].append((end, dest, targets, result, suspend, offsets, scope, position))
     if not files or not files <= set(data['sources']):
         raise ValueError('K2 input outside tracked source set')
     for (path, start), observations in observed.items():
-        end, dest, targets, result, suspend, offsets, scope = observations[0]
+        end, dest, targets, result, suspend, offsets, scope, position = observations[0]
         call = calls.get((path, start))
         # Check after reading all file records: a callee may occur later in the TSV.
         # In which(1) + which("value"), the external plus and the first
@@ -151,8 +201,30 @@ def kotlin_references(data, source):
             not (scope and scope == other_scope and end < other_end
                  and call is not None and call.get('syntax_end') == end)
             for other_end, other_scope in unmatched_sites.get((path, start), ()))
-        if (conflict or path not in files or dest not in files
+        # An enclosing operator can be the only observed IrCall at this
+        # start. Its declaration and result type do not belong to the inner call.
+        overrun = call is not None and end > call.get('syntax_end', end)
+        if overrun and len(targets) == 1:
+            # Position-only inputs omit both selector and expression context.
+            # Indexed syntax always supplies spelling, including for operands.
+            # Preserve the IR end for the independent JNI caller-bound checks.
+            target = data['functions'][targets[0]]
+            position_only = 'spelling' not in call and 'standalone_call' not in call
+            direct = call.get('standalone_call') and target['name'] == call.get('spelling')
+            if (target.get('jni_name') and target.get('jvm_static')
+                    and (position_only or direct)):
+                overrun = False
+        if (conflict or overrun or path not in files or dest not in files
                 or call is None or len(observations) != 1 or len(targets) != 1):
+            if conflict or len(observations) != 1:
+                gaps[path, start] = 'k2_conflicting_observations'
+            elif overrun:
+                gaps[path, start] = 'k2_call_span_mismatch'
+            elif dest not in files:
+                gaps[path, start] = 'k2_target_file_missing'
+            elif len(targets) != 1:
+                gaps[path, start] = ('k2_ambiguous_declaration' if targets
+                                     else 'k2_declaration_missing')
             # A missing start can group observations from different callers.
             # Preserve every end anchor, independently of the TSV row order.
             for row in sorted(observations, key=lambda item: item[0]):
@@ -165,14 +237,74 @@ def kotlin_references(data, source):
             continue
         resolve(call, targets[0], 'k2_ir_reference')
         call.update(result_type=result, suspend=suspend == 'true', ir_end=end,
-                    argument_offsets=offsets, **scope)
-    data.update(ir_events=events, k2_files=sorted(files))
+                    ir_declaration_offset=int(position), argument_offsets=offsets, **scope)
+        if not result.strip():
+            call['type_unknown'] = 'empty_ir_result_type'
+    for call in data['calls']:
+        if call.get('resolution') == 'k2_ir_reference':
+            continue
+        path = data['functions'][call['caller']]['path']
+        key = (path, call['offset'])
+        if path not in files:
+            reason = 'k2_file_missing'
+            # Retain only a diagnostic at a unique observed syntax site.
+            # Out-of-set events must not supply control or data-flow edges.
+            if calls[key] is not None and (key in observed or key in unmatched_sites):
+                call['unmatched_ir_call'] = True
+        elif calls[key] is None:
+            reason = 'k2_ambiguous_syntax_site'
+        elif key in gaps:
+            reason = gaps[key]
+        elif key in unmatched_sites:
+            reason = 'k2_unmatched_ir_call'
+        else:
+            reason = 'k2_call_missing'
+        call['reference_unknown'] = reason
+    # File records may follow their events. Only the completed source set
+    # can authorize an event to contribute to a function summary.
+    scoped_events = [event for event in events if event['path'] in files]
+    if len(scoped_events) != len(events):
+        data['ir_events_outside_k2_files'] = len(events) - len(scoped_events)
+    data.update(ir_events=scoped_events, k2_files=sorted(files))
+
+
+def semantic_scope(graph):
+    """Keep syntax fallback separate from an unsuccessful compiler join."""
+    evidence = graph.get('evidence', {})
+    scope = dict(
+        rust=dict(result_type='not_imported', runtime_dispatch='unknown',
+                  trait_implementations='lsif_definition_with_impl_syntax_only',
+                  cargo_metadata='cargo' in graph),
+        kotlin=dict(analysis_api='not_collected', classpath_recorded='classpath' in evidence,
+                    result_type=('ir_call_render_only' if 'k2_files' in graph['kotlin']
+                                 else 'not_observed')))
+    for language, files_key, provider, missing in (
+            ('rust', 'lsif_files', 'rust_analyzer_reference', 'lsif_not_supplied'),
+            ('kotlin', 'k2_files', 'k2_ir_reference', 'k2_ir_not_supplied')):
+        data = graph[language]
+        supplied = files_key in data
+        scope[language].update(reference=provider if supplied else None,
+                               unobserved_files=len(data['sources']) - len(data.get(files_key, ())))
+        if not supplied:
+            scope[language]['reference_unknown'] = missing
+        for call in data['calls']:
+            if not supplied:
+                call['reference_unknown'] = missing
+            elif call['resolution'] != provider:
+                # In a compiler profile do not traverse a name match into an
+                # unobserved source set, or past an ambiguous observation.
+                if call['candidates']:
+                    call['syntax_only'] = {k: call[k] for k in (
+                        'resolution', 'candidates', 'candidate_count')}
+                call.update(resolution='unresolved', candidates=[], candidate_count=0)
+    graph['semantic_scope'] = scope
 
 
 def cargo_profile(metadata):
     root = PurePosixPath(metadata['workspace_root'])
-    features = {n['id']: n['features'] for n in metadata['resolve']['nodes']}
-    return [{'name': p['name'], 'features': sorted(features.get(p['id'], [])),
+    features = {n['id']: n['features'] for n in (metadata.get('resolve') or {}).get('nodes', [])}
+    return [{'name': p['name'],
+             'features': sorted(features[p['id']]) if p['id'] in features else None,
              'dependencies': sorted({d['name'] for d in p['dependencies']}),
              'targets': [str(PurePosixPath(t['src_path']).relative_to(root)) for t in p['targets']]}
             for p in metadata['packages'] if p['id'] in metadata['workspace_members']]
