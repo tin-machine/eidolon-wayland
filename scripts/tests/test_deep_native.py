@@ -1638,6 +1638,25 @@ fn bind(env: Env) {
         self.assertEqual([edge['type_definition'] for edge in sliced['edges']
                           if 'type_definition' in edge], [evidence])
 
+        # The query still names 74 after its result vertex is removed.
+        # Its item properties alone must not create a reference or impl edge.
+        missing_vertex = b''.join((json.dumps(row) + '\n').encode() for row in rows
+                                 if not (row['label'] == 'typeDefinitionResult' and row['id'] == 74))
+        changed_graph = self.compiler_fixture(rev, 'explicit-types', {'host.lsif': missing_vertex})
+        changed_calls = {c['line']: c for c in changed_graph['rust']['calls']
+                         if c['spelling'] == 'select'}
+        rejected = changed_calls[14]
+        self.assertEqual(rejected['type_definition_unknown'], 'lsif_type_invalid_result')
+        self.assertEqual(rejected['reference_unknown'], 'lsif_reference_type_result')
+        self.assertEqual(rejected['resolution'], 'unresolved')
+        self.assertEqual(rejected['candidate_count'], 0)
+        self.assertFalse(rejected['candidates'])
+        self.assertTrue({'type_definition', 'result_type', 'trait_impl_candidates',
+                         'dispatch_unknown'}.isdisjoint(rejected))
+        # Group 50 is also named by a type query, but has a referenceResult.
+        for line in (6, 13):
+            self.assertEqual(changed_calls[line], calls[line])
+
         def check(changed, expected=None, target=evidence):
             payload = ''.join(json.dumps(row) + '\n' for row in changed).encode()
             result = self.compiler_fixture(rev, 'explicit-types', {'host.lsif': payload})
@@ -1690,6 +1709,15 @@ fn bind(env: Env) {
                         changed.append(row)
                 check(changed, None if uri == 'file:///x/b.rs' else 'lsif_type_unmapped_target',
                       dict(evidence, path='b.rs', line=1, end_line=1, end_column=8))
+                if uri == 'file:///x/b.rs':
+                    # Put the conflicting document immediately before range 90.
+                    # The older local mapping must not authorize the range.
+                    index = changed.index(target_range)
+                    for other in ('file://other-host/x/b.rs', 'file:///x/a.rs'):
+                        with self.subTest(conflicting_uri=other):
+                            duplicate = dict(label='document', id=101, uri=other)
+                            check(changed[:index] + [duplicate] + changed[index:],
+                                  'lsif_type_document_conflict')
 
     @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
     def test_utf16_lsif_and_ambiguous_names(self):

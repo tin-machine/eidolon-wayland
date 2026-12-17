@@ -36,7 +36,8 @@ def _local_lsif_path(uri):
     return local if '..' not in local.parts else None
 
 
-def _lsif_type_definitions(source, docs, queries, results, anchors, token_documents, read_source):
+def _lsif_type_definitions(source, docs, queries, results, anchors, token_documents,
+                           conflicting_documents, read_source):
     """Return token-level type-definition locations, never inferred type strings."""
     if not queries:
         return {}
@@ -151,9 +152,12 @@ def _lsif_type_definitions(source, docs, queries, results, anchors, token_docume
             document, identifier = value
             location = locations.get(identifier)
             anchor = anchored[key]
+            anchor_document = token_documents[key, anchor]
             owner = owners.get(anchor)
-            if ((owner and owner != {token_documents[key, anchor]})
-                    or (identifier in owners and owners[identifier] != {document})):
+            if document in conflicting_documents or anchor_document in conflicting_documents:
+                sites[key] = 'lsif_type_document_conflict'
+            elif ((owner and owner != {anchor_document})
+                  or (identifier in owners and owners[identifier] != {document})):
                 sites[key] = 'lsif_type_document_mismatch'
             elif not location or location[0] != document:
                 sites[key] = 'lsif_type_unmapped_target'
@@ -178,6 +182,8 @@ def rust_references(data, source, read_source=None):
         path = data['functions'][call['caller']]['path']
         calls[path, call['line'], call['column']].append(call)
     docs = {}
+    document_uris = {}
+    conflicting_documents = set()
     positions = {}
     definitions = defaultdict(set)
     incomplete = set()
@@ -185,6 +191,7 @@ def rust_references(data, source, read_source=None):
     references = defaultdict(set)
     type_queries = defaultdict(set)
     type_results = set()
+    reference_results = set()
     token_ranges = defaultdict(set)
     token_documents = {}
     root = None
@@ -205,9 +212,13 @@ def rust_references(data, source, read_source=None):
         elif label == 'document':
             if not root:
                 raise ValueError('missing LSIF metadata')
-            path = _local_lsif_path(record['uri'])
-            current = str(path.relative_to(root)) if path is not None and path.is_relative_to(root) else None
             current_doc = record['id']
+            uri = record['uri']
+            # Record every URI, even if it cannot map to a tracked blob.
+            if document_uris.setdefault(current_doc, uri) != uri:
+                conflicting_documents.add(current_doc)
+            path = _local_lsif_path(uri)
+            current = str(path.relative_to(root)) if path is not None and path.is_relative_to(root) else None
             if current in paths:
                 docs[current_doc] = current
         elif label == 'range' and current in paths:
@@ -226,6 +237,8 @@ def rust_references(data, source, read_source=None):
             type_queries[record['outV']].add(record['inV'])
         elif label == 'typeDefinitionResult':
             type_results.add(record['id'])
+        elif label == 'referenceResult':
+            reference_results.add(record['id'])
         elif label == 'item' and record.get('property') in ('definitions', 'references'):
             kind, group = record['property'], record['outV']
             for identifier in record['inVs']:
@@ -249,7 +262,12 @@ def rust_references(data, source, read_source=None):
     covered = set(docs.values())
     ranges = {key for _, key in positions.values()}
     types = _lsif_type_definitions(source, docs, type_queries, type_results, token_ranges,
-                                  token_documents, read_source)
+                                  token_documents, conflicting_documents, read_source)
+    # Legacy reference items need not have a result vertex. However, a
+    # type-query destination cannot use that fallback without an explicit
+    # referenceResult, and a typeDefinitionResult is never a reference.
+    type_destinations = {group for groups in type_queries.values() for group in groups}
+    non_reference_groups = type_results | (type_destinations - reference_results)
     for key, sites in calls.items():
         if len(sites) != 1:
             type_observation = 'lsif_ambiguous_syntax_site'
@@ -273,7 +291,7 @@ def rust_references(data, source, read_source=None):
             reason = 'lsif_reference_missing'
         elif len(groups) != 1:
             reason = 'lsif_ambiguous_reference'
-        elif groups & type_results:
+        elif groups & non_reference_groups:
             reason = 'lsif_reference_type_result'
         elif groups & incomplete:
             reason = 'lsif_unmapped_definition'

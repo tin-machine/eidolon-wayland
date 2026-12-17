@@ -75,6 +75,8 @@ LSIF が明示的に `textDocument/typeDefinition` を出した場合は、呼�
 行・列の範囲外や UTF-16 サロゲート対の途中は `lsif_type_target_out_of_bounds` とする。
 明示的な `contains` がセレクタまたは型定義先の文書と矛盾する場合は `lsif_type_document_mismatch` とする。
 `contains` がない範囲は従来どおり rust-analyzer の文書出力順を前提にし、型定義先は `item` の文書とも照合する。
+セレクタまたは型定義先の文書 ID に異なる URI が記録されていれば、片方が追跡対象外でも、型観測を `lsif_type_document_conflict` とする。
+`typeDefinitionResult` は参照根拠にしない。型問い合わせ先の結果頂点が欠けている場合も、明示的な `referenceResult` がなければ `item` の `definitions` / `references` だけで参照を作らない。
 競合、未対応形式、範囲や文書の欠測は `type_definition_unknown` に記録し、参照や hover の表示から補わない。
 これはセレクタに対して報告された型定義位置であり、呼出式の結果型・具体化した受信者型・全実装集合ではない。
 型定義だけでは参照・実装候補・探索辺を増やさない。参照のない型観測は全件グラフの呼出記録で確認する。
