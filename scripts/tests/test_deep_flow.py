@@ -486,6 +486,35 @@ fn bridge::PREFIXnativeDestroy(_1: EnvUnowned, _2: JClass, _3: i64) -> i32 {
         self.assertEqual([(r['caller'], r['kotlin']) for r in graph['jni_flow_candidates']],
                          [(0, 1), (0, 2), (3, 1), (3, 2)])
 
+    def test_borrowed_try_and_suspend_keep_both_gaps_on_the_executing_owner(self):
+        owner = ('@owner', 0, 110)
+        graph = self.handle_graph(with_valid_caller=True, extra_rows=[
+            ('try', 'Use.kt', 46, 56, *owner, 47, 52, ''),
+            ('suspend', 'Use.kt', 48, 50, *owner)])
+        graph['kotlin']['functions'].append(dict(name='inner', path='Use.kt',
+                                                  start=46, offset=49, end=56))
+        summarize(graph)
+        summaries = graph['kotlin_flow']['by_kotlin_index']
+        outer = summaries['0']
+        self.assertTrue(outer['incomplete_control'])
+        self.assertEqual(outer['unlocated_exception_boundaries'], [0])
+        self.assertEqual(outer['exits'], [['suspend', 0]])
+        self.assertEqual(outer['control'], [])
+        inner = summaries.get('4', {})
+        self.assertNotIn('incomplete_control', inner)
+        self.assertNotIn('unlocated_exception_boundaries', inner)
+        self.assertEqual(inner.get('control', []), [])
+        self.assertEqual(inner.get('exits', []), [])
+        flow = graph['jni_handle_flow']
+        self.assertEqual(flow['unresolved'], [
+            dict(caller=0, reason='kotlin_resume_flow_not_collected'),
+            dict(caller=0, reason='kotlin_exception_flow_not_resolved')])
+        self.assertEqual([(r['caller'], r['path']) for r in flow['candidates']],
+                         [(3, 'Other.kt')])
+        self.assertEqual(set(flow['candidates'][0]['mir']['paths']), {'normal', 'unwind'})
+        self.assertEqual([(r['caller'], r['kotlin']) for r in graph['jni_flow_candidates']],
+                         [(0, 1), (0, 2), (3, 1), (3, 2)])
+
     def test_handle_rejects_unknown_suspend_flags_from_tsv(self):
         for flag in ('unknown', '', 'False'):
             with self.subTest(flag=flag):

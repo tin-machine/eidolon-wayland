@@ -43,6 +43,10 @@ def kotlin(data, *, read_ends=None):
                     # The execution owner is known, but the borrowed site is
                     # not a reliable location for the exit. Anchor at the owner.
                     summary_for(owner)['exits'].append([kind, event['owner_span'][0]])
+                elif kind == 'try':
+                    # Retain the exception boundary, not edges from borrowed offsets.
+                    summary_for(owner).setdefault('unlocated_exception_boundaries', []).append(
+                        event['owner_span'][0])
                 # A borrowed syntax span must not hide a read by the IR owner.
                 record_read_end(owner, event)
                 if 'initializer_reason' in event:
@@ -285,8 +289,9 @@ def _handle_flow(graph, invalid_ranges):
         # evidence for connecting a Kotlin exit to Rust's unwind path.
         exit_kinds = {kind for kind, _ in summary.get('exits', ())}
         resume_gap = 'suspend' in exit_kinds
-        exception_gap = ('throw' in exit_kinds or any(kind in ('exception', 'finally')
-                         for kind, _, _ in summary.get('control', ())))
+        exception_gap = ('throw' in exit_kinds or bool(summary.get('unlocated_exception_boundaries'))
+                         or any(kind in ('exception', 'finally')
+                                for kind, _, _ in summary.get('control', ())))
         if resume_gap:
             report['unresolved'].append(dict(caller=caller, reason='kotlin_resume_flow_not_collected'))
         if exception_gap:
