@@ -163,6 +163,11 @@ def kotlin_references(data, source):
                             'define', 'suspend', 'local_argument', 'unmatched_ir_call',
                             'incomplete_control'):
                 raise ValueError('unknown K2 IR event')
+            # Initializer diagnostics are not source offsets. Keep the existing
+            # control veto and separate its optional detail from numeric operands.
+            if (kind == 'incomplete_control' and len(fields) == 3 and fields[2] in (
+                    'initializer_reentry', 'initializer_unresolved', 'initializer_search_limit')):
+                scope['initializer_reason'] = fields.pop()
             if kind == 'unmatched_ir_call' and not foreign_site:
                 unmatched_sites[path, start].append((end, scope))
             events.append(dict(kind=kind, path=path, start=start, end=end,
@@ -215,10 +220,15 @@ def kotlin_references(data, source):
             if (target.get('jni_name') and target.get('jvm_static')
                     and (position_only or direct)):
                 overrun = False
-        if (conflict or overrun or path not in files or dest not in files
+        # Legacy rows have no owner-span validation. Keep invalid observations
+        # for conflict detection and caller diagnostics, never as references.
+        invalid_span = not 0 <= start < end
+        if (conflict or invalid_span or overrun or path not in files or dest not in files
                 or call is None or len(observations) != 1 or len(targets) != 1):
             if conflict or len(observations) != 1:
                 gaps[path, start] = 'k2_conflicting_observations'
+            elif invalid_span:
+                gaps[path, start] = 'k2_invalid_call_span'
             elif overrun:
                 gaps[path, start] = 'k2_call_span_mismatch'
             elif dest not in files:

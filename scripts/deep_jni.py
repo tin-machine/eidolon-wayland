@@ -47,6 +47,11 @@ def _unobserved_kotlin(data):
     return {i for i, fn in enumerate(data['functions']) if fn.get('path') not in files}
 
 
+def _method_name(fn, fallback=''):
+    # Kotlin backticks delimit the source identifier, not the JVM method name.
+    return fn.get('name', fallback).strip('`')
+
+
 def dynamic_links(graph, evidence):
     """Resolve only literal registration and static callback shapes."""
     rust = graph['rust']['functions']
@@ -60,7 +65,7 @@ def dynamic_links(graph, evidence):
         registration = 'implementation' in row
         matches = [i for i, fn in enumerate(kotlin)
                    if i not in excluded and fn.get('jvm_owner') == row['owner']
-                   and fn['name'] == row['name']
+                   and _method_name(fn) == row['name']
                    and signature(fn.get('kotlin_types', [])) == row['descriptor']]
         if len(matches) != 1:
             continue
@@ -78,7 +83,9 @@ def dynamic_links(graph, evidence):
         if registration:
             if index not in missing or not row['implementation']:
                 continue
-            candidates = [i for i, f in enumerate(rust) if f['name'] == row['implementation']]
+            implementation = row['implementation'].removeprefix('r#')
+            candidates = [i for i, f in enumerate(rust)
+                          if f['name'].removeprefix('r#') == implementation]
             if len(candidates) != 1 or rust[candidates[0]]['path'] != row['path']:
                 continue
             target = candidates[0]
@@ -111,17 +118,21 @@ def refine(graph, listings):
     rust = graph['rust']['functions']
     # Keep every namesake for inferred wrappers. Only a listed, explicit
     # export can be distinguished from a plain non-exported declaration.
-    rust_names = Counter(f['name'] for f in rust)
+    rust_names = Counter()
     plain_names = Counter()
     blocked = {r['name'] for r in graph['rust'].get('unresolved_exports', [])}
-    registrations = Counter((r['owner'], r['name'], r['descriptor'])
-                            for r in graph['rust'].get('boundaries', [])
-                            if 'implementation' in r)
+    registrations = defaultdict(list)
+    for row in graph['rust'].get('boundaries', []):
+        if 'implementation' in row:
+            registrations[row['owner'], row['name'], row['descriptor']].append(row['implementation'])
     for i, function in enumerate(rust):
+        # Preserve source spelling in the graph, but compare Rust symbol identities.
+        symbol = function['name'].removeprefix('r#')
+        rust_names[symbol] += 1
         if 'export' not in function or function['export'] is not None:
-            exports[function['name']].append(i)
+            exports[symbol].append(i)
         elif not function.get('export_unknown') and not function.get('partial_file'):
-            plain_names[function['name']] += 1
+            plain_names[symbol] += 1
     declarations = defaultdict(list)
     kotlin = graph['kotlin']['functions']
     excluded = _unobserved_kotlin(graph['kotlin'])
@@ -139,10 +150,15 @@ def refine(graph, listings):
                 unresolved.append(dict(name=short, kotlin=index, reason=reason))
 
             fn = kotlin[index]
+            # The source parameter list omits the JVM Continuation and cannot
+            # establish a direct static binding, even without a JVM listing.
+            if fn.get('suspend'):
+                reject('unsupported_suspend_jni')
+                continue
             sig = signature(fn.get('kotlin_types', []))
             possible = [m for owner, m in methods[short]
                         if owner == fn.get('jvm_owner', owner)
-                        and m['name'] == fn.get('name', m['name']).strip('`')]
+                        and m['name'] == _method_name(fn, m['name'])]
             if not possible and fn.get('jvm_owner') in evidence:
                 reject('missing_native_in_listing')
                 continue
@@ -189,9 +205,12 @@ def refine(graph, listings):
             if count > 1 or blocked.intersection(identities):
                 reject('ambiguous_or_unsupported_rust_export')
                 continue
-            registered = registrations[fn.get('jvm_owner'), fn.get('name'), sig]
-            if registered > 1 or (registered and count):
+            registered = registrations[fn.get('jvm_owner'), _method_name(fn), sig]
+            if len(registered) > 1 or (registered and count):
                 reject('ambiguous_jni_registration')
+                continue
+            if registered == [None]:
+                reject('unresolved_registration_pointer')
                 continue
             targets = [(name, r) for name in names for r in exports[name]]
             if len(targets) != 1:

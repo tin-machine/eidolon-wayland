@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 
 
-def kotlin(data):
+def kotlin(data, *, read_ends=None):
     by_path = defaultdict(list)
     for i, fn in enumerate(data['functions']):
         by_path[fn['path']].append((i, fn))
@@ -15,6 +15,11 @@ def kotlin(data):
 
     def summary_for(index):
         return summaries.setdefault(str(index), dict(control=[], data=[], exits=[]))
+
+    def record_read_end(index, event):
+        # Bounds can veto a transfer without establishing a def-use edge.
+        if read_ends is not None and event['kind'] == 'read' and 'end' in event:
+            read_ends[index, event['start']].append(event['end'])
 
     # Rejected observations outside the K2 file set carry no flow facts,
     # but an observed unmatched call still vetoes a complete caller summary.
@@ -34,6 +39,11 @@ def kotlin(data):
                 # function. Veto its actual owner without inventing CFG edges.
                 key = 'unmatched_ir_call' if kind == 'unmatched_ir_call' else 'incomplete_control'
                 summary_for(owner)[key] = True
+                # A borrowed syntax span must not hide a read by the IR owner.
+                record_read_end(owner, event)
+                if 'initializer_reason' in event:
+                    summary_for(owner).setdefault('initializer_boundaries', []).append(
+                        [pos, event['initializer_reason']])
                 continue
         if index is None:
             unmapped += 1
@@ -59,12 +69,16 @@ def kotlin(data):
         summary = summary_for(index)
         if kind in ('unmatched_ir_call', 'incomplete_control'):
             summary[kind] = True
+            if 'initializer_reason' in event:
+                summary.setdefault('initializer_boundaries', []).append(
+                    [pos, event['initializer_reason']])
             if 'rejected_target' in event:
                 summary.setdefault('rejected_targets', []).append(event['rejected_target'])
         elif kind == 'local_argument':
             summary.setdefault('direct_arguments', []).append(
                 [pos, event.get('end', -1), *map(int, operands)])
         elif kind in ('read', 'write', 'define'):
+            record_read_end(index, event)
             operand = int(operands[0])
             if operand >= 0:
                 source, target = (pos, operand) if kind == 'write' else (operand, pos)
@@ -263,6 +277,12 @@ def _handle_flow(graph, invalid_ranges):
             continue
         missing = next((key for key in ('unmatched_ir_call', 'incomplete_control',
                                         'unmapped_ir_event') if summary.get(key)), None)
+        if missing == 'incomplete_control':
+            # Preserve the existing reentry veto, but distinguish an opaque or
+            # truncated initializer search from an observed path to the caller.
+            missing = next((reason for _, reason in summary.get('initializer_boundaries', ())
+                            if reason in ('initializer_unresolved', 'initializer_search_limit')),
+                           missing)
         if missing:
             report['unresolved'].append(dict(caller=caller, reason=missing))
             continue
@@ -270,7 +290,7 @@ def _handle_flow(graph, invalid_ranges):
             report['unresolved'].append(dict(caller=caller, reason='missing_resolved_k2_creation'))
             continue
         # Preserve the handle diagnostics when an out-of-scope transfer was withheld.
-        if bounds in ('before_caller', 'after_caller'):
+        if bounds in ('before_caller', 'after_caller', 'after_syntax', 'invalid_argument_read'):
             reason = ('invalid_creation_range' if bounds == 'before_caller'
                       else 'missing_same_local_argument')
             report['unresolved'].append(dict(caller=caller, reason=reason))
@@ -311,6 +331,7 @@ def _handle_flow(graph, invalid_ranges):
         read_end = span_ends.get((fn['path'], 'read', arg), -1)
         if (reads != [(local, arg)]
                 or not destroy_at < arg < read_end <= destroy_end <= fn['end']
+                or read_end > destroy_call.get('syntax_end', destroy_end)
                 or len(direct) != 1 or len(direct[0]) != 7
                 or direct[0][:6] != [destroy_at, destroy_end, 1, arg, local, create_at]
                 or not fn['start'] <= direct[0][6] <= fn['offset']):
@@ -335,9 +356,48 @@ def _handle_flow(graph, invalid_ranges):
     return report
 
 
+def _direct_argument_spans(graph, read_ends):
+    """Collect known read bounds for argument vetoes, not local identity proofs."""
+    sites = defaultdict(list)
+    summaries = graph.get('kotlin_flow', {}).get('by_kotlin_index', {})
+    for index, summary in summaries.items():
+        for row in summary.get('direct_arguments', ()):
+            if len(row) < 5:
+                continue
+            site, _, slot, start, local = row[:5]
+            caller = int(index)
+            path = graph['kotlin']['functions'][caller]['path']
+            sites[path, start, local].append((caller, site, slot))
+    spans = defaultdict(set)
+    for event in graph['kotlin'].get('ir_events', ()):
+        if event['kind'] != 'read' or 'end' not in event:
+            continue
+        start = event['start']
+        key = (event['path'], start, int(event['operands'][0]))
+        # Keep every matching end so a duplicate cannot hide an overrun.
+        for caller, site, slot in sites.get(key, ()):
+            spans[caller, site].add((slot, start, event['end']))
+    # A missing local_argument must not hide an invalid read. The caller
+    # index also scopes the file. Only a unique explicit slot can use this
+    # positional fallback; it never supplies a missing direct_arguments row.
+    slots = {}
+    for call in graph['kotlin']['calls']:
+        for slot, start in enumerate(call.get('argument_offsets', ())[1:], 1):
+            key = (call['caller'], start)
+            if key in read_ends:
+                slots[key] = None if key in slots else (call['offset'], slot)
+    for key, match in slots.items():
+        if match is not None:
+            caller, start = key
+            site, slot = match
+            spans[caller, site].update((slot, start, stop) for stop in read_ends[key])
+    return spans
+
+
 def summarize(graph):
+    read_ends = defaultdict(list)
     if 'ir_events' in graph['kotlin']:
-        graph['kotlin_flow'] = kotlin(graph['kotlin'])
+        graph['kotlin_flow'] = kotlin(graph['kotlin'], read_ends=read_ends)
     for key, mir in graph.get('mir', {}).get('by_rust_index', {}).items():
         blocks = mir['blocks']
         summary = dict(events=dict(Counter(event[0] for b in blocks for event in b['events'])),
@@ -352,6 +412,7 @@ def summarize(graph):
             links[link['kotlin']].append(link)
     transfers = []
     invalid_ranges = {}
+    direct_spans = _direct_argument_spans(graph, read_ends)
     for call in graph['kotlin']['calls']:
         if (call['resolution'] != 'k2_ir_reference' or len(call.get('candidates', [])) != 1
                 or call.get('candidate_count', 1) != 1):
@@ -382,8 +443,9 @@ def summarize(graph):
         caller_end = fn.get('end')
         # Older observations without ir_end still have the caller's exclusive bound.
         end = call.get('ir_end', caller_end)
+        last_start = max(offset, *args)
         if (args[0] > offset or any(x <= offset for x in args[1:])
-                or (end is not None and max(offset, *args) >= end)):
+                or (end is not None and last_start >= end)):
             invalid_ranges[key] = 'invalid_call'
             continue
         if args[0] < fn.get('start', 0):
@@ -391,6 +453,20 @@ def summarize(graph):
             continue
         if caller_end is not None and end > caller_end:
             invalid_ranges[key] = 'after_caller'
+            continue
+        # A direct IR call may extend past the syntax expression. Preserve
+        # its original end, but never take argument offsets from that suffix.
+        syntax_end = call.get('syntax_end')
+        if syntax_end is not None and last_start >= syntax_end:
+            invalid_ranges[key] = 'after_syntax'
+            continue
+        # A known direct read must fit completely inside both call spans.
+        # Slot zero is the receiver, not an explicit JNI argument.
+        if any(0 < slot < len(args) and args[slot] == start
+               and (stop <= start or (end is not None and stop > end)
+                    or (syntax_end is not None and stop > syntax_end))
+               for slot, start, stop in direct_spans.get((call['caller'], offset), ())):
+            invalid_ranges[key] = 'invalid_argument_read'
             continue
         transfer = dict(caller=call['caller'], call_offset=call['offset'], kotlin=decl,
                         rust=link['rust'], nested=call['nested'], result_type=call['result_type'],

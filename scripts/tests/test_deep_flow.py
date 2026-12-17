@@ -20,7 +20,7 @@ class FlowTests(unittest.TestCase):
                      destroy_suspend='false', destroy_end=86, local_end=86, read_end=85,
                      caller_start=0, with_valid_caller=False, create_suspend='false',
                      extra_rust=(), extra_mir=b'', create_tag=(), destroy_tag=(),
-                     normal_unwind=b'unwind terminate(abi)'):
+                     normal_unwind=b'unwind terminate(abi)', destroy_syntax_end=86):
         owner = 'io/github/tinmachine/eidolon/NativeBridge'
         prefix = 'Java_' + owner.replace('/', '_') + '_'
         functions = [dict(name='use', path='Use.kt', start=caller_start, offset=4, end=110)]
@@ -37,7 +37,7 @@ class FlowTests(unittest.TestCase):
         kotlin = dict(functions=functions, sources={'Use.kt': 'a', 'NativeBridge.kt': 'b'},
                       calls=[dict(caller=0, offset=offset, nested=False, resolution='unresolved',
                                   candidates=[], candidate_count=0, syntax_end=end)
-                             for offset, end in ((30, 45), (70, 86))])
+                             for offset, end in ((30, 45), (70, destroy_syntax_end))])
         graph = dict(kotlin=kotlin, rust=dict(functions=rust + list(extra_rust)))
         rows = [('file', 'Use.kt'), ('file', 'NativeBridge.kt'),
                 ('define', 'Use.kt', 12, define_end, 30),
@@ -194,7 +194,10 @@ fn bridge::PREFIXnativeDestroy(_1: EnvUnowned, _2: JClass, _3: i64) -> i32 {
                 (87, 86, 85),
                 (80, 80, 85),  # Matching spans, argument outside the call.
                 (86, 86, 87),  # The read starts inside but ends outside.
+                (100, 100, 87),  # Inside IR, but past the syntax end of 86.
                 (86, 86, 84),  # Empty read span.
+                (86, 86, 83),  # Reversed read span.
+                (85, 85, 86),  # Inside syntax, but past the IR call end.
                 (111, 111, 85)):  # Call outside the enclosing function.
             with self.subTest(destroy_end=destroy_end, local_end=local_end, read_end=read_end):
                 graph = self.handle_graph(destroy_end=destroy_end, local_end=local_end,
@@ -206,6 +209,98 @@ fn bridge::PREFIXnativeDestroy(_1: EnvUnowned, _2: JClass, _3: i64) -> i32 {
                 else:
                     self.assertEqual(graph['jni_handle_flow']['unresolved'],
                                      [dict(caller=0, reason='missing_same_local_argument')])
+
+                if not 84 < read_end <= min(destroy_end, 86):
+                    # Reject the entire destroy transfer, not just the handle join.
+                    self.assertEqual([(r['kotlin'], r['argument_to_rust'])
+                                      for r in graph['jni_flow_candidates']],
+                                     [(1, [[43, 2]])])
+
+    def test_direct_creation_read_bounds_are_scoped_to_the_source_file(self):
+        rows = []
+        for path, read_end in (('Use.kt', 46), ('Other.kt', 45)):
+            rows.extend([('local_argument', path, 30, 55, 1, 43, 6, -1, 0),
+                         ('read', path, 43, read_end, 6)])
+        graph = self.handle_graph(create_end=55, define_end=55,
+                                  with_valid_caller=True, extra_rows=rows)
+        summarize(graph)
+        # Both reads fit in IR. Only Other.kt ends at the exclusive syntax bound.
+        self.assertEqual([(r['caller'], r['kotlin'], r['argument_to_rust'])
+                          for r in graph['jni_flow_candidates']],
+                         [(0, 2, [[84, 2]]), (3, 1, [[43, 2]]), (3, 2, [[84, 2]])])
+        flow = graph['jni_handle_flow']
+        self.assertEqual(flow['unresolved'], [dict(caller=0, reason='invalid_creation_range')])
+        self.assertEqual([(r['caller'], r['path']) for r in flow['candidates']],
+                         [(3, 'Other.kt')])
+
+    def test_creation_read_bounds_without_local_argument(self):
+        for call_end, bad_end, good_end in (
+                (55, 46, 45),  # Past syntax versus exactly at the syntax end.
+                (44, 45, 44),  # Past IR versus exactly at the IR end.
+                (55, 43, 45),  # Empty read.
+                (55, 42, 45)):  # Reversed read.
+            with self.subTest(call_end=call_end, bad_end=bad_end):
+                graph = self.handle_graph(create_end=call_end, define_end=55,
+                    with_valid_caller=True, extra_rows=[
+                        ('read', 'Use.kt', 43, bad_end, 6),
+                        ('read', 'Other.kt', 43, good_end, 6)])
+                summarize(graph)
+                summaries = graph['kotlin_flow']['by_kotlin_index']
+                for caller in ('0', '3'):
+                    self.assertEqual([r[0] for r in summaries[caller]['direct_arguments']], [70])
+                self.assertEqual([(r['caller'], r['kotlin'], r['argument_to_rust'])
+                                  for r in graph['jni_flow_candidates']],
+                                 [(0, 2, [[84, 2]]), (3, 1, [[43, 2]]), (3, 2, [[84, 2]])])
+                flow = graph['jni_handle_flow']
+                self.assertEqual(flow['unresolved'],
+                                 [dict(caller=0, reason='invalid_creation_range')])
+                self.assertEqual([(r['caller'], r['path']) for r in flow['candidates']],
+                                 [(3, 'Other.kt')])
+
+    def test_read_without_local_argument_is_scoped_to_its_caller(self):
+        graph = self.handle_graph(create_end=55, define_end=55, extra_rows=[
+            ('read', 'Use.kt', 43, 46, '@owner', 38, 50, 6)])
+        graph['kotlin']['functions'].append(dict(name='inner', path='Use.kt',
+                                                  start=38, offset=42, end=50))
+        summarize(graph)
+        summaries = graph['kotlin_flow']['by_kotlin_index']
+        self.assertIn(['read', 6, 43], summaries['3']['data'])
+        self.assertNotIn(['read', 6, 43], summaries['0']['data'])
+        self.assertEqual([(r['kotlin'], r['argument_to_rust'])
+                          for r in graph['jni_flow_candidates']],
+                         [(1, [[43, 2]]), (2, [[84, 2]])])
+        self.assertEqual(graph['jni_handle_flow']['unresolved'], [])
+        self.assertEqual([r['caller'] for r in graph['jni_handle_flow']['candidates']], [0])
+
+    def test_borrowed_read_bounds_follow_the_executing_ir_owner(self):
+        outer = ('@owner', 0, 110)
+        inner = ('@owner', 38, 50)
+        both = [(1, [[43, 2]]), (2, [[84, 2]])]
+        for read_owner, end, transfers, reason in (
+                (outer, 46, both[1:], 'invalid_creation_range'),
+                (outer, 45, both, 'incomplete_control'),
+                (inner, 46, both, None)):
+            with self.subTest(read_owner=read_owner, end=end):
+                graph = self.handle_graph(create_end=55, define_end=55,
+                    create_tag=outer, destroy_tag=outer, extra_rows=[
+                        ('read', 'Use.kt', 43, end, *read_owner, 6)])
+                graph['kotlin']['functions'].append(dict(name='inner', path='Use.kt',
+                                                          start=38, offset=42, end=50))
+                summarize(graph)
+                summaries = graph['kotlin_flow']['by_kotlin_index']
+                self.assertEqual([r[0] for r in summaries['0']['direct_arguments']], [70])
+                self.assertNotIn(['read', 6, 43], summaries['0']['data'])
+                self.assertEqual(summaries.get('3', {}).get('data', []),
+                                 [['read', 6, 43]] if read_owner == inner else [])
+                self.assertEqual(summaries['0'].get('incomplete_control', False),
+                                 read_owner == outer)
+                self.assertEqual([(r['kotlin'], r['argument_to_rust'])
+                                  for r in graph['jni_flow_candidates']], transfers)
+                flow = graph['jni_handle_flow']
+                self.assertEqual(flow['unresolved'],
+                                 [dict(caller=0, reason=reason)] if reason else [])
+                self.assertEqual([r['caller'] for r in flow['candidates']],
+                                 [] if reason else [0])
 
     def test_handle_requires_creation_inside_definition_from_tsv(self):
         for options in (
@@ -249,6 +344,33 @@ fn bridge::PREFIXnativeDestroy(_1: EnvUnowned, _2: JClass, _3: i64) -> i32 {
         summarize(graph)
         self.assertEqual([(r['kotlin'], r['argument_to_rust'])
                           for r in graph['jni_flow_candidates']], [(1, [[43, 2]]), (2, [[84, 2]])])
+
+    def test_jni_transfer_requires_arguments_inside_syntax_bounds(self):
+        # Extended IR ends alone do not invalidate direct calls or get clipped.
+        graph = self.handle_graph(create_end=55, define_end=55,
+                                  destroy_end=100, local_end=100)
+        summarize(graph)
+        self.assertEqual([(r['kotlin'], r['call_end'], r['argument_to_rust'])
+                          for r in graph['jni_flow_candidates']],
+                         [(1, 55, [[43, 2]]), (2, 100, [[84, 2]])])
+        self.assertEqual(graph['jni_handle_flow']['unresolved'], [])
+        self.assertEqual([r['caller'] for r in graph['jni_handle_flow']['candidates']], [0])
+
+        # Both the exclusive syntax end and positions beyond it are invalid.
+        # The destroy read and local_argument still agree with the IR call.
+        for options, remaining, reason in (
+                (dict(create_end=55, define_end=55, create_args='17,45'),
+                 2, 'invalid_creation_range'),
+                (dict(create_end=55, define_end=55, create_args='17,50'),
+                 2, 'invalid_creation_range'),
+                (dict(destroy_syntax_end=84), 1, 'missing_same_local_argument'),
+                (dict(destroy_syntax_end=80), 1, 'missing_same_local_argument')):
+            with self.subTest(options=options):
+                graph = self.handle_graph(**options)
+                self.assert_no_handle(graph)
+                self.assertEqual([r['kotlin'] for r in graph['jni_flow_candidates']], [remaining])
+                self.assertEqual(graph['jni_handle_flow']['unresolved'],
+                                 [dict(caller=0, reason=reason)])
 
     def test_jni_transfer_requires_caller_bounds(self):
         for options, remaining, reason in (
@@ -591,6 +713,30 @@ fn bridge::PREFIXnativeDestroy(_1: EnvUnowned, _2: JClass, _3: i64) -> i32 {
                 self.assertEqual(graph['jni_handle_flow']['unresolved'],
                                  [dict(caller=0, reason='mismatched_ir_owner')])
                 self.assertEqual([r['kotlin'] for r in graph['jni_flow_candidates']], [1, 2])
+
+    def test_initializer_diagnostics_veto_only_the_affected_handle_join(self):
+        for detail, reason in (('initializer_reentry', 'incomplete_control'),
+                               ('initializer_unresolved', 'initializer_unresolved'),
+                               ('initializer_search_limit', 'initializer_search_limit')):
+            with self.subTest(detail=detail):
+                graph = self.handle_graph(with_valid_caller=True, extra_rows=[
+                    ('incomplete_control', 'Use.kt', 17, 29, '@owner', 0, 110, detail)])
+                summarize(graph)
+                event = next(e for e in graph['kotlin']['ir_events']
+                             if e['kind'] == 'incomplete_control')
+                self.assertEqual(event['initializer_reason'], detail)
+                self.assertEqual(event['operands'], [])
+                summaries = graph['kotlin_flow']['by_kotlin_index']
+                self.assertTrue(summaries['0']['incomplete_control'])
+                self.assertEqual(summaries['0']['initializer_boundaries'], [[17, detail]])
+                self.assertNotIn('initializer_boundaries', summaries['3'])
+                self.assertEqual([(r['caller'], r['kotlin'])
+                                  for r in graph['jni_flow_candidates']],
+                                 [(0, 1), (0, 2), (3, 1), (3, 2)])
+                flow = graph['jni_handle_flow']
+                self.assertEqual(flow['unresolved'], [dict(caller=0, reason=reason)])
+                self.assertEqual([(r['caller'], r['path']) for r in flow['candidates']],
+                                 [(3, 'Other.kt')])
 
     def test_independent_object_boundary_rejects_only_its_handle_caller(self):
         graph = self.handle_graph(with_valid_caller=True, extra_rows=[

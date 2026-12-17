@@ -101,6 +101,26 @@ JNI は明示的な object の external と Rust の no_mangle wrapper、リテ�
 compatible_shape は引数と戻り型の単純な形状比較であり、ABI の証明ではない。
 `jni_flow_candidates` は対応する K2 呼出の引数 offset → Rust 仮引数番号（環境と class を含む）と戻り先の候補。
 
+ハンドル結合では、object の初期化ブロック、フィールド初期化式、コンストラクタ本体から、同じ K2 モジュール内の
+本体を確認できる final・非 suspend 関数を、object ごとに最大32宣言まで探索する。
+委譲コンストラクタの実引数も探索する。`Any` 以外の上位型の初期化本体は解析せず、
+引数等から再入経路を確認できない場合も `initializer_unresolved` として結合を拒否する。
+JVM の default method に伴う初期化を見落とさないよう、実装インターフェースもこの対象とする。
+実際にその初期化が発生するかどうかは判定しない。
+トップレベル補助関数では JVM のファイルクラス初期化を考慮し、宣言ファイルの初期化式も
+object ごとに各ファイル一度だけ探索する。そこから到達する関数にも同じ32宣言の上限を適用する。
+宣言を初めて発見した時だけ探索待ちに加え、循環で再訪しても再展開しない。関数の既定引数式も
+保守的に含めるが、宣言しただけの関数・lambda の本体は実行済みと扱わない。
+同じ receiver の external `nativeCreate` / `nativeDestroy` は探索の終端で、JNI の照合は別に行う。
+初期化から呼出元へ到達する候補は `initializer_reentry`、動的な呼出先・外部関数・別 object の初期化等を
+区別できない場合は `initializer_unresolved`、上限到達は `initializer_search_limit` として
+`kotlin_flow.by_kotlin_index` の `initializer_boundaries` に受信側の位置とともに残す。
+引数経由などで object の直接取得がない場合も、解決済みの external `nativeCreate` / `nativeDestroy` の
+所属 object から初期化経路を照合する。この場合の境界位置には JNI 呼出位置を用いる。
+いずれも `incomplete_control` とし、個々の JNI 参照・転送を消さずにハンドル結合を拒否する。
+内部に suspend 呼出のない suspend 関数も直接の局所変数受け渡しの根拠にはしない。
+この判定には更新後のプラグインによる K2 観測の再生成が必要で、初期化の実行順や再帰の発生、解放の成功を証明しない。
+
 ### 欠測と構成差の読み方
 
 全件の `semantic_scope` と各言語の `lsif_files` / `k2_files` で入力の有無と観測範囲を区別する。
@@ -109,10 +129,14 @@ compatible_shape は引数と戻り型の単純な形状比較であり、ABI �
 `syntax_only` に分離して探索辺にはしない。slice の `reference_gaps` は候補なしの呼出の理由別件数。
 LSIF の既知の呼出位置に文書の欠落・不一致を含む参照があれば、正常な参照が併存しても
 `lsif_reference_document_mismatch` とし、実装候補を確定しない。
+`@owner` のない旧形式の K2 呼出も、空・逆転した範囲は `k2_invalid_call_span` として未解決にし、参照や結果型の根拠にしない。
 K2 の呼出観測が同じ開始位置の構文呼出の末尾を越える場合は原則 `k2_call_span_mismatch` とし、
 外側の演算子の宣言や結果型を内側の呼出に付与しない。外側の式と開始位置を共有しない直接の文・
 初期化式で、一意な同名の `@JvmStatic external` 宣言に対応する場合だけは参照を残す。
 この場合も IR の末尾を構文末尾に丸めず、呼出元の範囲を越える JNI 転送は棄却する。
+明示引数の開始位置はセレクタより後で、IR と既知の構文呼出の両方の排他的終端より前に限る。
+直接引数の局所変数読取を K2 の `local_argument` と `read` で照合できる場合は、JNI 転送でも読取範囲全体を検査する。空・逆転した読取や、IR または既知の構文呼出の終端を越える読取は転送・ハンドル結合に使わない。読取末尾と排他的終端の一致は許容する。
+`local_argument` が欠測していても、同じファイル・呼出元で明示引数の開始位置が一つのスロットだけに対応する場合は、既知の `read` の範囲不整合を転送の棄却根拠にする。位置の一致だけで同一変数の受け渡しを認定せず、読取観測の欠測だけでも転送を棄却しない。
 `k2_files` がある場合は、未観測ファイルの IR イベントを関数要約から除外し、除外数があれば
 `ir_events_outside_k2_files` に記録する。未観測の external 宣言は `k2_file_missing` とし、
 静的 JNI・動的登録・callback の探索辺に使わない。K2 入力がない場合の構文候補は従来どおり残す。

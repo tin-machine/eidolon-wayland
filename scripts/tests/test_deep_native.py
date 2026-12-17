@@ -709,6 +709,12 @@ fn bind(env: Env) {
                 ('two registrations', '', registration + registration),
                 ('pointer alias', '', 'let alias = imp;\n' + registration.replace('imp as', 'alias as')),
                 ('shadowed pointer', '', 'let imp = other;\n' + registration),
+                ('if let binding', '', 'if let Some(r#imp) = load() {\n' + registration + '}\n'),
+                ('match arm binding', '', 'match load() { Some(r#imp) => {\n'
+                 + registration + '}, _ => {} }\n'),
+                ('block import alias', '', registration + 'use other::function as r#imp;\n'),
+                ('different registration type', '',
+                 registration.replace('NativeMethod {', 'other::jni::NativeMethod {')),
                 ('qualified pointer', '', registration.replace('imp as', 'other::imp as')),
                 ('other module', 'mod other { ' + implementation + '}\n', registration),
                 ('callback to native', '', callback),
@@ -756,6 +762,186 @@ fn bind(env: Env) {
                          ['dynamic_unknown'])
         self.assertFalse(suspended['jni_candidates'])
         self.assertFalse(suspended['jni_flow_candidates'])
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_competing_jni_spellings_veto_paths_and_argument_transfers(self):
+        decl = '@JvmStatic external fun nativeDestroy(handle: Long): Int'
+        quoted = decl.replace('nativeDestroy', '`nativeDestroy`')
+        suspended = decl.replace('external fun', 'external suspend fun')
+        macro = STATUS_RULE + STATUS_CALL
+        implementation = 'extern "system" fn imp(_: EnvUnowned, _: JClass, x: jlong) -> jint { 0 }\n'
+        registration = ('env.register_native_methods("' + BRIDGE_OWNER + '", &[NativeMethod {\n'
+                        '    name: "nativeDestroy".into(), sig: "(J)I".into(), fn_ptr: imp as *mut _\n'
+                        '}]);\n')
+        spaced = registration.replace('"nativeDestroy".into()', '"nativeDestroy" .into()')
+        commented = spaced.replace('&[NativeMethod', '/* methods */ &[NativeMethod')
+        multiline = spaced.replace('"(J)I".into()', '"(J)I" /* sig */\n . into ( )')
+        qualified = registration.replace('NativeMethod {', 'jni :: NativeMethod {')
+        commented_type = registration.replace('NativeMethod {', 'jni:: /* methods */ NativeMethod {')
+        raw_name = spaced.replace('"nativeDestroy"', 'r#"nativeDestroy"#')
+        raw_sig = registration.replace('"(J)I"', 'r"(J)I"')
+        raw_owner = registration.replace('"' + BRIDGE_OWNER + '"', 'r##"' + BRIDGE_OWNER + '"##')
+        raw_fields = [(f'raw field {key}', registration.replace(f'{key}:', f'r#{key}:'))
+                      for key in ('name', 'sig', 'fn_ptr')]
+
+        def bind(body):
+            return implementation + 'fn bind(env: Env) {\n' + body + '}\n'
+
+        listing = (b'class io.github.tinmachine.eidolon.NativeBridge {\n'
+                   b'  public static native int nativeDestroy(long);\n'
+                   b'    descriptor: (J)I\n}\n')
+        blocked = 'ambiguous_or_unsupported_rust_export'
+        conflict = 'ambiguous_jni_registration'
+        cases = [
+            ('unique macro', macro, decl, None),
+            ('unique direct', STATUS_DIRECT, decl, None),
+            ('long macro', macro + STATUS_CALL.replace(DESTROY, DESTROY + '__J'), decl, blocked),
+            ('raw export', macro + STATUS_DIRECT.replace(DESTROY, 'r#' + DESTROY), decl, blocked),
+            ('raw shadow', bind('let r#imp = other;\n' + registration), decl,
+             'unresolved_registration_pointer'),
+            ('shorthand shadow', bind('let P { r#imp } = load();\n' + registration), decl,
+             'unresolved_registration_pointer'),
+            ('outer block shadow', bind('let r#imp = other;\n{\n' + registration + '}\n'), decl,
+             'unresolved_registration_pointer'),
+            ('nested initializer shadow', bind('let result = { let r#imp = other;\n'
+                                               + registration + '};\n'), decl,
+             'unresolved_registration_pointer'),
+            ('parameter shadow', bind(registration).replace('env: Env', 'env: Env, r#imp: Ptr'),
+             decl, 'unresolved_registration_pointer'),
+            ('const parameter shadow', bind(registration).replace(
+                'fn bind(', 'fn bind<const r#imp: usize>('), decl,
+             'unresolved_registration_pointer'),
+            ('active loop binding', bind('for r#imp in items {\n' + registration + '}\n'),
+             decl, 'unresolved_registration_pointer'),
+            ('spaced registration', macro + bind(spaced), decl, conflict),
+            ('spaced registration type', macro + bind(qualified), decl, conflict),
+            ('commented registration type', macro + bind(commented_type), decl, conflict),
+            ('commented type with opaque pointer', macro + bind(
+                commented_type.replace('imp as', 'other::imp as')), decl, conflict),
+            ('raw registration name', macro + bind(raw_name), decl, conflict),
+            ('raw name with opaque pointer', macro + bind(
+                raw_name.replace('imp as', 'other::imp as')), decl, conflict),
+            ('raw registration descriptor', macro + bind(raw_sig), decl, conflict),
+            ('raw descriptor with opaque pointer', macro + bind(
+                raw_sig.replace('imp as', 'other::imp as')), decl, conflict),
+            ('raw registration owner', macro + bind(raw_owner), decl, conflict),
+            ('commented argument list', macro + bind(commented), decl, conflict),
+            ('commented argument list with opaque pointer', macro + bind(
+                commented.replace('imp as', 'other::imp as')), decl, conflict),
+            ('opaque pointer with known key', STATUS_DIRECT + bind(
+                multiline.replace('imp as', 'other::imp as')), decl, conflict),
+            ('commented alias', macro + '#[unsafe(export_name = /* alias */ "' + DESTROY
+             + '")]\nfn alias() {}\n', decl, blocked),
+            ('commented raw alias', macro + '#[unsafe(export_name = /* alias */ r##"' + DESTROY
+             + '"##)]\nfn alias() {}\n', decl, blocked),
+            ('quoted registration conflict', macro + bind(registration), quoted, conflict),
+            ('suspend macro', macro, suspended, 'unsupported_suspend_jni'),
+            ('suspend direct', STATUS_DIRECT, suspended, 'unsupported_suspend_jni'),
+        ]
+        for label, body in raw_fields:
+            cases.append((label, macro + bind(body), decl, conflict))
+        for name in (DESTROY, DESTROY + '__J'):
+            for invocation in (f'status_entry![{name}, destroy];',
+                               f'status_entry!{{{name}, destroy}}'):
+                cases.append((invocation, macro + invocation + '\n', decl, blocked))
+        for label, rust, declaration, reason in cases:
+            with self.subTest(label=label):
+                is_suspend = declaration == suspended
+                use = ('package io.github.tinmachine.eidolon\n'
+                       + ('suspend ' if is_suspend else '')
+                       + 'fun use() = NativeBridge.nativeDestroy(1L)\n')
+                (self.repo / 'Use.kt').write_text(use)
+                rev = self.status_fixture(rust, declaration)
+                bridge = (self.repo / 'NativeBridge.kt').read_text()
+                arg = use.index('1L')
+                ir = (k2_row('file', 'Use.kt') + k2_row('file', 'NativeBridge.kt')
+                      + k2_row('call', 'Use.kt', use.index('nativeDestroy'), use.rindex(')') + 1,
+                               'NativeBridge.kt', bridge.index('fun '), 'nativeDestroy',
+                               'kotlin.Int', str(is_suspend).lower(),
+                               f"{use.index('NativeBridge')},{arg}"))
+                inputs = {'kotlin.tsv': ir, 'bridge.javap': listing}
+                source = json.loads(self.cli())
+                graph = self.compiler_fixture(rev, 'jni-conflicts', inputs)
+                for result in (source, graph):
+                    self.assertEqual([(r['name'], r['reason']) for r in result['jni_unresolved']],
+                                     [(DESTROY, reason)] if reason else [])
+                    self.assertEqual(len(result['jni_candidates']), int(reason is None))
+                if declaration == decl:
+                    self.assertEqual(graph['kotlin']['calls'][0]['resolution'], 'k2_ir_reference')
+                if reason is None:
+                    transfer, = graph['jni_flow_candidates']
+                    self.assertEqual(transfer['argument_to_rust'], [[arg, 2]])
+                    self.assertEqual(transfer['rust'], graph['jni_candidates'][0]['rust'])
+                    continue
+                self.assertFalse(graph['jni_flow_candidates'])
+                self.assertFalse(graph['jni_handle_flow']['candidates'])
+                self.assertFalse(source['jni_flow_candidates'])
+                shadowed = reason == 'unresolved_registration_pointer'
+                if shadowed:
+                    for result in (source, graph):
+                        boundary, = result['rust']['boundaries']
+                        self.assertIsNone(boundary['implementation'])
+                        self.assertEqual(boundary['resolution'], 'dynamic_unknown')
+                if reason == conflict:
+                    boundary, = graph['rust']['boundaries']
+                    self.assertEqual((boundary['owner'], boundary['name'], boundary['descriptor']),
+                                     (BRIDGE_OWNER, 'nativeDestroy', '(J)I'))
+                    self.assertEqual(boundary['resolution'], 'dynamic_unknown')
+                    self.assertEqual(boundary['implementation'],
+                                     None if 'other::imp' in rust else 'imp')
+                target = 'imp' if shadowed else DESTROY
+                index = next(i for i, fn in enumerate(graph['rust']['functions'])
+                             if fn['name'] == target)
+                kotlin = graph['jni_unresolved'][0]['kotlin']
+                for symbol, direction in [(f'kotlin:{kotlin}', 'out'), (f'rust:{index}', 'in')]:
+                    opts = ('--revision', rev, '--symbol', symbol, '--direction', direction)
+                    for sliced in (json.loads(self.cli(*opts)),
+                                   self.compiler_fixture(rev, 'jni-conflicts', inputs, *opts)):
+                        self.assertFalse(sliced['edges'])
+                        self.assertEqual(list(sliced['nodes']), [symbol])
+
+        # A let is not visible before its declaration, in its own initializer,
+        # or beyond the block that introduces it.
+        for label, body in [
+                ('later let', registration + 'let r#imp = other;\n'),
+                ('finished sibling block', '{ let r#imp = other; }\n' + registration),
+                ('own initializer', 'let r#imp = ' + registration),
+                ('ordinary function reference', 'observe(imp);\n' + registration),
+                ('initializer reference', 'let saved = r#imp;\n' + registration),
+                ('finished loop binding', 'for r#imp in items {}\n' + registration),
+                ('loop iterator reference', 'for item in [imp] {\n' + registration + '}\n'),
+                ('finished conditional binding', 'if let Some(r#imp) = load() {}\n' + registration),
+                ('other match arm binding', 'match load() { Some(r#imp) => {}, _ => {\n'
+                 + registration + '} }\n'),
+                ('commented registration', commented),
+                ('spaced registration type', qualified),
+                ('commented registration type', commented_type),
+                ('raw registration name', raw_name),
+                ('raw registration descriptor', raw_sig),
+                ('raw registration owner', raw_owner),
+                *raw_fields]:
+            with self.subTest(label=label):
+                self.status_fixture(bind(body))
+                graph = json.loads(self.cli())
+                boundary, = graph['rust']['boundaries']
+                self.assertEqual((boundary['implementation'], boundary['resolution']),
+                                 ('imp', 'registration_candidate'))
+                link, = graph['jni_candidates']
+                self.assertEqual(link['resolution'], 'registration_candidate')
+                self.assertEqual(graph['rust']['functions'][link['rust']]['name'], 'imp')
+                self.assertFalse(graph['jni_unresolved'])
+                self.assertFalse(graph['jni_flow_candidates'])
+
+        # A raw identifier in another function does not shadow the registration.
+        callback = 'env.call_static_method("' + BRIDGE_OWNER + '", "receive", "(J)I", &[]);\n'
+        rust = (bind(multiline.replace('imp as', 'r#imp as') + callback)
+                + 'fn unrelated() { let r#imp = other; }\n')
+        self.status_fixture(rust, quoted + '\n @JvmStatic fun `receive`(handle: Long): Int = 0')
+        graph = json.loads(self.cli())
+        self.assertEqual([r['resolution'] for r in graph['jni_candidates']],
+                         ['registration_candidate', 'callback_candidate'])
+        self.assertFalse(graph['jni_unresolved'])
+        self.assertFalse(graph['jni_flow_candidates'])
 
     @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
     def test_trait_references_are_profile_local_and_incomplete_lsif_is_not_unique(self):
@@ -945,6 +1131,40 @@ fn a() {}
         self.assertEqual(syntax['semantic_scope']['kotlin']['result_type'], 'not_observed')
         self.assertTrue(all(c['reference_unknown'] == 'k2_ir_not_supplied'
                             and 'result_type' not in c for c in syntax['kotlin']['calls']))
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_k2_legacy_overload_requires_nonempty_call_spans(self):
+        path = 'Use.kt'
+        source = ('fun pick(x: String) = x\nfun pick(x: Int) = x\n'
+                  'fun use() = pick(1)\nfun emptySpan() = pick(1)\n'
+                  'fun reversedSpan() = pick(1)\n')
+        (self.repo / path).write_text(source)
+        rev = self.commit()
+        observations = k2_row('file', path)
+        for name, width in [('use', 7), ('emptySpan', 0), ('reversedSpan', -1)]:
+            site = source.index('pick(1)', source.index('fun ' + name + '('))
+            # Legacy rows omit @owner but still identify the same Int overload.
+            observations += k2_row('call', path, site, site + width, path,
+                                   source.index('fun pick(x: Int)'), 'pick',
+                                   'kotlin.Int', 'false', site + 5)
+        graph = self.compiler_fixture(rev, 'legacy-spans', {'kotlin.tsv': observations})
+        data = graph['kotlin']
+        valid, empty, backwards = data['calls']
+        self.assertEqual(valid['resolution'], 'k2_ir_reference')
+        self.assertEqual(valid['result_type'], 'kotlin.Int')
+        self.assertEqual(valid['candidate_count'], 1)
+        self.assertEqual(data['functions'][valid['candidates'][0]]['line'], 2)
+        self.assertEqual(valid['ir_end'], valid['syntax_end'])
+        for call in (empty, backwards):
+            with self.subTest(site=call['offset']):
+                self.assertEqual(call['reference_unknown'], 'k2_invalid_call_span')
+                self.assertEqual(call['resolution'], 'unresolved')
+                self.assertEqual(call['candidates'], [])
+                self.assertEqual(call['candidate_count'], 0)
+                self.assertTrue({'result_type', 'ir_end', 'ir_declaration_offset',
+                                 'argument_offsets'}.isdisjoint(call))
+                summary = graph['kotlin_flow']['by_kotlin_index'][str(call['caller'])]
+                self.assertTrue(summary['unmatched_ir_call'])
 
     @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
     def test_k2_outer_operator_cannot_supply_missing_inner_call(self):

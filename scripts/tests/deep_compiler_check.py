@@ -54,7 +54,14 @@ fun which(value: Int): Int = value
 fun which(value: String): Int = value.length
 fun check(): Int = which(1) + which("value")
 object NativeBridge {
-    init { bridgeReentry() }
+    init {
+        bridgeReentry()
+        relay()
+        aliasRelay(this)
+        cycleRelay(true)
+        plainRelay()
+        warmRelay()
+    }
     @JvmStatic external fun nativeCreate(config: String): Long
     @JvmStatic external fun nativeDestroy(handle: Long): Int
 }
@@ -70,6 +77,27 @@ fun capturedHandle() {
     }
 }
 fun bridgeReentry() {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+fun relay() { indirectReentry() }
+fun indirectReentry() {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+fun aliasRelay(b: NativeBridge) { aliasReentry(b) }
+fun aliasReentry(b: NativeBridge) {
+    val h = b.nativeCreate("fixture")
+    b.nativeDestroy(h)
+}
+fun fileReentry() {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+fun cycleRelay(again: Boolean) {
+    if (again) cycleRelay(false) else cycleReentry()
+}
+fun cycleReentry() {
     val h = NativeBridge.nativeCreate("fixture")
     NativeBridge.nativeDestroy(h)
 }
@@ -139,6 +167,20 @@ fun staticWriteReentry() {
     FieldGate.value = 1
     NativeBridge.nativeDestroy(h)
 }
+suspend fun quietSuspendHandle() {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+object OpaqueInit {
+    init { System.nanoTime() }
+    fun touch() {}
+}
+fun opaqueInitProbe() { OpaqueInit.touch() }
+object LongInit {
+    init { hop0() }
+    fun touch() {}
+}
+fun longInitProbe() { LongInit.touch() }
 enum class Gate {
     ENTRY;
     init { enumReentry() }
@@ -154,6 +196,11 @@ class Reenter {
     }
 }
 """
+
+# The 33rd distinct function exceeds the initializer search budget. Keep
+# this receiver independent of NativeBridge and its positive control.
+KOTLIN += ''.join(f'fun hop{i}() {{ hop{i + 1}() }}\n' for i in range(32))
+KOTLIN += 'fun hop32() {}\n'
 
 # Test-only IR pass preceding the real producer. Remove the assignment span and
 # insert positionless exits and a recursive constructor call, not synthetic TSV rows.
@@ -257,7 +304,7 @@ class OffsetProbe : CompilerPluginRegistrar(), IrGenerationExtension {
 """
 
 
-def check():
+def check(*, inherited=False, implements_boot=False):
     cp = os.environ['DEEP_K2_CLASSPATH']
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
@@ -266,7 +313,45 @@ def check():
         (repo / 'Cargo.toml').write_text(
             '[package]\nname="native_check"\nversion="0.1.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
         (repo / 'lib.rs').write_text(RUST)
-        (repo / 'Check.kt').write_text(KOTLIN)
+        source = KOTLIN
+        if inherited:
+            # Move the only relay() invocation out of init and into delegation.
+            # The base body is deliberately not part of the supported traversal.
+            source = source.replace('        relay()\n', '').replace(
+                'object NativeBridge {',
+                'object NativeBridge : Base(relay()) {')
+            # Keep the extra class separate from the bridge declaration and
+            # give its initializer an explicit member boundary in the syntax tree.
+            source += """
+open class Base(x: Unit) {
+    init {
+        directHandle()
+    }
+}
+"""
+        elif implements_boot:
+            # The only relay() invocation is in the superinterface's
+            # initialization, not in NativeBridge or a constructor argument.
+            source = source.replace('        relay()\n', '').replace(
+                'object NativeBridge {', 'object NativeBridge : Boot {')
+            source += """
+interface Boot {
+    fun touch() {}
+    companion object {
+        init {
+            relay()
+        }
+    }
+}
+"""
+        (repo / 'Check.kt').write_text(source)
+        (repo / 'Plain.kt').write_text("""package io.github.tinmachine.eidolon
+fun plainRelay() {}
+""")
+        (repo / 'Relay.kt').write_text("""package io.github.tinmachine.eidolon
+val warm = fileReentry()
+fun warmRelay() {}
+""")
         # Supply Java field symbols to K2 without loading the class. The field
         # is mutable so neither access can be replaced by a compile-time constant.
         (repo / 'FieldGate.java').write_text("""package io.github.tinmachine.eidolon;
@@ -308,9 +393,17 @@ public final class FieldGate {
         run(*k2, '-d', plugin, probe_source, SCRIPTS / 'DeepK2.kt')
         jar = root / 'plugin.jar'
         run('jar', 'cf', jar, '-C', plugin, '.')
-        run(*k2, '-Xplugin=' + str(jar), '-d', root / 'classes', 'Check.kt', 'FieldGate.java')
+        if implements_boot:
+            k2.append('-jvm-default=enable')
+        run(*k2, '-Xplugin=' + str(jar), '-d', root / 'classes',
+            'Check.kt', 'Plain.kt', 'Relay.kt', 'FieldGate.java')
         bridge = root / 'classes/io/github/tinmachine/eidolon/NativeBridge.class'
         (root / 'bridge.javap').write_bytes(run('javap', '-p', '-s', '-c', bridge))
+        if implements_boot:
+            boot = run('javap', '-p', '-c', bridge.with_name('Boot.class'),
+                       bridge.with_name('Boot$Companion.class'))
+            if b'public default void touch();' not in boot or b'CheckKt.relay:()V' not in boot:
+                raise SystemExit('K2 superinterface fixture lacks default method or relay call')
         run('rustc', '--edition=2024', '--crate-type=lib', '-Cpanic=unwind',
             '-Copt-level=0', '--emit=mir=' + str(root / 'model.mir'),
             'native/model/src/lib.rs')
@@ -354,8 +447,17 @@ public final class FieldGate {
                            and e['start'] < 0 and e['operands'] == [str(definitions[0])]
                            for e in kotlin['ir_events'])):
             raise SystemExit('K2 positionless write lost its declaration evidence')
-        destroys = [c['offset'] for c in kotlin['calls']
-                    if c['spelling'] == 'nativeDestroy' and c['resolution'] == 'k2_ir_reference']
+        # A missing or partially parsed bridge is not negative flow evidence.
+        for method in ('nativeCreate', 'nativeDestroy'):
+            declarations = [(i, fn) for i, fn in enumerate(kotlin['functions'])
+                            if fn['path'] == 'Check.kt' and fn['name'] == method]
+            if (len(declarations) != 1 or declarations[0][1].get('partial_file')
+                    or not declarations[0][1].get('jvm_static')
+                    or declarations[0][1].get('jvm_owner') != 'io/github/tinmachine/eidolon/NativeBridge'):
+                raise SystemExit(f'K2 bridge syntax mismatch: {inherited=} {method=} '
+                                 f'declarations={len(declarations)}')
+        destroy_sites = [c for c in kotlin['calls'] if c['spelling'] == 'nativeDestroy']
+        destroys = [c['offset'] for c in destroy_sites if c['resolution'] == 'k2_ir_reference']
         proofs = [e['start'] for e in kotlin['ir_events'] if e['kind'] == 'local_argument']
         intervening_expressions = {
             'enumReentry': 'Gate.ENTRY',
@@ -363,10 +465,73 @@ public final class FieldGate {
             'staticWriteReentry': 'FieldGate.value = 1',
             'templateReentry': '"value=$p"',
         }
-        if (len(destroys) != 11 + len(intervening_expressions)
-                or proofs != [destroys[0], *destroys[2:]]):
-            raise SystemExit('K2 direct/captured handle evidence mismatch')
+        # The captured call and the final suspend caller must both lack a
+        # direct-local proof. Every other destroy retains its original evidence.
+        if (len(destroys) != 16 + len(intervening_expressions)
+                or proofs != [destroys[0], *destroys[2:-1]]):
+            gaps = [(kotlin['functions'][c['caller']]['name'], c['offset'],
+                     c.get('reference_unknown', c['resolution']))
+                    for c in destroy_sites if c['resolution'] != 'k2_ir_reference']
+            raise SystemExit(f'K2 direct/captured handle evidence mismatch: {inherited=} '
+                             f'{destroys=} {proofs=} {gaps=}')
+        # Check the named controls independently of their order in the file.
+        for name, expected in (('directHandle', True), ('capturedHandle', False),
+                               ('bridgeReentry', True), ('indirectReentry', True),
+                               ('aliasReentry', True), ('quietSuspendHandle', False)):
+            sites = [c for c in destroy_sites if kotlin['functions'][c['caller']]['name'] == name]
+            if (len(sites) != 1 or sites[0]['resolution'] != 'k2_ir_reference'
+                    or proofs.count(sites[0]['offset']) != int(expected)):
+                raise SystemExit(f'K2 caller-local evidence mismatch: {inherited=} {name=}')
         flow = graph['jni_handle_flow']
+        if inherited or implements_boot:
+            if flow['candidates']:
+                raise SystemExit('K2 opaque base permitted a handle join')
+            # Delegation arguments are observed; superinterface bodies are not.
+            indirect = (('indirectReentry', 'initializer_reentry', 'incomplete_control')
+                        if inherited else
+                        ('indirectReentry', 'initializer_unresolved', 'initializer_unresolved'))
+            for name, detail, reason in (
+                    indirect,
+                    ('directHandle', 'initializer_unresolved', 'initializer_unresolved')):
+                caller = next(i for i, fn in enumerate(kotlin['functions']) if fn['name'] == name)
+                sites = [c for c in kotlin['calls'] if c['caller'] == caller]
+                transfers = [r['call_offset'] for r in graph['jni_flow_candidates']
+                             if r['caller'] == caller]
+                summary = graph['kotlin_flow']['by_kotlin_index'][str(caller)]
+                if ([(c['spelling'], c['resolution']) for c in sites] != [
+                        ('nativeCreate', 'k2_ir_reference'), ('nativeDestroy', 'k2_ir_reference')]
+                        or transfers != [c['offset'] for c in sites]
+                        or not summary.get('incomplete_control')
+                        or [sites[0]['argument_offsets'][0], detail]
+                        not in summary.get('initializer_boundaries', [])
+                        or dict(caller=caller, reason=reason) not in flow['unresolved']):
+                    raise SystemExit(f'K2 inherited initialization boundary mismatch: '
+                                     f'{inherited=} {implements_boot=} {name=}')
+            return
+        suspend_caller = next(i for i, fn in enumerate(kotlin['functions'])
+                              if fn['name'] == 'quietSuspendHandle')
+        suspend_sites = [c for c in kotlin['calls'] if c['caller'] == suspend_caller]
+        suspend_summary = graph['kotlin_flow']['by_kotlin_index'][str(suspend_caller)]
+        suspend_transfers = [kotlin['functions'][r['kotlin']]['name']
+                             for r in graph['jni_flow_candidates'] if r['caller'] == suspend_caller]
+        if ([(c['spelling'], c['resolution'], c.get('suspend')) for c in suspend_sites] != [
+                ('nativeCreate', 'k2_ir_reference', False),
+                ('nativeDestroy', 'k2_ir_reference', False)]
+                or suspend_sites[1]['offset'] != destroys[-1]
+                or suspend_transfers != ['nativeCreate', 'nativeDestroy']
+                or any(kind == 'suspend' for kind, _ in suspend_summary['exits'])
+                or suspend_summary.get('direct_arguments')
+                or any(r['caller'] == suspend_caller for r in flow['candidates'])
+                or not any(r.get('caller') == suspend_caller and r.get('reason')
+                           for r in flow['unresolved'])):
+            raise SystemExit('K2 suspend caller without suspend calls was not isolated')
+        for name, detail in (('opaqueInitProbe', 'initializer_unresolved'),
+                             ('longInitProbe', 'initializer_search_limit')):
+            caller = next(i for i, fn in enumerate(kotlin['functions']) if fn['name'] == name)
+            summary = graph['kotlin_flow']['by_kotlin_index'][str(caller)]
+            if (not summary.get('incomplete_control')
+                    or [reason for _, reason in summary.get('initializer_boundaries', [])] != [detail]):
+                raise SystemExit('K2 initializer search gap missing: ' + name)
         for name, reason in (('positionlessReturn', 'incomplete_control'),
                              ('positionlessThrow', 'incomplete_control'),
                              ('positionlessConstructor', 'unmatched_ir_call'),
@@ -375,6 +540,10 @@ public final class FieldGate {
                              ('nestedSpanConstructor', 'unmatched_ir_call'),
                              ('objectReentry', 'incomplete_control'),
                              ('bridgeReentry', 'incomplete_control'),
+                             ('indirectReentry', 'incomplete_control'),
+                             ('aliasReentry', 'incomplete_control'),
+                             ('fileReentry', 'incomplete_control'),
+                             ('cycleReentry', 'incomplete_control'),
                              *((name, 'incomplete_control') for name in intervening_expressions),
                              ('misplacedThrow', 'incomplete_control')):
             caller = next(i for i, fn in enumerate(kotlin['functions']) if fn['name'] == name)
@@ -385,17 +554,33 @@ public final class FieldGate {
                     or not summary.get(reason)
                     or dict(caller=caller, reason=reason) not in flow['unresolved']):
                 raise SystemExit('K2 unsupported boundary was not isolated: ' + name)
-            if name == 'bridgeReentry':
-                # Only this caller is directly referenced by NativeBridge.init.
-                # The create receiver itself must carry the reentry boundary.
+            if name == 'aliasReentry':
+                # Both receivers must be reads of the same parameter, not
+                # singleton accesses accidentally covered by the old check.
+                sites = [c for c in kotlin['calls'] if c['caller'] == caller]
+                receivers = [c['argument_offsets'][0] for c in sites]
+                reads = [(src, dst) for kind, src, dst in summary['data']
+                         if kind == 'read' and dst in receivers]
+                if ([(c['spelling'], c['resolution']) for c in sites] != [
+                        ('nativeCreate', 'k2_ir_reference'), ('nativeDestroy', 'k2_ir_reference')]
+                        or [dst for _, dst in reads] != receivers
+                        or len({src for src, _ in reads}) != 1
+                        or summary.get('initializer_boundaries') != [
+                            [c['offset'], 'initializer_reentry'] for c in sites]
+                        or any(r['caller'] == caller for r in flow['candidates'])):
+                    raise SystemExit('K2 parameter receiver lost initializer reentry evidence')
+            if name in ('bridgeReentry', 'indirectReentry', 'fileReentry', 'cycleReentry'):
+                # Direct, helper, file-initializer and cyclic paths must identify this caller,
+                # not fall back to a blanket veto of the entire receiver.
                 sites = [c for c in kotlin['calls'] if c['caller'] == caller]
                 if len(sites) != 2 or not any(
                         e['kind'] == reason and 'owner_span' in e
+                        and e.get('initializer_reason') == 'initializer_reentry'
                         and e['owner_span'] == sites[0].get('owner_span') == sites[1].get('owner_span')
                         and e['start'] == sites[0]['argument_offsets'][0]
                         and e['start'] < e['end'] <= sites[0]['ir_end']
                         for e in kotlin['ir_events']):
-                    raise SystemExit('K2 dispatch receiver lost its direct initializer reentry')
+                    raise SystemExit('K2 dispatch receiver lost initializer reentry: ' + name)
             if name in intervening_expressions:
                 # The expression itself must veto the join, not a lost JNI call,
                 # an unrelated initializer, or a boundary in another function.
@@ -462,3 +647,5 @@ public final class FieldGate {
 
 if __name__ == '__main__':
     check()
+    check(inherited=True)
+    check(implements_boot=True)

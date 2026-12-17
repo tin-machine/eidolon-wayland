@@ -83,17 +83,42 @@ def _status_definition(root):
     return None
 
 
+def _blank_comments(node):
+    """Blank Rust comment nodes without joining tokens or moving byte offsets."""
+    text = node.text
+    if b'/*' not in text and b'//' not in text:
+        return text
+    clean = bytearray(text)
+    pending = [node]
+    while pending:
+        part = pending.pop()
+        if part.type in ('line_comment', 'block_comment'):
+            start = part.start_byte - node.start_byte
+            end = part.end_byte - node.start_byte
+            clean[start:end] = b' ' * (end - start)
+        else:
+            pending.extend(part.named_children)
+    return bytes(clean)
+
+
 def _status_entry(node, rule, path, positions, result):
-    prefix = re.match(rb'status_entry\s*!\s*\(\s*(Java_\w+)\b', node.text)
+    if not node.text.startswith((b'status_entry', b'r#status_entry')):
+        return
+    text = _blank_comments(node)
+    # All three delimiters can invoke the same rule. Retain competing
+    # symbols, but only the parenthesized form passes the argument check.
+    prefix = re.match(rb'(?:r#)?status_entry\s*!\s*(?:\(|\[|\{)\s*((?:r#)?Java_\w+)\b', text)
     if not prefix:
         return
-    name = prefix[1].decode()
-    if name not in STATUS_METHODS:
+    name = prefix[1].removeprefix(b'r#').decode()
+    # A long spelling can veto the short export, but is not a supported expansion.
+    if name.removesuffix('__J') not in STATUS_METHODS:
         return
     location = positions.locate(node.start_byte + prefix.start(1))
     statement = node.parent if node.parent.type == 'expression_statement' else node
-    args = re.fullmatch(rb'status_entry\s*!\s*\(\s*Java_\w+\s*,\s*(\w+)\s*\)', node.text)
-    if (rule is None or rule.end_byte > node.start_byte or statement.parent.type != 'source_file'
+    args = re.fullmatch(rb'\s*,\s*(?:r#)?(\w+)\s*\)', text[prefix.end():])
+    if (name not in STATUS_METHODS or rule is None or rule.end_byte > node.start_byte
+            or statement.parent.type != 'source_file'
             or _attributed(statement) or not args or args[1].decode() != STATUS_METHODS[name]):
         result.setdefault('unresolved_exports', []).append(dict(
             name=name, path=path, reason='unsupported_status_entry', **location))
@@ -107,24 +132,103 @@ def _status_entry(node, rule, path, positions, result):
         export={'parameters': ['EnvUnowned', 'JClass', 'jlong'], 'return': 'jint'}))
 
 
+def _visible_bindings(scope, child, offset):
+    """Yield binding patterns visible at the registration, not value references."""
+    condition = None
+    if scope.type == 'block':
+        for item in scope.named_children:
+            if item.type == 'let_declaration' and item.end_byte <= offset:
+                yield item.child_by_field_name('pattern')
+            elif item.type in ('function_item', 'const_item', 'static_item'):
+                # Block items are visible even before their declaration.
+                yield item.child_by_field_name('name')
+            elif item.type == 'use_declaration':
+                yield item.child_by_field_name('argument')
+    elif scope.type == 'function_item':
+        generics = scope.child_by_field_name('type_parameters')
+        if generics is not None:
+            for param in generics.named_children:
+                if param.type == 'const_parameter':
+                    yield param.child_by_field_name('name')
+        for param in scope.child_by_field_name('parameters').named_children:
+            if param.type == 'parameter':
+                yield param.child_by_field_name('pattern')
+    elif scope.type == 'for_expression' and child == scope.child_by_field_name('body'):
+        yield scope.child_by_field_name('pattern')
+    elif scope.type == 'match_arm':
+        pattern = scope.child_by_field_name('pattern')
+        yield pattern
+        if pattern is not None:
+            condition = pattern.child_by_field_name('condition')
+    elif (scope.type in ('if_expression', 'while_expression')
+          and child != scope.child_by_field_name('alternative')):
+        condition = scope.child_by_field_name('condition')
+    if condition is not None:
+        terms = condition.named_children if condition.type == 'let_chain' else [condition]
+        for term in terms:
+            if term.type == 'let_condition' and term.end_byte <= offset:
+                yield term.child_by_field_name('pattern')
+
+
 def _direct_pointer(node, ptr):
     # An identifier can refer to a local binding, not the same-named file function.
     if ptr is None or ptr.type != 'identifier':
         return None
     scope = node
-    while scope and scope.type != 'function_item':
-        if scope.type in ('closure_expression', 'async_block'):
+    stack = []
+    while scope.type != 'function_item':
+        child, scope = scope, scope.parent
+        if scope is None or scope.type in ('closure_expression', 'async_block'):
             return None
-        scope = scope.parent
-    if not scope or scope.parent.type != 'source_file':
+        stack.extend(_visible_bindings(scope, child, ptr.start_byte))
+    if scope.parent.type != 'source_file':
         return None
-    stack = [scope]
+    identifier = ptr.text.removeprefix(b'r#')
     while stack:
         part = stack.pop()
-        if part.type == 'identifier' and part != ptr and part.text == ptr.text:
+        if part is None:
             return None
-        stack.extend(part.named_children)
+        if (part.type in ('identifier', 'shorthand_field_identifier')
+                and part.text.removeprefix(b'r#') == identifier):
+            return None
+        if part.type == 'use_as_clause':
+            stack.append(part.child_by_field_name('alias'))
+        elif part.type == 'scoped_use_list':
+            stack.append(part.child_by_field_name('list'))
+        elif part.type == 'scoped_identifier':
+            if part.parent.type in ('use_declaration', 'use_list'):
+                stack.append(part.child_by_field_name('name'))
+        elif part.type not in ('range_pattern', 'use_wildcard'):
+            # Constructor paths and match guards are not binding patterns.
+            stack.extend(c for c in part.named_children
+                         if c != part.child_by_field_name('type')
+                         and c != part.child_by_field_name('condition'))
     return ptr.text.decode()
+
+
+def _native_method_type(name):
+    if name is None:
+        return False
+    if name.type in ('scoped_type_identifier', 'scoped_identifier'):
+        path = name.child_by_field_name('path')
+        if path is None or path.text.removeprefix(b'r#') != b'jni':
+            return False
+        name = name.child_by_field_name('name')
+    return (name is not None and name.type in ('type_identifier', 'identifier')
+            and name.text.removeprefix(b'r#') == b'NativeMethod')
+
+
+def _registration_literal(node, pattern, *, into=False):
+    # Accept only direct literals, with matching raw delimiters. Do not
+    # interpret escapes, evaluate expressions or relax the key alphabet.
+    suffix = rb'(?:\s*\.\s*into\s*\(\s*\))?' if into else b''
+    match = re.fullmatch(
+        rb'(?:"(?P<plain>[^"]+)"|r(?P<hashes>#*)"(?P<raw>[^"]+)"(?P=hashes))' + suffix,
+        _blank_comments(node))
+    if not match:
+        return None
+    value = match['plain'] or match['raw']
+    return value.decode() if re.fullmatch(pattern, value) else None
 
 
 def literal_arguments(node, operation):
@@ -133,14 +237,17 @@ def literal_arguments(node, operation):
     if not function or function.type != 'field_expression':
         return []
     arguments = node.child_by_field_name('arguments')
-    args = arguments.named_children if arguments else []
-    if not args or args[0].type != 'string_literal':
+    if not arguments:
         return []
-    owner = args[0].text.decode()[1:-1]
-    if not re.fullmatch(r'[A-Za-z0-9_$/]+', owner):
+    args = [c for c in arguments.named_children
+            if c.type not in ('line_comment', 'block_comment')]
+    if not args or args[0].type not in ('string_literal', 'raw_string_literal'):
+        return []
+    owner = _registration_literal(args[0], rb'[A-Za-z0-9_$/]+')
+    if not owner:
         return []
     if operation == 'call_static_method' and len(args) == 4:
-        if args[1].type == args[2].type == 'string_literal':
+        if args[0].type == args[1].type == args[2].type == 'string_literal':
             return [dict(owner=owner, name=args[1].text.decode()[1:-1],
                          descriptor=args[2].text.decode()[1:-1])]
     if (operation != 'register_native_methods' or len(args) != 2
@@ -153,12 +260,13 @@ def literal_arguments(node, operation):
     for entry in array.named_children:
         if entry.type != 'struct_expression':
             continue
-        if entry.child_by_field_name('name').text not in (b'NativeMethod', b'jni::NativeMethod'):
+        if not _native_method_type(entry.child_by_field_name('name')):
             continue
         fields = {}
         for field in entry.child_by_field_name('body').named_children:
             if field.type == 'field_initializer':
-                fields[field.child_by_field_name('field').text.decode()] = field.child_by_field_name('value')
+                key = field.child_by_field_name('field').text.removeprefix(b'r#').decode()
+                fields[key] = field.child_by_field_name('value')
         if not {'name', 'sig'} <= fields.keys():
             continue
         # A shorthand fn_ptr is opaque, but the literal registration key
@@ -166,12 +274,12 @@ def literal_arguments(node, operation):
         ptr = fields.get('fn_ptr')
         while ptr is not None and ptr.type == 'type_cast_expression':
             ptr = ptr.child_by_field_name('value')
-        name = re.fullmatch(rb'"(\w+)"(?:\.into\(\))?', fields['name'].text)
-        sig = re.fullmatch(rb'"([\w/;$\[()]+)"(?:\.into\(\))?', fields['sig'].text)
+        name = _registration_literal(fields['name'], rb'\w+', into=True)
+        sig = _registration_literal(fields['sig'], rb'[\w/;$\[()]+', into=True)
         if name and sig:
             # Keep the registration identity even when the pointer is opaque.
             # It can veto a competing static edge but cannot become a callback.
-            rows.append(dict(owner=owner, name=name[1].decode(), descriptor=sig[1].decode(),
+            rows.append(dict(owner=owner, name=name, descriptor=sig,
                              implementation=_direct_pointer(node, ptr)))
     return rows
 
@@ -246,7 +354,7 @@ def declaration(node, path, positions, package):
         elif node.type == 'function_signature_item':
             # Foreign function declarations are not trait methods or local bodies.
             return None
-        if name.text.startswith(b'Java_'):
+        if name.text.removeprefix(b'r#').startswith(b'Java_'):
             item['export'] = rust_export(node) if node.type == 'function_item' else None
             # An unsupported attributed declaration may still export this symbol.
             if item['export'] is None and _attributed(node):
@@ -308,7 +416,7 @@ def analyze(parser, path, source):
             alias = re.fullmatch(
                 rb'#\s*\[\s*(?:unsafe\s*\(\s*)?export_name\s*=\s*'
                 rb'(?:"(?P<plain>Java_\w+)"|r(?P<hashes>#*)"(?P<raw>Java_\w+)"(?P=hashes))'
-                rb'\s*\)?\s*\]', node.text)
+                rb'\s*\)?\s*\]', _blank_comments(node))
             if alias:
                 result.setdefault('unresolved_exports', []).append(dict(
                     name=(alias['plain'] or alias['raw']).decode(), path=path,

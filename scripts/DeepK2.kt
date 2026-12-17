@@ -10,9 +10,12 @@ import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.descriptors.ClassKind
+import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.*
 import org.jetbrains.kotlin.ir.expressions.*
+import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.util.*
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
@@ -37,30 +40,109 @@ private class References : IrGenerationExtension {
             setOf(stringType, booleanType, charType, byteType, shortType, intType,
                 longType, floatType, doubleType)
         }
-        // Compare IR declarations, not names. Do not attribute deferred method
-        // or lambda bodies to the initialization of their containing object.
-        val initializerCalls = mutableMapOf<IrClass, Set<IrFunction>>()
-        fun reenters(receiver: IrClass, caller: IrFunction?): Boolean {
-            if (caller == null || files[receiver.fileOrNull] == null) return false
-            val targets = initializerCalls.getOrPut(receiver) {
-                val direct = mutableSetOf<IrFunction>()
+        fun implicitControl(element: IrElement): Boolean = when (element) {
+            is IrStringConcatenation -> element.arguments.any { it.type !in simpleStringOperands }
+            is IrGetEnumValue -> true
+            is IrFieldAccessExpression -> element.receiver == null || !element.symbol.isBound ||
+                element.symbol.owner.isStatic
+            else -> false
+        }
+        // One bounded closure per receiver. Compare declarations, not call spellings.
+        // A visited declaration is already queued or expanded, including on a cycle.
+        val initializerCalls = mutableMapOf<IrClass, Pair<Set<IrFunction>, String?>>()
+        val handleMethods = setOf("nativeCreate", "nativeDestroy")
+        fun initializerBoundary(receiver: IrClass, caller: IrFunction?): String? {
+            if (caller == null || files[receiver.fileOrNull] == null) return null
+            val (targets, gap) = initializerCalls.getOrPut(receiver) {
+                val reached = mutableSetOf<IrFunction>()
+                val pending = ArrayDeque<IrSimpleFunction>()
+                var unknown: String? = null
+                // JVM default methods can cause superinterface initialization
+                // even when the constructor delegates directly to Any.
+                var opaqueBase = receiver.superTypes.any {
+                    it.classOrNull !== pluginContext.irBuiltIns.anyClass
+                }
+                val scannedFiles = mutableSetOf<IrFile>()
                 val collect = object : IrVisitorVoid() {
                     override fun visitElement(element: IrElement) {
-                        if (element is IrFunction || element is IrClass) return
-                        if (element is IrCall && element.symbol.isBound) {
-                            direct.add(element.symbol.owner)
+                        // Deferred bodies are not executed merely by declaring them.
+                        if (unknown != null || element is IrFunction || element is IrClass) return
+                        if (element is IrDelegatingConstructorCall) {
+                            // Evaluate the delegation arguments even when the base
+                            // constructor itself is outside this summary profile.
+                            if (!element.symbol.isBound ||
+                                element.symbol.owner.parent !== pluginContext.irBuiltIns.anyClass.owner) {
+                                opaqueBase = true
+                            }
+                        } else if (element is IrCall) {
+                            val target = if (element.symbol.isBound) element.symbol.owner else null
+                            when {
+                                target == null -> unknown = "initializer_unresolved"
+                                // Stop at the two JNI endpoints of this receiver. Their
+                                // identities and ABI are checked separately by the join.
+                                target.parent === receiver && target.isExternal &&
+                                    target.name.asString() in handleMethods -> Unit
+                                target in reached -> Unit
+                                reached.size >= 32 -> unknown = "initializer_search_limit"
+                                target.modality != Modality.FINAL || target.isSuspend ||
+                                    target.isExternal || files[target.fileOrNull] == null ->
+                                    unknown = "initializer_unresolved"
+                                else -> {
+                                    reached.add(target)
+                                    pending.addLast(target)
+                                }
+                            }
+                        } else if (element is IrConstructorCall || implicitControl(element) ||
+                            (element is IrGetObjectValue && (!element.symbol.isBound ||
+                                element.symbol.owner !== receiver))) {
+                            unknown = "initializer_unresolved"
                         }
                         element.acceptChildrenVoid(this)
                     }
                 }
-                for (member in receiver.declarations) {
-                    if (member is IrAnonymousInitializer || member is IrField || member is IrProperty) {
-                        member.acceptChildrenVoid(collect)
+                fun collectInitializers(members: List<IrDeclaration>) {
+                    for (member in members) {
+                        val initial = when (member) {
+                            is IrConstructor -> member.body.also {
+                                if (it !is IrBlockBody) opaqueBase = true
+                            }
+                            is IrAnonymousInitializer -> member.body
+                            is IrField -> member.initializer
+                            is IrProperty -> member.backingField?.initializer
+                            else -> null
+                        }
+                        initial?.acceptChildrenVoid(collect)
                     }
                 }
-                direct
+                collectInitializers(receiver.declarations)
+                while (unknown == null && pending.isNotEmpty()) {
+                    val target = pending.removeFirst()
+                    // A top-level JVM call may initialize its file class before
+                    // entering even an empty helper. Share the function budget.
+                    val file = target.parent as? IrFile
+                    if (file != null && scannedFiles.add(file)) {
+                        collectInitializers(file.declarations)
+                    }
+                    val body = target.body
+                    if (body !is IrBlockBody && body !is IrExpressionBody) {
+                        unknown = "initializer_unresolved"
+                        break
+                    }
+                    // Include possible default expressions conservatively.
+                    for (parameter in target.parameters) {
+                        parameter.defaultValue?.acceptChildrenVoid(collect)
+                    }
+                    body.acceptChildrenVoid(collect)
+                }
+                // A hard search stop retains its original diagnostic. Otherwise
+                // known argument paths remain distinguishable from an opaque base.
+                if (unknown != null) {
+                    emptySet<IrFunction>() to unknown
+                } else {
+                    reached to (if (opaqueBase) "initializer_unresolved" else null)
+                }
             }
-            return caller in targets
+            return if (caller in targets) "initializer_reentry" else gap
         }
         // Encode each field separately. Never serialize source text or constants.
         val encoder = Base64.getEncoder()
@@ -103,36 +185,38 @@ private class References : IrGenerationExtension {
                             }
                         }
                         val call = parentCall
-                        // A template can dispatch to user-defined toString without
-                        // a separate IrCall in the pre-lowering IR.
-                        if (element is IrStringConcatenation &&
-                            element.arguments.any { it.type !in simpleStringOperands }) {
-                            event("incomplete_control")
-                        }
-                        // Even a direct dispatch receiver may initialize an object
-                        // whose initializer calls this very function.
-                        if (element is IrGetObjectValue &&
-                            (call == null || call.arguments.firstOrNull() !== element ||
-                                call.symbol.owner.parent !== element.symbol.owner ||
-                                reenters(element.symbol.owner, function))) {
-                            event("incomplete_control")
-                        }
-                        // Enum entries and static field accesses can initialize a
-                        // class and reenter the caller without a syntax call site.
-                        // An unbound field cannot establish an instance-only access.
-                        if (element is IrGetEnumValue ||
-                            (element is IrFieldAccessExpression &&
-                                (element.receiver == null || !element.symbol.isBound ||
-                                    element.symbol.owner.isStatic))) {
-                            event("incomplete_control")
+                        // Templates, enum entries and static fields can execute
+                        // user code without a separate IrCall at the access site.
+                        if (implicitControl(element)) event("incomplete_control")
+                        if (element is IrGetObjectValue) {
+                            if (call == null || call.arguments.firstOrNull() !== element ||
+                                !call.symbol.isBound || !element.symbol.isBound ||
+                                call.symbol.owner.parent !== element.symbol.owner) {
+                                event("incomplete_control")
+                            } else {
+                                initializerBoundary(element.symbol.owner, function)?.let {
+                                    event("incomplete_control", it)
+                                }
+                            }
                         }
                         if (inScope || dataEvent) {
                             when (element) {
                                 is IrCall -> {
-                                    val fn = element.symbol.owner
-                                    val dest = files[fn.fileOrNull]
-                                    if (fn.isSuspend) event("suspend")
-                                    if (dest != null && fn.startOffset >= 0) {
+                                    val fn = if (element.symbol.isBound) element.symbol.owner else null
+                                    val dest = files[fn?.fileOrNull]
+                                    if (fn?.isSuspend == true) event("suspend")
+                                    if (fn != null && dest != null && fn.startOffset >= 0) {
+                                        // An object passed through a parameter is an IrGetValue,
+                                        // not an IrGetObjectValue. Use the resolved JNI owner
+                                        // and anchor the veto at the call in that case.
+                                        val receiver = fn.parent as? IrClass
+                                        if (receiver?.kind == ClassKind.OBJECT && fn.isExternal &&
+                                            fn.name.asString() in handleMethods &&
+                                            element.arguments.firstOrNull() !is IrGetObjectValue) {
+                                            initializerBoundary(receiver, function)?.let {
+                                                event("incomplete_control", it)
+                                            }
+                                        }
                                         event("call", dest, fn.startOffset, fn.name.asString(),
                                             element.type.render(), fn.isSuspend,
                                             element.arguments.joinToString(",") { (it?.startOffset ?: -1).toString() })
