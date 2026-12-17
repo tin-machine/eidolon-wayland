@@ -41,10 +41,10 @@ def extract(data):
                 name = '<clinit>'
             elif name == owner.replace('/', '.'):
                 name = '<init>'
-            current = dict(name=name, descriptor=descriptor, calls=[], listing_line=number)
+            current = dict(name=name, descriptor=descriptor, calls=[], listing_line=number,
+                           static='static' in prefix[:-1])
             methods.append(current)
             if 'native' in prefix[:-1]:
-                current['static'] = 'static' in prefix[:-1]
                 short = 'Java_' + escape(owner) + '_' + escape(name)
                 args = descriptor[1:descriptor.index(')')]
                 current['jni_candidates'] = [short, short + '__' + escape(args)]

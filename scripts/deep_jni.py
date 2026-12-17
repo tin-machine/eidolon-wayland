@@ -1,8 +1,9 @@
 """Join static JNI wrappers. Descriptor shape checks are not ABI proofs."""
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 
-from deep_jvm import extract
+from deep_jvm import escape, extract
+from deep_native_syntax import STATUS_METHODS
 
 
 RUST = {'jboolean': 'Z', 'jint': 'I', 'jlong': 'J', 'JString': 'Ljava/lang/String;',
@@ -41,26 +42,33 @@ def dynamic_links(graph, evidence):
     """Resolve only literal registration and static callback shapes."""
     rust = graph['rust']['functions']
     kotlin = graph['kotlin']['functions']
+    missing = {r['kotlin'] for r in graph['jni_unresolved']
+               if r['reason'] == 'missing_or_ambiguous_rust_name'}
     for row in graph['rust'].get('boundaries', []):
         if 'owner' not in row:
             continue
         registration = 'implementation' in row
         matches = [i for i, fn in enumerate(kotlin)
-                   if fn.get('jvm_owner') == row['owner'] and fn.get('jvm_static')
-                   and fn['name'] == row['name'] and ('jni_name' in fn) == registration
-                   and signature(fn['kotlin_types']) == row['descriptor']]
+                   if fn.get('jvm_owner') == row['owner'] and fn['name'] == row['name']
+                   and signature(fn.get('kotlin_types', [])) == row['descriptor']]
         if len(matches) != 1:
             continue
-        if row['owner'] in evidence:
-            methods = evidence[row['owner']]['methods']
-            if not any(m['name'] == row['name'] and m['descriptor'] == row['descriptor']
-                       and ('jni_candidates' in m) == registration for m in methods):
-                continue
         index = matches[0]
+        # A suspend function has an additional JVM Continuation parameter.
+        if (kotlin[index].get('suspend') or not kotlin[index].get('jvm_static')
+                or ('jni_name' in kotlin[index]) != registration):
+            continue
+        if row['owner'] in evidence:
+            methods = [m for m in evidence[row['owner']]['methods']
+                       if m['name'] == row['name'] and m['descriptor'] == row['descriptor']]
+            if (len(methods) != 1 or not methods[0]['static']
+                    or ('jni_candidates' in methods[0]) != registration):
+                continue
         if registration:
-            candidates = [i for i, f in enumerate(rust)
-                          if f['name'] == row['implementation'] and f['path'] == row['path']]
-            if len(candidates) != 1:
+            if index not in missing or not row['implementation']:
+                continue
+            candidates = [i for i, f in enumerate(rust) if f['name'] == row['implementation']]
+            if len(candidates) != 1 or rust[candidates[0]]['path'] != row['path']:
                 continue
             target = candidates[0]
             shape = check_shape(rust[target].get('extern_abi'), row['descriptor'])
@@ -87,12 +95,22 @@ def refine(graph, listings):
         evidence[owner] = parsed
         for method in parsed['methods']:
             if 'jni_candidates' in method:
-                methods[method['jni_candidates'][0]].append(method)
+                methods[method['jni_candidates'][0]].append((owner, method))
     exports = defaultdict(list)
     rust = graph['rust']['functions']
+    # Keep every namesake for inferred wrappers. Only a listed, explicit
+    # export can be distinguished from a plain non-exported declaration.
+    rust_names = Counter(f['name'] for f in rust)
+    plain_names = Counter()
+    blocked = {r['name'] for r in graph['rust'].get('unresolved_exports', [])}
+    registrations = Counter((r['owner'], r['name'], r['descriptor'])
+                            for r in graph['rust'].get('boundaries', [])
+                            if 'implementation' in r)
     for i, function in enumerate(rust):
         if 'export' not in function or function['export'] is not None:
             exports[function['name']].append(i)
+        elif not function.get('export_unknown') and not function.get('partial_file'):
+            plain_names[function['name']] += 1
     declarations = defaultdict(list)
     kotlin = graph['kotlin']['functions']
     for i, function in enumerate(kotlin):
@@ -104,17 +122,23 @@ def refine(graph, listings):
             def reject(reason):
                 unresolved.append(dict(name=short, kotlin=index, reason=reason))
 
-            sig = signature(kotlin[index].get('kotlin_types', []))
-            possible = methods[short]
-            if not possible and kotlin[index].get('jvm_owner') in evidence:
+            fn = kotlin[index]
+            sig = signature(fn.get('kotlin_types', []))
+            possible = [m for owner, m in methods[short]
+                        if owner == fn.get('jvm_owner', owner)
+                        and m['name'] == fn.get('name', m['name']).strip('`')]
+            if not possible and fn.get('jvm_owner') in evidence:
                 reject('missing_native_in_listing')
                 continue
             overloaded = len(possible) > 1 or len(indices) > 1
-            if overloaded and (not sig or len(indices) != len(possible) or exports[short]):
+            if overloaded and (not sig or len(indices) != len(possible) or exports[short]
+                               or sum(signature(kotlin[i].get('kotlin_types', [])) == sig
+                                      for i in indices) != 1):
                 reject('ambiguous_source_or_overload')
                 continue
             names = [short]
             desc = None
+            listed_static = None
             if possible:
                 matching = [m for m in possible if not sig or sig == m['descriptor']]
                 if len(matching) != 1:
@@ -122,14 +146,53 @@ def refine(graph, listings):
                     continue
                 names = matching[0]['jni_candidates']
                 desc = matching[0]['descriptor']
+                listed_static = matching[0]['static']
+            direct_match = False
+            if (desc and desc == sig and not overloaded and fn.get('jvm_static')
+                    and len(exports[short]) == 1):
+                direct = rust[exports[short][0]]
+                direct_match = ('macro' not in direct and not direct.get('partial_file')
+                                and check_shape(direct.get('export'), desc) == 'compatible_shape')
+            # A unique explicit export can supply a name observation, but a
+            # contradictory listing cannot establish a traversable JNI binding.
+            static_mismatch = (listed_static is not None and 'jvm_static' in fn
+                               and fn['jvm_static'] != listed_static)
+            if static_mismatch and not direct_match:
+                reject('jvm_static_mismatch')
+                continue
+            # A source signature can veto a short/long collision, but without
+            # javap it cannot establish a new long-name edge.
+            identities = names if possible or not sig else [
+                short, short + '__' + escape(sig[1:sig.index(')')])]
+            count = sum(rust_names[n] for n in identities)
+            # A unique direct short export and a matching static JVM listing
+            # establish a JNI candidate, not the identity of a same-named MIR body.
+            # Keep long-name collisions and inferred macro exports conservative.
+            if direct_match and listed_static:
+                count -= plain_names[short]
+            if count > 1 or blocked.intersection(identities):
+                reject('ambiguous_or_unsupported_rust_export')
+                continue
+            registered = registrations[fn.get('jvm_owner'), fn.get('name'), sig]
+            if registered > 1 or (registered and count):
+                reject('ambiguous_jni_registration')
+                continue
             targets = [(name, r) for name in names for r in exports[name]]
             if len(targets) != 1:
                 reject('missing_or_ambiguous_rust_name')
                 continue
             name, target = targets[0]
+            if short in STATUS_METHODS and (
+                    not fn.get('jvm_static') or sig != '(J)I'
+                    or check_shape(rust[target].get('export'), sig) != 'compatible_shape'):
+                reject('unsupported_status_wrapper_shape')
+                continue
             link = dict(kotlin=index, rust=target, resolution=(
                 'long_name_candidate' if name != short else 'short_name_candidate'))
-            if desc:
+            if static_mismatch:
+                link.update(name_only=True, reason='jvm_static_mismatch',
+                            javap_static=listed_static)
+            elif desc:
                 link['descriptor'] = desc
                 if 'export' in rust[target]:
                     shape = check_shape(rust[target]['export'], desc)
@@ -138,7 +201,7 @@ def refine(graph, listings):
                         continue
                     link['rust_shape'] = shape
                     if shape == 'compatible_shape':
-                        link['javap_static'] = matching[0]['static']
+                        link['javap_static'] = listed_static
                         link['arguments'] = [[i, i + 2] for i in range(
                             len(rust[target]['export']['parameters']) - 2)]
                         link['return_candidate'] = not desc.endswith('V')

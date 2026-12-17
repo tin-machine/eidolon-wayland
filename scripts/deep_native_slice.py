@@ -37,6 +37,8 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
                 connect(source, f'{language}:{target}',
                         {k: v for k, v in call.items() if k not in ('caller', 'candidates')})
     for link in graph['jni_candidates']:
+        if link.get('name_only'):
+            continue
         source = f"kotlin:{link['kotlin']}"
         target = f"rust:{link['rust']}"
         if link['resolution'] == 'callback_candidate':
