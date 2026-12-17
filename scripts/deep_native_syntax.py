@@ -218,7 +218,7 @@ def _native_method_type(name):
             and name.text.removeprefix(b'r#') == b'NativeMethod')
 
 
-def _registration_literal(node, pattern, *, into=False):
+def _jni_literal(node, pattern, *, into=False):
     # Accept only direct literals, with matching raw delimiters. Do not
     # interpret escapes, evaluate expressions or relax the key alphabet.
     suffix = rb'(?:\s*\.\s*into\s*\(\s*\))?' if into else b''
@@ -243,13 +243,14 @@ def literal_arguments(node, operation):
             if c.type not in ('line_comment', 'block_comment')]
     if not args or args[0].type not in ('string_literal', 'raw_string_literal'):
         return []
-    owner = _registration_literal(args[0], rb'[A-Za-z0-9_$/]+')
+    owner = _jni_literal(args[0], rb'[A-Za-z0-9_$/]+')
     if not owner:
         return []
     if operation == 'call_static_method' and len(args) == 4:
-        if args[0].type == args[1].type == args[2].type == 'string_literal':
-            return [dict(owner=owner, name=args[1].text.decode()[1:-1],
-                         descriptor=args[2].text.decode()[1:-1])]
+        name = _jni_literal(args[1], rb'[^./;\[<>\\\x00-\x1f\x7f]+')
+        sig = _jni_literal(args[2], rb'[\w/;$\[()]+')
+        if name and sig:
+            return [dict(owner=owner, name=name, descriptor=sig)]
     if (operation != 'register_native_methods' or len(args) != 2
             or args[1].type != 'reference_expression'):
         return []
@@ -274,8 +275,8 @@ def literal_arguments(node, operation):
         ptr = fields.get('fn_ptr')
         while ptr is not None and ptr.type == 'type_cast_expression':
             ptr = ptr.child_by_field_name('value')
-        name = _registration_literal(fields['name'], rb'\w+', into=True)
-        sig = _registration_literal(fields['sig'], rb'[\w/;$\[()]+', into=True)
+        name = _jni_literal(fields['name'], rb'\w+', into=True)
+        sig = _jni_literal(fields['sig'], rb'[\w/;$\[()]+', into=True)
         if name and sig:
             # Keep the registration identity even when the pointer is opaque.
             # It can veto a competing static edge but cannot become a callback.
@@ -333,6 +334,18 @@ def _trait_member(node):
                 candidate_only=True)
 
 
+def _has_vararg(parameters):
+    # The grammar can place parameter modifiers beside or inside a parameter.
+    pending = list(parameters.children)
+    while pending:
+        part = pending.pop()
+        if part.type == 'vararg':
+            return True
+        if part.type in ('parameter', 'parameter_modifiers', 'parameter_modifier', 'modifiers'):
+            pending.extend(part.children)
+    return False
+
+
 def declaration(node, path, positions, package):
     name = node.child_by_field_name('name')
     if not name or name.has_error:
@@ -375,19 +388,38 @@ def declaration(node, path, positions, package):
     if (package and parent and parent.type == 'object_declaration' and modifiers
             and parent.parent.type == 'source_file' and (is_static or external)):
         cls = parent.child_by_field_name('name')
-        if cls and b'@JvmName' not in modifiers.text:
+        if cls and (not external or b'@JvmName' not in modifiers.text):
             owner = package + '/' + cls.text.decode().strip('`')
             parameters = next(c for c in node.named_children if c.type == 'function_value_parameters')
             types = [c.named_children[-1].text.decode() for c in parameters.named_children
                      if c.type == 'parameter']
             result = next((c.text.decode() for c in node.named_children
-                           if c.start_byte > parameters.end_byte and c.type.endswith('type')), 'Unit')
-            item['kotlin_types'] = types + [result]
+                           if c.start_byte > parameters.end_byte and c.type.endswith('type')), None)
+            item['kotlin_types'] = types + [result if result is not None else 'Unit']
             item.update(jvm_owner=owner, jvm_static=is_static)
             if any(c.text == b'suspend' for c in modifiers.children):
                 item['suspend'] = True
             if external:
                 item['jni_name'] = 'Java_' + escape(owner) + '_' + escape(item['name'].strip('`'))
+            else:
+                # Only a plain function prefix excludes a hidden extension receiver.
+                previous = name.prev_sibling
+                while previous and previous.type in ('line_comment', 'block_comment', 'multiline_comment'):
+                    previous = previous.prev_sibling
+                body = next((c for c in node.named_children if c.type == 'function_body'), None)
+                if previous is not None and previous.type == '.':
+                    item['callback_extension'] = True
+                if any(re.match(rb'@\s*(?:kotlin\s*\.\s*jvm\s*\.\s*)?JvmName\b', c.text)
+                       for c in modifiers.named_children):
+                    item['callback_shape_unknown'] = 'unsupported_callback_jvm_name'
+                elif previous is None or previous.type not in ('fun', 'type_parameters'):
+                    item['callback_shape_unknown'] = 'unsupported_callback_receiver'
+                elif _has_vararg(parameters):
+                    item['callback_shape_unknown'] = 'unsupported_callback_vararg'
+                elif body is None:
+                    item['callback_shape_unknown'] = 'callback_body_missing'
+                elif result is None and not body.text.startswith(b'{'):
+                    item['callback_shape_unknown'] = 'callback_return_type_unobserved'
     return item
 
 

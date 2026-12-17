@@ -109,6 +109,15 @@ K2 IR の宣言位置・呼出式の結果型・引数位置、分岐・例外�
 k2_ir_reference は同じ module の対応するソース宣言が一意な場合のみ。生成コードや暗黙の呼出、外部 API、
 別 variant・test 等の module 外は網羅しない。ネストした lambda の実行時期やスレッドは推定しない。
 JNI は明示的な object の external と Rust の no_mangle wrapper、リテラルの登録配列と静的 callback の一部が対象。
+Rust の `call_static_method` は、owner・メソッド名・descriptor がそれぞれ直接の通常または raw 文字列リテラルで、
+パッケージ直下の Kotlin `object` にある非 external・非 suspend の `@JvmStatic` 宣言と一意に一致するときだけ候補にする。
+対象 owner の javap があれば同じ descriptor の非 native・static メソッドも必要。
+拡張 receiver を含む形状は照合しない。明示的な拡張宣言は receiver を省いた仮の descriptor で通常の overload と競合させないが、他の未知形状は一律に競合から除外しない。
+`vararg` は未対応で、要素型の descriptor では結ばない。明示的な `Unit?` 戻り値は `Lkotlin/Unit;` とし、`V` とは区別する。戻り型を省略した式本体は `Unit` に置き換えて照合しない。
+`@JvmName` / `@kotlin.jvm.JvmName` を明示した宣言はソース名で結ばず、変更後の JVM 名や import 別名からの解決も行わない。
+形状不明と判定した一致候補の棄却理由は全件グラフの `rust.boundaries` に記録する。descriptor の不一致などで候補がなければ `dynamic_unknown` のままとなる。
+探索では Rust の呼出行 (`boundary_path` / `boundary_line`) から Kotlin の宣言へ出る辺を、Rust 側の `out` と Kotlin 側の `in` で確認できる。
+文字列のエスケープ・変数・式、インスタンス callback、動的なクラス解決は追わない。Rust 側の receiver の型、実引数の整合性、JVM での呼出成功は証明しない。
 compatible_shape は引数と戻り型の単純な形状比較であり、ABI の証明ではない。
 `jni_flow_candidates` は対応する K2 呼出の引数 offset → Rust 仮引数番号（環境と class を含む）と戻り先の候補。
 

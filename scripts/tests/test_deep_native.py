@@ -510,6 +510,156 @@ fn bind(env: Env) {
         result = json.loads(self.cli('--symbol', 'rust:1', '--revision', sha, '--direction', 'out'))
         self.assertEqual(result['edges'][0]['target'], 'kotlin:1')
 
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_raw_static_callback_requires_a_matching_kotlin_shape_in_both_directions(self):
+        (self.repo / 'Bridge.kt').write_text('''package demo
+object Bridge {
+ @JvmStatic fun receive(n: Int): Int = n
+ @JvmStatic fun receive(n: Long): Long = n
+ @JvmStatic fun String.extension(n: Int): Int = n
+ @JvmStatic fun inferred() = 1
+}
+''')
+        (self.repo / 'a.rs').write_text(r'''fn send(env: Env) {
+    env.call_static_method(r#"demo/Bridge"#, r##"receive"##, r"(I)I", &[JValue::Int(7)]);
+}
+fn rejected(env: Env) {
+    env.call_static_method("demo/Bridge", r"extension", "(I)I", &[JValue::Int(7)]);
+    env.call_static_method("demo/Bridge", "inferred", "()V", &[]);
+    let name = "receive";
+    env.call_static_method("demo/Bridge", name, "(I)I", &[JValue::Int(7)]);
+    env.call_static_method("demo/Bridge", "receive", r"(Z)I", &[JValue::Bool(1)]);
+    env.call_static_method("demo/Bridge", "recei\x76e", "(I)I", &[JValue::Int(7)]);
+}
+''')
+        rev = self.commit()
+        listing = self.repo / '.git' / 'callback.javap'
+        listing.write_text('''public final class demo.Bridge {
+  public static final int receive(int);
+    descriptor: (I)I
+  public static final long receive(long);
+    descriptor: (J)J
+  public static final int extension(java.lang.String, int);
+    descriptor: (Ljava/lang/String;I)I
+  public static final int inferred();
+    descriptor: ()I
+}
+''')
+        for opts in [(), ('--javap', listing)]:
+            with self.subTest(listed=bool(opts)):
+                graph = json.loads(self.cli(*opts))
+                link, = graph['jni_candidates']
+                self.assertEqual((link['resolution'], link['descriptor'], link['boundary_path'],
+                                  link['boundary_line']), ('callback_candidate', '(I)I', 'a.rs', 2))
+                sender = graph['rust']['functions'][link['rust']]
+                receiver = graph['kotlin']['functions'][link['kotlin']]
+                self.assertEqual(sender['name'], 'send')
+                self.assertEqual((receiver['path'], receiver['line'], receiver['name']),
+                                 ('Bridge.kt', 3, 'receive'))
+                accepted, extension, inferred, dynamic, wrong_sig, escaped = graph['rust']['boundaries']
+                self.assertEqual(accepted['resolution'], 'callback_candidate')
+                for row in (extension, inferred, dynamic, wrong_sig, escaped):
+                    self.assertEqual(row['resolution'], 'dynamic_unknown')
+                self.assertEqual(extension['reason'], 'unsupported_callback_receiver')
+                self.assertEqual(inferred['reason'], 'callback_return_type_unobserved')
+                self.assertEqual(wrong_sig['descriptor'], '(Z)I')
+                for row in (dynamic, escaped):
+                    self.assertNotIn('owner', row)
+                self.assertFalse(graph['jni_flow_candidates'])
+                source, target = f"rust:{link['rust']}", f"kotlin:{link['kotlin']}"
+
+                def slice_at(symbol, direction):
+                    return json.loads(self.cli(*opts, '--symbol', symbol, '--revision', rev,
+                                               '--direction', direction))
+
+                for symbol, direction in [(source, 'out'), (target, 'in')]:
+                    edge, = slice_at(symbol, direction)['edges']
+                    self.assertEqual((edge['source'], edge['target'], edge['line'],
+                                      edge['boundary_path'], edge['descriptor']),
+                                     (source, target, 2, 'a.rs', '(I)I'))
+                self.assertFalse(slice_at(source, 'in')['edges'])
+                self.assertFalse(slice_at(target, 'out')['edges'])
+                self.assertFalse(slice_at(f"rust:{extension['caller']}", 'out')['edges'])
+                for i, _ in enumerate(graph['kotlin']['functions']):
+                    if i != link['kotlin']:
+                        self.assertFalse(slice_at(f'kotlin:{i}', 'in')['edges'])
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_callback_jvm_shape_guards_and_extension_overload(self):
+        (self.repo / 'Bridge.kt').write_text('''package demo
+object Bridge {
+ @JvmStatic fun variadic(vararg n: Int): Int = n.size
+ @JvmStatic fun nullableUnit(): Unit? = null
+ @JvmStatic @kotlin.jvm.JvmName("renamed") fun replaced(n: Int): Int = n
+ @JvmStatic @kotlin.jvm.JvmName("replaced") fun replacement(n: Int): Int = n
+ @JvmStatic fun receive(n: Int): Int = n
+ @JvmStatic fun String.receive(n: Int): Int = n
+ @JvmStatic fun uncertain(n: Int): Int = n
+ @JvmStatic fun uncertain(vararg n: Int): Int = n.size
+}
+''')
+        calls = [
+            ('wrong_vararg', 'variadic', '(I)I'),
+            ('unsupported_array', 'variadic', '([I)I'),
+            ('wrong_unit', 'nullableUnit', '()V'),
+            ('boxed_unit', 'nullableUnit', '()Lkotlin/Unit;'),
+            ('renamed_source', 'replaced', '(I)I'),
+            ('ordinary', 'receive', '(I)I'),
+            ('unsupported_extension', 'receive', '(Ljava/lang/String;I)I'),
+            ('ambiguous', 'uncertain', '(I)I'),
+        ]
+        (self.repo / 'a.rs').write_text(''.join(
+            f'fn {caller}(env: Env) {{\n'
+            f'    env.call_static_method("demo/Bridge", "{name}", "{desc}", &[]);\n}}\n'
+            for caller, name, desc in calls))
+        rev = self.commit()
+        listing = self.repo / '.git' / 'callback-shapes.javap'
+        listing.write_text('''class demo.Bridge {
+  public static int variadic(int...);
+    descriptor: ([I)I
+  public static kotlin.Unit nullableUnit();
+    descriptor: ()Lkotlin/Unit;
+  public static int renamed(int);
+    descriptor: (I)I
+  public static int replaced(int);
+    descriptor: (I)I
+  public static int receive(int);
+    descriptor: (I)I
+  public static int receive(java.lang.String, int);
+    descriptor: (Ljava/lang/String;I)I
+  public static int uncertain(int);
+    descriptor: (I)I
+  public static int uncertain(int...);
+    descriptor: ([I)I
+}
+''')
+        for opts in [(), ('--javap', listing)]:
+            with self.subTest(listed=bool(opts)):
+                graph = json.loads(self.cli(*opts))
+                rust, kotlin = (graph[lang]['functions'] for lang in ('rust', 'kotlin'))
+                self.assertEqual([(rust[r['rust']]['name'], kotlin[r['kotlin']]['line'],
+                                   r['descriptor'], r['boundary_line'])
+                                  for r in graph['jni_candidates']],
+                                 [('boxed_unit', 4, '()Lkotlin/Unit;', 11),
+                                  ('ordinary', 7, '(I)I', 17)])
+                rows = {rust[b['caller']]['name']: b for b in graph['rust']['boundaries']}
+                self.assertEqual(rows['wrong_vararg']['reason'], 'unsupported_callback_vararg')
+                self.assertEqual(rows['renamed_source']['reason'], 'unsupported_callback_jvm_name')
+                self.assertFalse(graph['jni_flow_candidates'])
+                for lang, direction in [('rust', 'out'), ('kotlin', 'in')]:
+                    for index, fn in enumerate(graph[lang]['functions']):
+                        symbol = f'{lang}:{index}'
+                        with self.subTest(symbol=symbol, name=fn['name']):
+                            sliced = json.loads(self.cli(*opts, '--revision', rev,
+                                                         '--symbol', symbol, '--direction', direction))
+                            expected = [
+                                (f"rust:{link['rust']}", f"kotlin:{link['kotlin']}",
+                                 'a.rs', link['boundary_line'], link['descriptor'])
+                                for link in graph['jni_candidates'] if link[lang] == index]
+                            self.assertEqual([(e['source'], e['target'], e['boundary_path'],
+                                               e['line'], e['descriptor']) for e in sliced['edges']],
+                                             expected)
+
     def status_fixture(self, rust, declaration='@JvmStatic external fun nativeDestroy(handle: Long): Int'):
         bridge = self.repo / 'native/android/src/bridge.rs'
         bridge.parent.mkdir(parents=True, exist_ok=True)

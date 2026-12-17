@@ -21,6 +21,20 @@ def signature(types):
     return '(' + ''.join(values[:-1]) + ')' + values[-1]
 
 
+def _callback_signature(types):
+    # Unit is void only in a non-null return position. Keep the native
+    # declaration and registration profile unchanged.
+    result = signature(types)
+    if result is None:
+        return None
+    args, returns = result.split(')', 1)
+    args = args.replace('V', 'Lkotlin/Unit;') if any(
+        t in ('Unit', 'Unit?') for t in types[:-1]) else args
+    if types[-1] == 'Unit?':
+        returns = 'Lkotlin/Unit;'
+    return args + ')' + returns
+
+
 def check_shape(export, descriptor):
     if not export or export['parameters'][:2] != ['EnvUnowned', 'JClass']:
         return 'unknown'
@@ -63,16 +77,28 @@ def dynamic_links(graph, evidence):
         if 'owner' not in row:
             continue
         registration = 'implementation' in row
+        shape = signature if registration else _callback_signature
         matches = [i for i, fn in enumerate(kotlin)
                    if i not in excluded and fn.get('jvm_owner') == row['owner']
                    and _method_name(fn) == row['name']
-                   and signature(fn.get('kotlin_types', [])) == row['descriptor']]
+                   and shape(fn.get('kotlin_types', [])) == row['descriptor']]
+        if not registration:
+            # An explicit extension has an extra JVM parameter, so its
+            # receiver-less descriptor cannot compete with a plain match.
+            # Other unknown shapes still count towards ambiguity.
+            plain = [i for i in matches if not kotlin[i].get('callback_extension')]
+            if not plain and matches:
+                row['reason'] = 'unsupported_callback_receiver'
+            matches = plain
         if len(matches) != 1:
             continue
         index = matches[0]
         # A suspend function has an additional JVM Continuation parameter.
         if (kotlin[index].get('suspend') or not kotlin[index].get('jvm_static')
                 or ('jni_name' in kotlin[index]) != registration):
+            continue
+        if not registration and (reason := kotlin[index].get('callback_shape_unknown')):
+            row['reason'] = reason
             continue
         if row['owner'] in evidence:
             methods = [m for m in evidence[row['owner']]['methods']
