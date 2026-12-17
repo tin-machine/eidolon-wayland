@@ -233,6 +233,13 @@ def declaration(node, path, positions, package):
                 start=positions.locate(node.start_byte)['offset'],
                 end=positions.locate(node.end_byte)['offset'], **positions.locate(name.start_byte))
     if node.type in ('function_item', 'function_signature_item'):
+        previous = node.prev_named_sibling
+        while previous and previous.type in ('attribute_item', 'line_comment', 'block_comment'):
+            if (previous.type == 'attribute_item'
+                    and re.sub(rb'\s+', b'', previous.text) == b'#[test]'):
+                item['test_marker'] = '#[test]'
+                break
+            previous = previous.prev_named_sibling
         member = _trait_member(node)
         if member:
             item['trait_member'] = member
@@ -249,11 +256,16 @@ def declaration(node, path, positions, package):
         return item
     parent = node.parent.parent if node.parent else None
     modifiers = next((c for c in node.named_children if c.type == 'modifiers'), None)
+    if modifiers and any(c.text in (b'@Test', b'@kotlin.test.Test', b'@org.junit.Test')
+                         for c in modifiers.named_children):
+        item['test_marker'] = '@Test'
+    external = bool(modifiers and any(
+        c.type == 'function_modifier' and c.text == b'external' for c in modifiers.named_children))
+    if external:
+        item['external'] = True
     is_static = bool(modifiers and any(c.text == b'@JvmStatic' for c in modifiers.named_children))
     if (package and parent and parent.type == 'object_declaration' and modifiers
-            and parent.parent.type == 'source_file'
-            and (is_static or any(
-                c.type == 'function_modifier' and c.text == b'external' for c in modifiers.named_children))):
+            and parent.parent.type == 'source_file' and (is_static or external)):
         cls = parent.child_by_field_name('name')
         if cls and b'@JvmName' not in modifiers.text:
             owner = package + '/' + cls.text.decode().strip('`')
@@ -266,8 +278,7 @@ def declaration(node, path, positions, package):
             item.update(jvm_owner=owner, jvm_static=is_static)
             if any(c.text == b'suspend' for c in modifiers.children):
                 item['suspend'] = True
-            if any(c.type == 'function_modifier' and c.text == b'external'
-                   for c in modifiers.named_children):
+            if external:
                 item['jni_name'] = 'Java_' + escape(owner) + '_' + escape(item['name'].strip('`'))
     return item
 

@@ -112,6 +112,7 @@ def rust_references(data, source):
             else:
                 target = next(iter(candidates))
                 resolve(call, target, 'rust_analyzer_reference')
+                call['type_unknown'] = 'lsif_result_type_not_imported'
                 member = data['functions'][target].get('trait_member')
                 if member:
                     # A trait signature is not an implementation. Never enumerate
@@ -240,6 +241,8 @@ def kotlin_references(data, source):
                     ir_declaration_offset=int(position), argument_offsets=offsets, **scope)
         if not result.strip():
             call['type_unknown'] = 'empty_ir_result_type'
+        elif any(marker in result for marker in ('ERROR TYPE', 'ERROR CLASS', 'IrErrorType')):
+            call['type_unknown'] = 'error_ir_result_type'
     for call in data['calls']:
         if call.get('resolution') == 'k2_ir_reference':
             continue
@@ -322,6 +325,7 @@ def apply(graph, manifest, expected_profile):
     files = spec['inputs']
     if not files or not set(files) <= INPUTS:
         raise ValueError('unsupported evidence inputs')
+    graph['evidence']['input_kinds'] = sorted(files)
     listings = []
     for name in sorted(files):
         path = manifest.parent / name

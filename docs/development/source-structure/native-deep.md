@@ -25,13 +25,27 @@ python scripts/deep_structure.py targeted-deep --native --repo . \
 `--native` はサブコマンドの直後に置く。出力は stdout。既存 Python コマンドの出力形式は変更しない。
 `--direction` は in / out / both、範囲は 0–3 hops、1–500 nodes、1–2000 edges、1024–1048576 bytes。
 root も入らなければ拒否。先に意味参照、次に JNI 候補、最後に語彙上の候補を各ノードで探索する。
-`slice_truncated` は表示上限、`graph_omitted_candidates` は語彙候補を各16件までとした影響（グラフ全体）。
+`slice_truncated` は node・edge・byte 上限による省略、または指定方向の hop 境界に未表示の辺が残ることを示す。既に表示した辺を逆向きにたどれるだけの場合は打ち切りとしない。`graph_omitted_candidates` は語彙候補を各16件までとした影響（グラフ全体）。
 `unresolved_calls` は検出した呼出のうち候補なしの件数で、未検出の呼出や macro 展開を含まない。
-位置は 1 始まりの行、0 始まりの UTF-16 列と offset。byte は UTF-8。test_candidate はファイルパスのヒューリスティック。
+位置は 1 始まりの行、0 始まりの UTF-16 列と offset。byte は UTF-8。`test_candidate` は構文上のテスト印またはファイルパスによる候補。Kotlin の `external` 宣言は、JNI 名を解決できない場合もパスだけではテスト候補にしない。
 
 `native-deep --incremental` は信頼できる個人用 checkout の Git 管理領域に、blob・path・解析器・Python・文法バージョン別の構文結果だけをキャッシュする。
 全呼出候補、コンパイラ結果の結合、JNI は毎回作り直す。verify と artifact を指定した探索はキャッシュを使わず再生成してバイト比較する。
 `native-deep --diff "$base_sha"` は同じ構文プロファイルで base と HEAD のファイルと JNI 名称辺の差を出す。型の意味的な同値性を判定するものではない。
+
+両 SHA の信頼済みコンパイラ結果を別ディレクトリで用意した場合は、変更宣言への逆向きの参照経路も取得できる。
+
+```sh
+python scripts/deep_structure.py native-deep --diff "$base_sha" \
+  --base-evidence "$base_out/manifest.json" --evidence "$out/manifest.json" \
+  --profile "$profile" --hops 3 --max-bytes 32000
+```
+
+`semantic_impact.before` / `after` は各 SHA 内で独立した候補。変更 blob 内の宣言で、同じパスの相手側に同一の宣言テキストがないものを起点とする。行移動だけでは変更としない。同一テキストの重複、宣言外の設定やマクロの変更、参照先だけの変化は網羅しない。
+`paths[].steps` は呼出元から `changed` までの順で、`caller` は宣言位置、`line` / `column` は参照位置。JNI は K2 観測下の静的宣言と javap・Rust の互換形状がそろう候補だけで、`site_kind: jni_declaration` の行は呼出行ではない。語彙候補・動的登録・callback はこの影響経路に含めない。
+`test_candidate` の根拠は `test_basis` の構文上のテスト印またはパス。テストの実行・検出・合格の証明ではない。`type_unknown` は参照と型の確度の違い、`reference_gaps` は各グラフ全体の欠測理由別件数を示す。
+SHA・profile・producer・入力種別・記録された classpath / Cargo 構成などの不一致、両側に残る Kotlin ファイルの観測集合の違いは拒否する。未記録の構成の同一性は保証しない。
+各起点と呼出元の組では最初の最短経路だけをさらに展開する。上限は両側合計で HEAD 側から適用し、重複表示する経路の各ステップも辺数に含む。`truncated_by` は hop・node・edge・byte の打ち切り理由。差分と出所だけでバイト上限を超える場合は拒否する。
 文法が欠ける場合は言語別 status が unavailable。partial はパースエラーあり。構文候補は失敗した部分の外でも不完全になり得る。
 
 ## コンパイラの結果を追加する

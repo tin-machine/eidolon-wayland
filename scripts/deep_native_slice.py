@@ -1,5 +1,5 @@
 """Deterministic, byte-bounded bidirectional traversal of the candidate graph."""
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 import json
 
 
@@ -7,11 +7,124 @@ def encoded_size(value):
     return len(json.dumps(value, separators=(',', ':')).encode()) + 1
 
 
-def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=65536,
-                 direction='both'):
+def check_bounds(hops, limit, edge_limit, max_bytes, direction):
     if not (0 <= hops <= 3 and 1 <= limit <= 500 and 1 <= edge_limit <= 2000
             and 1024 <= max_bytes <= 1048576 and direction in ('both', 'in', 'out')):
         raise ValueError('invalid neighborhood bounds')
+
+
+def test_basis(node):
+    if node.get('test_marker'):
+        return node['test_marker']
+    # An external declaration can share a test file with its actual caller,
+    # even when its JVM owner or JNI name cannot be resolved.
+    if node.get('external') or 'jni_name' in node:
+        return None
+    path = node['path']
+    if (any(part.lower().startswith('test') or part.lower() == 'androidtest'
+            for part in path.split('/')) or path.endswith(('Test.kt', 'Tests.kt', '_test.rs'))):
+        return 'path'
+    return None
+
+
+def _incoming_references(graph):
+    incoming = defaultdict(list)
+    for language, provider in [('rust', 'rust_analyzer_reference'), ('kotlin', 'k2_ir_reference')]:
+        for call in graph[language]['calls']:
+            if (call['resolution'] != provider or call.get('reference_unknown')
+                    or call['candidate_count'] != 1 or len(call['candidates']) != 1):
+                continue
+            site = {k: call[k] for k in ('line', 'column', 'resolution', 'result_type',
+                    'type_unknown', 'dispatch_unknown', 'nested', 'suspend') if k in call}
+            target = (language, call['candidates'][0])
+            incoming[target].append(((language, call['caller']), site))
+    # A source name match, a callback, or an opaque registration is not a
+    # compiler reference. Only bridge a listed, compatible static candidate.
+    for link in graph['jni_candidates']:
+        fn = graph['kotlin']['functions'][link['kotlin']]
+        if (link['resolution'] not in ('short_name_candidate', 'long_name_candidate')
+                or link.get('name_only') or link.get('javap_static') is not True
+                or link.get('rust_shape') != 'compatible_shape' or not fn.get('jvm_static')
+                or fn.get('suspend') or 'k2_files' not in graph['kotlin']):
+            continue
+        site = dict(line=fn['line'], column=fn['column'], resolution=link['resolution'],
+                    descriptor=link['descriptor'], site_kind='jni_declaration',
+                    type_unknown='jni_shape_only')
+        incoming['rust', link['rust']].append((('kotlin', link['kotlin']), site))
+    return incoming
+
+
+def add_impact(result, sides, hops, limit, edge_limit, max_bytes):
+    """Bounded incoming witnesses. Never join revision-local indices across sides."""
+    check_bounds(hops, limit, edge_limit, max_bytes, 'in')
+    cuts = dict(hops=False, nodes=False, edges=False, bytes=False)
+    report = dict(direction='in', change_basis='declaration_text_absent_at_same_path',
+                  jni_scope='listed_compatible_static_candidates_only', hops=hops,
+                  max_nodes=limit, max_edges=edge_limit, max_bytes=max_bytes,
+                  truncated=False, truncated_by=cuts, candidate_only=True)
+    result['semantic_impact'] = report
+    for side, (graph, roots) in sides.items():
+        gaps = Counter(c['reference_unknown'] for lang in ('rust', 'kotlin')
+                       for c in graph[lang]['calls'] if 'reference_unknown' in c)
+        report[side] = dict(revision=graph['revision'], schema=graph['schema'],
+                            evidence=graph['evidence'], semantic_scope=graph['semantic_scope'],
+                            coverage={k: graph[k]['status'] for k in ('rust', 'kotlin')},
+                            reference_gaps=dict(gaps), changed_declarations=len(roots), paths=[])
+    used = encoded_size(result)
+    if used > max_bytes:
+        raise ValueError('byte budget smaller than diff and provenance')
+    selected = set()
+    edges = 0
+    for side, (graph, roots) in sides.items():
+        incoming = _incoming_references(graph)
+        rows = report[side]['paths']
+
+        def location(key):
+            language, index = key
+            fn = graph[language]['functions'][index]
+            return dict(symbol=f'{language}:{index}', path=fn['path'], name=fn['name'],
+                        line=fn['line'], column=fn['column'])
+
+        pending = deque((root, root, []) for root in roots if root in incoming)
+        expanded = {(root, root) for root in roots}
+        while pending:
+            root, current, path = pending.popleft()
+            if len(path) == hops:
+                if incoming.get(current):
+                    cuts['hops'] = True
+                continue
+            for caller, site in incoming.get(current, ()):
+                extra = {(side, root), (side, caller)} - selected
+                if len(selected) + len(extra) > limit:
+                    cuts['nodes'] = True
+                    continue
+                if edges + len(path) + 1 > edge_limit:
+                    cuts['edges'] = True
+                    continue
+                steps = [dict(caller=location(caller), **site), *path]
+                fn = graph[caller[0]]['functions'][caller[1]]
+                basis = test_basis(fn)
+                row = dict(changed=location(root), steps=steps,
+                           test_candidate=bool(basis), test_basis=basis)
+                cost = encoded_size(row) - int(not rows)
+                if used + cost > max_bytes:
+                    cuts['bytes'] = True
+                    continue
+                rows.append(row)
+                selected.update(extra)
+                used += cost
+                edges += len(steps)
+                # Retain each observed site, but expand only the first shortest
+                # witness for each caller/root pair, including recursive graphs.
+                if (root, caller) not in expanded:
+                    expanded.add((root, caller))
+                    pending.append((root, caller, steps))
+    report['truncated'] = any(cuts.values())
+
+
+def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=65536,
+                 direction='both'):
+    check_bounds(hops, limit, edge_limit, max_bytes, direction)
     nodes = {}
     adjacency = defaultdict(list)
     unresolved = Counter()
@@ -56,8 +169,7 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
     def describe(key):
         node = nodes[key]
         result = dict(node, unresolved_calls=unresolved[key],
-                      test_candidate=any(part.lower().startswith('test')
-                                         for part in node['path'].split('/')))
+                      test_candidate=bool(test_basis(node)))
         if key in gaps:
             result['reference_gaps'] = dict(gaps[key])
         return result
@@ -108,4 +220,8 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
                 used += cost
                 edges.append(edge)
         frontier = following
+    # In both directions a boundary node can also point back along an
+    # already displayed edge. Only unseen edges imply a hop cutoff.
+    if any(id(edge) not in visited for current in frontier for edge in adjacency[current]):
+        result['slice_truncated'] = True
     return result

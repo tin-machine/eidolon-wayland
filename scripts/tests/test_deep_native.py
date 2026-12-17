@@ -88,8 +88,8 @@ class Native(unittest.TestCase):
         (self.repo / 'b.rs').write_text('fn changed() {}')
         self.assertNotEqual(run('repository-deep').returncode, 0)
 
-    def compiler_fixture(self, rev, profile, inputs, *options):
-        directory = self.repo / '.git'
+    def write_evidence(self, rev, profile, inputs, directory):
+        directory.mkdir(parents=True, exist_ok=True)
         hashes = {}
         for name, payload in inputs.items():
             (directory / name).write_bytes(payload)
@@ -97,8 +97,227 @@ class Native(unittest.TestCase):
         manifest = directory / 'manifest.json'
         manifest.write_text(json.dumps(dict(schema=1, revision=rev, profile=profile,
             producer=dict(fixture=profile), inputs=hashes)))
+        return manifest
+
+    def compiler_fixture(self, rev, profile, inputs, *options):
+        manifest = self.write_evidence(rev, profile, inputs, self.repo / '.git')
         return json.loads(self.cli('--incremental', '--profile', profile,
                                    '--evidence', manifest, *options))
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_semantic_diff_tracks_overload_witnesses_and_rejects_stale_profiles(self):
+        tests = 'src/androidTest/Use.kt'
+        (self.repo / tests).parent.mkdir(parents=True)
+        (self.repo / tests).write_text('fun checkVia() = via()\nfun guessed() = pick(1)\n')
+        callers = 'fun via() = pick(1)\nfun untouched() = pick("s")\n'
+        (self.repo / 'Main.kt').write_text(callers)
+        prefix = 'fun pick(x: String) = x\n'
+
+        def revision(label, extra, body):
+            lib = extra + prefix + 'fun pick(x: Int) = ' + body + '\n'
+            (self.repo / 'Lib.kt').write_text(lib)
+            rev = self.commit()
+            first, second = callers.index('pick'), callers.rindex('pick')
+            site = (self.repo / tests).read_text().index('via()')
+            observations = (k2_row('file', 'Lib.kt') + k2_row('file', 'Main.kt')
+                + k2_row('file', tests)
+                + k2_row('call', 'Main.kt', first, first + 7, 'Lib.kt',
+                         len(extra + prefix), 'pick', 'kotlin.Int', 'false', first + 5)
+                + k2_row('call', 'Main.kt', second, second + 9, 'Lib.kt',
+                         len(extra), 'pick', 'kotlin.String', 'false', second + 5)
+                + k2_row('call', tests, site, site + 5, 'Main.kt', 0,
+                         'via', '', 'false', ''))
+            inputs = {'kotlin.tsv': observations, 'kotlin.tsv.classpath': b'a' * 64}
+            manifest = self.write_evidence(rev, 'debug', inputs, self.repo / '.git' / label)
+            return rev, manifest, inputs
+
+        old, base, old_inputs = revision('old', '', '1')
+        head, current, inputs = revision('new', 'fun added() = 7\n', '2')
+        opts = ['--diff', old, '--base-evidence', base, '--evidence', current,
+                '--profile', 'debug']
+        raw = self.cli(*opts, '--hops', '2')
+        self.assertEqual(raw, self.cli(*opts, '--hops', '2', '--incremental'))
+        self.assertEqual(raw, self.cli(*opts, '--hops', '2', '--incremental'))
+        delta = json.loads(raw)
+        self.assertEqual(delta['changed_files']['kotlin'], ['Lib.kt'])
+        impact = delta['semantic_impact']
+        self.assertFalse(impact['truncated'])
+        for side, rev, line in [('before', old, 2), ('after', head, 3)]:
+            data = impact[side]
+            self.assertEqual(data['revision'], rev)
+            self.assertEqual(data['evidence']['profile'], 'debug')
+            self.assertEqual(data['reference_gaps']['k2_call_missing'], 1)
+            self.assertEqual(data['semantic_scope']['rust']['reference_unknown'], 'lsif_not_supplied')
+            direct, indirect = data['paths']
+            self.assertFalse(direct['test_candidate'])
+            self.assertEqual(direct['changed']['path'], 'Lib.kt')
+            self.assertEqual(direct['changed']['line'], line)
+            self.assertEqual(direct['steps'][0]['result_type'], 'kotlin.Int')
+            self.assertEqual(direct['steps'][0]['column'], callers.index('pick'))
+            self.assertEqual(indirect['changed'], direct['changed'])
+            self.assertTrue(indirect['test_candidate'])
+            self.assertEqual(indirect['test_basis'], 'path')
+            self.assertEqual([(s['caller']['name'], s['line'], s['resolution'])
+                              for s in indirect['steps']],
+                             [('checkVia', 1, 'k2_ir_reference'), ('via', 1, 'k2_ir_reference')])
+            self.assertEqual(indirect['steps'][0]['caller']['path'], tests)
+            self.assertEqual(indirect['steps'][0]['type_unknown'], 'empty_ir_result_type')
+            self.assertEqual(indirect['steps'][1:], direct['steps'])
+        for bound, value, reason in [('--max-nodes', '1', 'nodes'),
+                                     ('--max-edges', '1', 'edges'),
+                                     ('--max-bytes', str(len(raw) - 100), 'bytes')]:
+            with self.subTest(bound=bound):
+                limited = self.cli(*opts, '--hops', '2', bound, value)
+                if bound == '--max-bytes':
+                    self.assertLessEqual(len(limited), int(value))
+                report = json.loads(limited)['semantic_impact']
+                self.assertTrue(report['truncated'])
+                self.assertTrue(report['truncated_by'][reason])
+        shallow = json.loads(self.cli(*opts, '--hops', '1'))['semantic_impact']
+        self.assertTrue(shallow['truncated_by']['hops'])
+        self.assertFalse(any(p['test_candidate'] for p in shallow['after']['paths']))
+        self.cli(*opts, '--max-bytes', '1024', ok=False)
+        self.cli('--diff', old, '--evidence', current, '--profile', 'debug', ok=False)
+        self.cli('--diff', old, '--base-evidence', current, '--evidence', current,
+                 '--profile', 'debug', ok=False)
+        self.cli(*opts[:-1], 'release', ok=False)
+        for label, different in [
+                ('classpath', old_inputs | {'kotlin.tsv.classpath': b'b' * 64}),
+                ('source_set', old_inputs | {'kotlin.tsv': k2_row('file', 'Lib.kt')}),
+                ('missing_input', {'kotlin.tsv': old_inputs['kotlin.tsv']})]:
+            with self.subTest(label=label):
+                other = self.write_evidence(old, 'debug', different, self.repo / '.git' / label)
+                self.cli('--diff', old, '--base-evidence', other, '--evidence', current,
+                         '--profile', 'debug', ok=False)
+        # The established aliases still rebuild the same evidence-backed graph.
+        def alias(command, *args):
+            return subprocess.run([sys.executable, CLI, command, '--native', '--repo', self.repo,
+                                   '--profile', 'debug', '--evidence', current, *args],
+                                  capture_output=True)
+        full = alias('repository-deep')
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(full.stdout, self.cli('--profile', 'debug', '--evidence', current,
+                                                '--incremental'))
+        artifact = self.repo / '.git' / 'observed.json'
+        artifact.write_bytes(full.stdout)
+        self.assertEqual(alias('verify', '--artifact', artifact).returncode, 0)
+        symbol = impact['after']['paths'][0]['changed']['symbol']
+        targeted = alias('targeted-deep', '--artifact', artifact, '--symbol', symbol,
+                         '--direction', 'in', '--hops', '2')
+        self.assertEqual(targeted.returncode, 0, targeted.stderr)
+        sliced = json.loads(targeted.stdout)
+        self.assertFalse(sliced['slice_truncated'])
+        limited = alias('targeted-deep', '--artifact', artifact, '--symbol', symbol,
+                        '--direction', 'in', '--hops', '1')
+        self.assertEqual(limited.returncode, 0, limited.stderr)
+        one_hop = json.loads(limited.stdout)
+        self.assertTrue(one_hop['slice_truncated'])
+        self.assertEqual(len(one_hop['edges']), 1)
+        self.assertEqual({n['name'] for n in one_hop['nodes'].values()}, {'pick', 'via'})
+        self.assertFalse(any(n['test_candidate'] for n in one_hop['nodes'].values()))
+        self.assertEqual(len(sliced['edges']), 2)
+        self.assertEqual({e['resolution'] for e in sliced['edges']}, {'k2_ir_reference'})
+        self.assertEqual([n['name'] for n in sliced['nodes'].values() if n['test_candidate']],
+                         ['checkVia'])
+        self.write_evidence(head, 'debug', inputs | {'kotlin.tsv.classpath': b'c' * 64},
+                            current.parent)
+        self.assertNotEqual(alias('verify', '--artifact', artifact).returncode, 0)
+        self.assertNotEqual(alias('targeted-deep', '--artifact', artifact,
+                                  '--symbol', symbol).returncode, 0)
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_external_without_jni_name_is_not_a_path_test(self):
+        (self.repo / 'BridgeTest.kt').write_text(
+            'object B {\n @JvmStatic external fun f(): Int\n}\nfun smoke() = B.f()\n')
+        rev = self.commit()
+        args = ['--revision', rev, '--symbol', 'kotlin:0', '--direction', 'both']
+        raw = self.cli(*args, '--hops', '1')
+        self.assertEqual(raw, self.cli(*args, '--hops', '1', '--incremental'))
+        sliced = json.loads(raw)
+        external = sliced['nodes']['kotlin:0']
+        self.assertEqual(external['name'], 'f')
+        self.assertTrue(external['external'])
+        self.assertNotIn('jni_name', external)
+        self.assertFalse(external['test_candidate'])
+        caller = sliced['nodes']['kotlin:1']
+        self.assertEqual(caller['name'], 'smoke')
+        self.assertTrue(caller['test_candidate'])
+        self.assertEqual(len(sliced['edges']), 1)
+        self.assertFalse(sliced['slice_truncated'])
+        root_only = json.loads(self.cli(*args, '--hops', '0'))
+        self.assertTrue(root_only['slice_truncated'])
+        self.assertFalse(root_only['edges'])
+        self.assertEqual(list(root_only['nodes']), ['kotlin:0'])
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_semantic_diff_rust_test_and_static_jni_require_reference_evidence(self):
+        kotlin = ('package demo\nobject B {\n @JvmStatic external fun f(): Int\n}\n'
+                  'fun smoke() = B.f()\n')
+        (self.repo / 'BridgeTest.kt').write_text(kotlin)
+        site = kotlin.index('f()', kotlin.index('fun smoke'))
+        ir = (k2_row('file', 'BridgeTest.kt')
+              + k2_row('call', 'BridgeTest.kt', site, site + 3, 'BridgeTest.kt',
+                       kotlin.index('fun f'), 'f', 'kotlin.Int', 'false', site - 2))
+        listing = (b'class demo.B {\n  public static native int f();\n'
+                   b'    descriptor: ()I\n}\n')
+        wrapper = ('#[unsafe(no_mangle)]\n'
+                   'pub extern "system" fn Java_demo_B_f(_: EnvUnowned, _: JClass) -> jint { a() }\n'
+                   '#[test]\nfn verify_a() { a(); }\n')
+        rows = [dict(label='metaData', projectRoot='file:///x', version='0.5.0',
+                     positionEncoding='utf-16', toolInfo=dict(name='rust-analyzer')),
+                dict(label='document', id=10, uri='file:///x/a.rs')]
+        for line, col in [(1, 3), (3, wrapper.splitlines()[1].index('a()')),
+                          (5, wrapper.splitlines()[3].rindex('a()'))]:
+            rows.append(dict(label='range', id=line, start=dict(line=line - 1, character=col)))
+        for role, ids in [('definitions', [1]), ('references', [3, 5])]:
+            rows.append(dict(label='item', document=10, outV=20, property=role, inVs=ids))
+        inputs = {'host.lsif': ''.join(json.dumps(row) + '\n' for row in rows).encode(),
+                  'kotlin.tsv': ir, 'bridge.javap': listing}
+        revisions = []
+        for value in (1, 2):
+            (self.repo / 'a.rs').write_text(f'fn a() -> jint {{ {value} }}\n' + wrapper)
+            revisions.append(self.commit())
+        for label, evidence, expected in [
+                ('listed', inputs, True),
+                ('instance', inputs | {'bridge.javap': listing.replace(b'static ', b'')}, False),
+                ('name_only', {k: v for k, v in inputs.items() if k != 'bridge.javap'}, False)]:
+            with self.subTest(label=label):
+                base, current = [self.write_evidence(rev, 'host-debug', evidence,
+                                 self.repo / '.git' / label / rev) for rev in revisions]
+                args = ['--diff', revisions[0], '--base-evidence', base, '--evidence', current,
+                        '--profile', 'host-debug', '--hops', '3']
+                raw = self.cli(*args)
+                self.assertEqual(raw, self.cli(*args, '--incremental'))
+                report = json.loads(raw)['semantic_impact']
+                for side in ('before', 'after'):
+                    data = report[side]
+                    self.assertEqual(data['changed_declarations'], 1)
+                    self.assertEqual(data['reference_gaps']['lsif_file_missing'], 1)
+                    candidates = {p['steps'][0]['caller']['name']: p for p in data['paths']
+                                  if p['test_candidate']}
+                    self.assertEqual(set(candidates), {'verify_a', 'smoke'} if expected
+                                     else {'verify_a'})
+                    direct = candidates['verify_a']
+                    self.assertEqual(direct['test_basis'], '#[test]')
+                    self.assertEqual(direct['changed']['line'], 1)
+                    self.assertEqual(direct['steps'][0]['line'], 5)
+                    self.assertEqual(direct['steps'][0]['type_unknown'],
+                                     'lsif_result_type_not_imported')
+                    self.assertFalse(any(p['steps'][0]['caller']['name'] == 'b'
+                                         for p in data['paths']))
+                    if expected:
+                        steps = candidates['smoke']['steps']
+                        self.assertEqual([(s['resolution'], s['line']) for s in steps],
+                                         [('k2_ir_reference', 5), ('short_name_candidate', 3),
+                                          ('rust_analyzer_reference', 3)])
+                        self.assertEqual(steps[1]['site_kind'], 'jni_declaration')
+                        self.assertEqual(steps[1]['descriptor'], '()I')
+                        self.assertEqual(candidates['smoke']['test_basis'], 'path')
+                        bridge, = [p for p in data['paths']
+                                   if p['steps'][0]['caller']['name'] == 'f']
+                        self.assertEqual(bridge['steps'], steps[1:])
+                        self.assertFalse(bridge['test_candidate'])
+                        self.assertIsNone(bridge['test_basis'])
 
     def test_manifest_integrity(self):
         manifest = self.repo / 'input.json'
@@ -138,6 +357,8 @@ class Native(unittest.TestCase):
             graph = json.loads(self.cli(*args))
             self.assertEqual(len(graph['edges']), 2)
             self.assertEqual(set(graph['nodes']), {'rust:0', 'kotlin:0', 'kotlin:1'})
+            self.assertFalse(graph['nodes']['kotlin:0']['test_candidate'])
+            self.assertTrue(graph['nodes']['kotlin:1']['test_candidate'])
             limited = self.cli(*args, '--max-bytes', '1600')
             self.assertLessEqual(len(limited), 1600)
             self.assertTrue(json.loads(limited)['slice_truncated'])

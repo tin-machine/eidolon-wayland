@@ -15,7 +15,7 @@ import tempfile
 from deep_evidence import apply, digest, semantic_scope
 from deep_flow import summarize
 from deep_jni import refine
-from deep_native_slice import neighborhood
+from deep_native_slice import add_impact, neighborhood
 from deep_native_syntax import analyze
 
 
@@ -133,12 +133,53 @@ def changed(before, after):
     def links(g):
         return {(g['kotlin']['functions'][link['kotlin']]['path'],
                  g['rust']['functions'][link['rust']]['path'],
-                 g['rust']['functions'][link['rust']]['name']) for link in g['jni_candidates']}
+                 g['rust']['functions'][link['rust']]['name']) for link in g['jni_candidates']
+                if not link.get('name_only')}
 
     old, new = links(before), links(after)
     return dict(base=before['revision'], revision=after['revision'], changed_files=files,
                 added_jni=sorted(new - old), removed_jni=sorted(old - new),
                 generator=after['generator'], versions=after['versions'], candidate_only=True)
+
+
+def _declaration_texts(graph, files):
+    # Offsets are UTF-16 units, not byte indices. Read committed blobs only
+    # for changed paths; line shifts and index renumbering are not changes.
+    identities = {}
+    for language, paths in files.items():
+        wanted = set(paths)
+        grouped = defaultdict(list)
+        for index, fn in enumerate(graph[language]['functions']):
+            if fn['path'] in wanted:
+                grouped[fn['path']].append((index, fn))
+        for path, declarations in grouped.items():
+            oid = graph[language]['sources'][path]
+            source = git('cat-file', 'blob', oid).decode().encode('utf-16-le')
+            for index, fn in declarations:
+                text = source[2 * fn['start']:2 * fn['end']]
+                identities[language, index] = (path, hashlib.sha256(text).digest())
+    return identities
+
+
+def _impact_sides(before, after, files):
+    def configuration(graph):
+        evidence = {k: v for k, v in graph['evidence'].items() if k != 'sha256'}
+        return (graph['schema'], graph['generator'], graph['versions'], evidence,
+                graph.get('cargo'), graph['rust'].get('lsif_tool'))
+
+    if configuration(before) != configuration(after):
+        raise ValueError('incompatible compiler evidence or build configuration for diff')
+    # Added/deleted source files are legitimate. A switch between still-present
+    # Kotlin source sets is not comparable even if a profile name was reused.
+    a, b = before['kotlin'], after['kotlin']
+    shared = a['sources'].keys() & b['sources'].keys()
+    if shared & set(a.get('k2_files', ())) != shared & set(b.get('k2_files', ())):
+        raise ValueError('incomparable K2 source coverage for diff')
+    old = _declaration_texts(before, files)
+    new = _declaration_texts(after, files)
+    old_texts, new_texts = set(old.values()), set(new.values())
+    return {'after': (after, [key for key, text in new.items() if text not in old_texts]),
+            'before': (before, [key for key, text in old.items() if text not in new_texts])}
 
 
 def snapshot():
@@ -170,8 +211,12 @@ def run(args):
         raise ValueError('--verify requires a full uncached graph')
     if bool(args.profile) != bool(args.evidence):
         raise ValueError('supply both --profile and --evidence')
-    if args.diff and (args.javap or args.evidence):
-        raise ValueError('diff only supports homogeneous source-only profiles')
+    if args.base_evidence and not (args.diff and args.evidence):
+        raise ValueError('--base-evidence requires --diff, --evidence and --profile')
+    if args.diff and (args.javap or (args.evidence and not args.base_evidence)):
+        raise ValueError('diff requires source-only inputs or paired compiler evidence')
+    if args.base_evidence and args.direction == 'out':
+        raise ValueError('semantic diff follows incoming references only')
     cache = None
     if args.incremental:
         cache = Path(os.fsdecode(git('rev-parse', '--absolute-git-dir').rstrip(b'\n'))) / 'deep-native-cache'
@@ -183,7 +228,12 @@ def run(args):
         if len(args.diff) != len(sha) or any(c not in '0123456789abcdef' for c in args.diff):
             raise ValueError('expected full base SHA')
         base = git('rev-parse', '--verify', args.diff + '^{commit}').decode().strip()
-        graph = changed(build(base, cache, None, None, []), graph)
+        previous = build(base, cache, args.base_evidence, args.profile, [])
+        delta = changed(previous, graph)
+        if args.base_evidence:
+            sides = _impact_sides(previous, graph, delta['changed_files'])
+            add_impact(delta, sides, args.hops, args.max_nodes, args.max_edges, args.max_bytes)
+        graph = delta
     if args.artifact and args.symbol:
         if args.artifact.read_bytes() != (json.dumps(graph, indent=2) + '\n').encode():
             raise ValueError('cannot slice stale or altered artifact')
@@ -192,7 +242,8 @@ def run(args):
                              args.max_edges, args.max_bytes, args.direction)
     if snapshot() != sha:
         raise ValueError('HEAD changed during analysis')
-    encoded = json.dumps(graph, separators=(',', ':')) if args.symbol else json.dumps(graph, indent=2)
+    encoded = (json.dumps(graph, separators=(',', ':')) if args.symbol or args.base_evidence
+               else json.dumps(graph, indent=2))
     if args.verify:
         if args.verify.read_bytes() != (encoded + '\n').encode():
             raise ValueError('native graph differs from fresh rebuild')
@@ -208,7 +259,9 @@ def main(argv=None, command=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--symbol', help='revision-local ID, e.g. kotlin:10')
     mode.add_argument('--verify', type=Path, help='compare full JSON with a fresh rebuild')
-    mode.add_argument('--diff', help='compare source blobs and static JNI candidates to base SHA')
+    mode.add_argument('--diff', help='compare source blobs and JNI candidates to base SHA')
+    parser.add_argument('--base-evidence', type=Path,
+                        help='pinned base manifest for incoming semantic impact with --diff')
     parser.add_argument('--revision', help='required full HEAD SHA for --symbol')
     parser.add_argument('--hops', type=int, choices=range(4), default=1)
     parser.add_argument('--direction', choices=('in', 'out', 'both'), default='both')
@@ -226,7 +279,7 @@ def main(argv=None, command=None):
     try:
         if sys.implementation.name != 'cpython' or sys.version_info[:2] not in ((3, 12), (3, 13), (3, 14)):
             raise ValueError('native-deep requires CPython 3.12–3.14')
-        for option in ('verify', 'artifact', 'evidence'):
+        for option in ('verify', 'artifact', 'evidence', 'base_evidence'):
             value = getattr(args, option)
             if value is not None:
                 setattr(args, option, value.absolute())
