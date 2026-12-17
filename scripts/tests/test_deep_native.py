@@ -163,8 +163,23 @@ class Native(unittest.TestCase):
             self.assertEqual(indirect['steps'][0]['caller']['path'], tests)
             self.assertEqual(indirect['steps'][0]['type_unknown'], 'empty_ir_result_type')
             self.assertEqual(indirect['steps'][1:], direct['steps'])
+        def displayed_counts(report):
+            nodes = set()
+            edges = 0
+            for side in ('before', 'after'):
+                for path in report[side]['paths']:
+                    nodes.add((side, path['changed']['symbol']))
+                    for step in path['steps']:
+                        nodes.add((side, step['caller']['symbol']))
+                        # A shared suffix counts once per displayed path.
+                        edges += 1
+            return {'nodes': len(nodes), 'edges': edges}
+
+        self.assertEqual(displayed_counts(impact), {'nodes': 6, 'edges': 6})
         for bound, value, reason in [('--max-nodes', '1', 'nodes'),
+                                     ('--max-nodes', '3', 'nodes'),
                                      ('--max-edges', '1', 'edges'),
+                                     ('--max-edges', '2', 'edges'),
                                      ('--max-bytes', str(len(raw) - 100), 'bytes')]:
             with self.subTest(bound=bound):
                 limited = self.cli(*opts, '--hops', '2', bound, value)
@@ -173,6 +188,11 @@ class Native(unittest.TestCase):
                 report = json.loads(limited)['semantic_impact']
                 self.assertTrue(report['truncated'])
                 self.assertTrue(report['truncated_by'][reason])
+                if reason in ('nodes', 'edges'):
+                    self.assertLessEqual(displayed_counts(report)[reason], int(value))
+                if bound == '--max-edges' and value == '2':
+                    # The direct path costs one step; adding the indirect path costs two more.
+                    self.assertEqual(report['after']['paths'], impact['after']['paths'][:1])
         shallow = json.loads(self.cli(*opts, '--hops', '1'))['semantic_impact']
         self.assertTrue(shallow['truncated_by']['hops'])
         self.assertFalse(any(p['test_candidate'] for p in shallow['after']['paths']))
@@ -318,6 +338,107 @@ class Native(unittest.TestCase):
                         self.assertEqual(bridge['steps'], steps[1:])
                         self.assertFalse(bridge['test_candidate'])
                         self.assertIsNone(bridge['test_basis'])
+
+    def test_unavailable_parsers_do_not_reuse_cached_jni(self):
+        self.status_fixture(STATUS_DIRECT)
+        normal = self.cli('--incremental')
+        isolated = self.cli(isolated=True)
+        self.assertEqual(isolated, self.cli('--incremental', isolated=True))
+        partial = json.loads(isolated)
+        for language, count in [('rust', 2), ('kotlin', 1)]:
+            with self.subTest(language=language):
+                self.assertEqual(partial[language]['files'], count)
+                self.assertEqual(partial[language]['status'], 'unavailable')
+                self.assertFalse(partial[language].get('functions'))
+        self.assertFalse(partial.get('jni_candidates'))
+        if HAS_PARSERS:
+            self.assertEqual(len(json.loads(normal)['jni_candidates']), 1)
+            artifact = self.repo / '.git' / 'with-parsers.json'
+            artifact.write_bytes(normal)
+            self.cli('--verify', artifact, isolated=True, ok=False)
+        self.assertEqual(normal, self.cli('--incremental'))
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_incremental_move_and_delete_rebind_jni_and_reject_old_artifact(self):
+        self.status_fixture(STATUS_DIRECT)
+        artifact = self.repo / '.git' / 'indexed.json'
+
+        def rebuild():
+            full = self.cli()
+            self.assertEqual(full, self.cli('--incremental'))
+            self.assertEqual(full, self.cli('--incremental'))
+            return full
+
+        def target():
+            return subprocess.run([sys.executable, CLI, 'targeted-deep', '--native',
+                                   '--repo', self.repo, '--artifact', artifact,
+                                   '--symbol', 'kotlin:0', '--direction', 'out'],
+                                  capture_output=True)
+
+        original = 'native/android/src/bridge.rs'
+        artifact.write_bytes(rebuild())
+        first = target()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(len(json.loads(first.stdout)['edges']), 1)
+        # The blob is unchanged, but its path and position in the Rust index change.
+        moved = self.repo / 'a.rs'
+        (self.repo / original).rename(moved)
+        self.commit()
+        current = rebuild()
+        self.cli('--verify', artifact, ok=False)
+        stale = target()
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertNotIn(b'Traceback', stale.stderr)
+        artifact.write_bytes(current)
+        self.cli('--verify', artifact)
+        fresh = target()
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        graph = json.loads(current)
+        link, = graph['jni_candidates']
+        self.assertEqual(graph['rust']['functions'][link['rust']]['path'], 'a.rs')
+        edge, = json.loads(fresh.stdout)['edges']
+        self.assertEqual((edge['source'], edge['target']),
+                         ('kotlin:0', f"rust:{link['rust']}"))
+        moved.unlink()
+        self.commit()
+        removed = json.loads(rebuild())
+        self.assertFalse(removed['jni_candidates'])
+        self.assertEqual([r['name'] for r in removed['jni_unresolved']], [DESTROY])
+        self.assertFalse(removed['jni_flow_candidates'])
+        self.cli('--verify', artifact, ok=False)
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_slice_cardinality_byte_budget_and_oversized_root(self):
+        leaf = 'leaf' + 'x' * 1024
+        (self.repo / ('呼出' * 24 + '.kt')).write_text(
+            f'fun start() = via()\nfun via() = {leaf}()\nfun {leaf}() = 1\n')
+        rev = self.commit()
+        args = ['--revision', rev, '--symbol', 'kotlin:0', '--direction', 'out',
+                '--hops', '2']
+        raw = self.cli(*args)
+        complete = json.loads(raw)
+        self.assertFalse(complete['slice_truncated'])
+        self.assertEqual(len(complete['edges']), 2)
+        self.assertEqual(complete['nodes']['kotlin:2']['name'], leaf)
+        for flag, value in [('--max-nodes', '2'), ('--max-edges', '1')]:
+            with self.subTest(flag=flag):
+                limited = json.loads(self.cli(*args, flag, value))
+                self.assertTrue(limited['slice_truncated'])
+                self.assertEqual(set(limited['nodes']), {'kotlin:0', 'kotlin:1'})
+                self.assertEqual([(e['source'], e['target']) for e in limited['edges']],
+                                 [('kotlin:0', 'kotlin:1')])
+        budget = len(raw) - 100
+        self.assertGreaterEqual(budget, 1024)
+        bounded = self.cli(*args, '--max-bytes', str(budget))
+        self.assertLessEqual(len(bounded), budget)
+        sliced = json.loads(bounded)
+        self.assertTrue(sliced['slice_truncated'])
+        self.assertIn('kotlin:0', sliced['nodes'])
+        for edge in sliced['edges']:
+            self.assertIn(edge['source'], sliced['nodes'])
+            self.assertIn(edge['target'], sliced['nodes'])
+        self.cli('--revision', rev, '--symbol', 'kotlin:2', '--hops', '0',
+                 '--max-bytes', '1024', ok=False)
 
     def test_manifest_integrity(self):
         manifest = self.repo / 'input.json'
