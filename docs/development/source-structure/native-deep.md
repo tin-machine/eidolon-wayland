@@ -121,6 +121,18 @@ object ごとに各ファイル一度だけ探索する。そこから到達す�
 内部に suspend 呼出のない suspend 関数も直接の局所変数受け渡しの根拠にはしない。
 この判定には更新後のプラグインによる K2 観測の再生成が必要で、初期化の実行順や再帰の発生、解放の成功を証明しない。
 
+観測した `throw` や `try` の catch / finally 辺は構造上の候補で、特定の例外がどの handler に届くか、
+finally 内の JNI 呼出が実際に実行されるかまでは示さない。この経路のハンドル結合は
+`kotlin_exception_flow_not_resolved` とする。明示的な `as` の型検査と IR の暗黙の null 検査
+（`IMPLICIT_NOTNULL`）も、独立した呼出なしに失敗し得るため `incomplete_control` とする。
+`as?` は型不一致だけではこの境界にしない。
+位置のない `throw` や suspend 呼出は、実行関数が分かる場合に境界種別とアンカーを残す。
+別の構文スコープの位置を借りた境界は実行関数の開始位置に付け、CFG 辺の根拠にはしない。
+観測した suspend 呼出を含む結合は、継続状態・再開後の値・キャンセル経路をこの段階の IR から追っていないため
+`kotlin_resume_flow_not_collected` とする。suspend を囲む finally など、両方の欠測があれば両理由を記録する。
+これらの判定は該当する呼出元のハンドル結合に限る。独立した直接経路や個々の JNI 転送は残す。
+結合できた場合も MIR の `unwind` は Rust wrapper 内の cleanup 候補であって、Kotlin 側の例外・キャンセルによる解放の証拠ではない。
+
 ### 欠測と構成差の読み方
 
 全件の `semantic_scope` と各言語の `lsif_files` / `k2_files` で入力の有無と観測範囲を区別する。

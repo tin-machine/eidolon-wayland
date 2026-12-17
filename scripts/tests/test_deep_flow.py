@@ -445,6 +445,47 @@ fn bridge::PREFIXnativeDestroy(_1: EnvUnowned, _2: JClass, _3: i64) -> i32 {
         self.assert_no_handle(graph)
         self.assertEqual([r['kotlin'] for r in graph['jni_flow_candidates']], [1, 2])
 
+    def test_exception_and_resume_gaps_preserve_other_caller_and_jni_transfers(self):
+        owner = ('@owner', 0, 110)
+        for rows, reason in (
+                ([('try', 'Use.kt', 49, 91, *owner, 52, 56, '')],
+                 'kotlin_exception_flow_not_resolved'),
+                ([('try', 'Use.kt', 49, 91, *owner, 52, -1, '56')],
+                 'kotlin_exception_flow_not_resolved'),
+                ([('throw', 'Use.kt', 52, 56, *owner)],
+                 'kotlin_exception_flow_not_resolved'),
+                ([('suspend', 'Use.kt', 0, 110, *owner),
+                  ('unmatched_ir_call', 'Use.kt', 0, 110, *owner)],
+                 'kotlin_resume_flow_not_collected')):
+            with self.subTest(rows=rows):
+                graph = self.handle_graph(with_valid_caller=True, extra_rows=rows)
+                summarize(graph)
+                flow = graph['jni_handle_flow']
+                self.assertEqual(flow['unresolved'], [dict(caller=0, reason=reason)])
+                self.assertEqual([(r['caller'], r['path']) for r in flow['candidates']],
+                                 [(3, 'Other.kt')])
+                self.assertEqual(set(flow['candidates'][0]['mir']['paths']), {'normal', 'unwind'})
+                self.assertEqual([(r['caller'], r['kotlin']) for r in graph['jni_flow_candidates']],
+                                 [(0, 1), (0, 2), (3, 1), (3, 2)])
+
+    def test_suspend_in_try_with_finally_keeps_both_gaps_and_direct_transfers(self):
+        owner = ('@owner', 0, 110)
+        graph = self.handle_graph(with_valid_caller=True, extra_rows=[
+            ('try', 'Use.kt', 49, 91, *owner, 50, 56, ''),
+            ('suspend', 'Use.kt', 51, 55, *owner)])
+        summarize(graph)
+        summary = graph['kotlin_flow']['by_kotlin_index']['0']
+        self.assertEqual(summary['control'], [['finally', 50, 56]])
+        self.assertEqual(summary['exits'], [['suspend', 51]])
+        flow = graph['jni_handle_flow']
+        self.assertEqual(flow['unresolved'], [
+            dict(caller=0, reason='kotlin_resume_flow_not_collected'),
+            dict(caller=0, reason='kotlin_exception_flow_not_resolved')])
+        self.assertEqual([r['caller'] for r in flow['candidates']], [3])
+        self.assertEqual(set(flow['candidates'][0]['mir']['paths']), {'normal', 'unwind'})
+        self.assertEqual([(r['caller'], r['kotlin']) for r in graph['jni_flow_candidates']],
+                         [(0, 1), (0, 2), (3, 1), (3, 2)])
+
     def test_handle_rejects_unknown_suspend_flags_from_tsv(self):
         for flag in ('unknown', '', 'False'):
             with self.subTest(flag=flag):
@@ -754,6 +795,7 @@ fn bridge::PREFIXnativeDestroy(_1: EnvUnowned, _2: JClass, _3: i64) -> i32 {
                 ('unmatched_ir_call', (), 'unmatched_ir_call'),
                 ('call', ('Use.kt', 0, 'use', 'kotlin.Unit', 'false', ''), 'unmatched_ir_call'),
                 ('throw', (), 'incomplete_control'),
+                ('suspend', (), 'incomplete_control'),
                 ('incomplete_control', (), 'incomplete_control'),
                 ('branch', (50, 52), 'incomplete_control')):
             with self.subTest(kind=kind):
@@ -764,19 +806,30 @@ fn bridge::PREFIXnativeDestroy(_1: EnvUnowned, _2: JClass, _3: i64) -> i32 {
                 self.assert_no_handle(graph)
                 summaries = graph['kotlin_flow']['by_kotlin_index']
                 self.assertTrue(summaries['0'][reason])
-                self.assertNotIn(reason, summaries.get('3', {}))
+                inner = summaries.get('3', {})
+                self.assertNotIn(reason, inner)
+                specific_gap = {'throw': 'kotlin_exception_flow_not_resolved',
+                                'suspend': 'kotlin_resume_flow_not_collected'}.get(kind)
+                if specific_gap:
+                    self.assertEqual(summaries['0']['exits'], [[kind, 0]])
+                    self.assertEqual(summaries['0']['control'], [])
+                    self.assertEqual(inner.get('exits', []), [])
                 self.assertEqual(graph['jni_handle_flow']['unresolved'],
-                                 [dict(caller=0, reason=reason)])
+                                 [dict(caller=0, reason=specific_gap or reason)])
                 self.assertEqual([r['kotlin'] for r in graph['jni_flow_candidates']], [1, 2])
-        # A real boundary of the local function must not veto the outer caller.
+        # Real boundaries of the local function must not veto the outer caller.
         graph = self.handle_graph(extra_rows=[
-            ('unmatched_ir_call', 'Use.kt', 50, 52, '@owner', 46, 56)])
+            ('unmatched_ir_call', 'Use.kt', 50, 52, '@owner', 46, 56),
+            ('throw', 'Use.kt', 50, 52, '@owner', 46, 56),
+            ('suspend', 'Use.kt', 52, 54, '@owner', 46, 56)])
         graph['kotlin']['functions'].append(dict(name='inner', path='Use.kt',
                                                   start=46, offset=49, end=56))
         summarize(graph)
         summaries = graph['kotlin_flow']['by_kotlin_index']
         self.assertTrue(summaries['3']['unmatched_ir_call'])
         self.assertNotIn('unmatched_ir_call', summaries['0'])
+        self.assertEqual(summaries['3']['exits'], [['throw', 50], ['suspend', 52]])
+        self.assertEqual(summaries['0']['exits'], [])
         self.assertEqual(graph['jni_handle_flow']['unresolved'], [])
         self.assertEqual([r['caller'] for r in graph['jni_handle_flow']['candidates']], [0])
 

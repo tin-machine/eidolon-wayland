@@ -187,7 +187,19 @@ private class References : IrGenerationExtension {
                         val call = parentCall
                         // Templates, enum entries and static fields can execute
                         // user code without a separate IrCall at the access site.
-                        if (implicitControl(element)) event("incomplete_control")
+                        // A checked cast or an implicit non-null assertion can
+                        // throw without an IrCall. A safe cast yields null instead.
+                        if (implicitControl(element) || (element is IrTypeOperatorCall &&
+                            (element.operator == IrTypeOperator.CAST ||
+                                element.operator == IrTypeOperator.IMPLICIT_NOTNULL))) {
+                            event("incomplete_control")
+                        }
+                        val callee = if (element is IrCall && element.symbol.isBound) {
+                            element.symbol.owner
+                        } else null
+                        // Even a positionless call can suspend. The event helper
+                        // keeps the enclosing anchor and the executing IR owner.
+                        if (callee?.isSuspend == true) event("suspend")
                         if (element is IrGetObjectValue) {
                             if (call == null || call.arguments.firstOrNull() !== element ||
                                 !call.symbol.isBound || !element.symbol.isBound ||
@@ -202,9 +214,8 @@ private class References : IrGenerationExtension {
                         if (inScope || dataEvent) {
                             when (element) {
                                 is IrCall -> {
-                                    val fn = if (element.symbol.isBound) element.symbol.owner else null
+                                    val fn = callee
                                     val dest = files[fn?.fileOrNull]
-                                    if (fn?.isSuspend == true) event("suspend")
                                     if (fn != null && dest != null && fn.startOffset >= 0) {
                                         // An object passed through a parameter is an IrGetValue,
                                         // not an IrGetObjectValue. Use the resolved JNI owner
@@ -257,7 +268,11 @@ private class References : IrGenerationExtension {
                             // A synthetic declaration must not hide a control transfer.
                             when (element) {
                                 is IrCall, is IrConstructorCall -> event("unmatched_ir_call")
-                                is IrBranch, is IrLoop, is IrTry, is IrReturn, is IrThrow ->
+                                is IrThrow -> {
+                                    event("throw")
+                                    event("incomplete_control")
+                                }
+                                is IrBranch, is IrLoop, is IrTry, is IrReturn ->
                                     event("incomplete_control")
                             }
                         }

@@ -39,6 +39,10 @@ def kotlin(data, *, read_ends=None):
                 # function. Veto its actual owner without inventing CFG edges.
                 key = 'unmatched_ir_call' if kind == 'unmatched_ir_call' else 'incomplete_control'
                 summary_for(owner)[key] = True
+                if kind in ('throw', 'suspend'):
+                    # The execution owner is known, but the borrowed site is
+                    # not a reliable location for the exit. Anchor at the owner.
+                    summary_for(owner)['exits'].append([kind, event['owner_span'][0]])
                 # A borrowed syntax span must not hide a read by the IR owner.
                 record_read_end(owner, event)
                 if 'initializer_reason' in event:
@@ -274,6 +278,20 @@ def _handle_flow(graph, invalid_ranges):
         if (not has_creation and create['kotlin'] not in summary.get('rejected_targets', ())
                 and not any(row['kotlin'] == destroy['kotlin'] for row in rows)
                 and bounds is None):
+            continue
+        # IR's suspend observation has no continuation-state/value mapping.
+        # Likewise the try edges describe structure, not which throw reaches
+        # a handler or whether its finally reaches the JNI call. Neither is
+        # evidence for connecting a Kotlin exit to Rust's unwind path.
+        exit_kinds = {kind for kind, _ in summary.get('exits', ())}
+        resume_gap = 'suspend' in exit_kinds
+        exception_gap = ('throw' in exit_kinds or any(kind in ('exception', 'finally')
+                         for kind, _, _ in summary.get('control', ())))
+        if resume_gap:
+            report['unresolved'].append(dict(caller=caller, reason='kotlin_resume_flow_not_collected'))
+        if exception_gap:
+            report['unresolved'].append(dict(caller=caller, reason='kotlin_exception_flow_not_resolved'))
+        if resume_gap or exception_gap:
             continue
         missing = next((key for key in ('unmatched_ir_call', 'incomplete_control',
                                         'unmapped_ir_event') if summary.get(key)), None)

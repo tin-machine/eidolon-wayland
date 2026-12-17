@@ -197,6 +197,51 @@ class Reenter {
 }
 """
 
+HANDLE_BOUNDARIES = """package io.github.tinmachine.eidolon
+fun safeCastHandle(value: Any) {
+    val h = NativeBridge.nativeCreate("fixture")
+    value as? String
+    NativeBridge.nativeDestroy(h)
+}
+fun checkedCastHandle(value: Any) {
+    val h = NativeBridge.nativeCreate("fixture")
+    value as String
+    NativeBridge.nativeDestroy(h)
+}
+fun implicitNotNullHandle(value: String?) {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+fun finallyHandle(cause: Throwable) {
+    val h = NativeBridge.nativeCreate("fixture")
+    try {
+        throw cause
+    } finally {
+        NativeBridge.nativeDestroy(h)
+    }
+}
+private suspend fun pauseFixture(): Unit = kotlin.coroutines.suspendCoroutine { _ -> }
+suspend fun resumedHandle() {
+    val h = NativeBridge.nativeCreate("fixture")
+    pauseFixture()
+    NativeBridge.nativeDestroy(h)
+}
+private suspend fun resumeFixture(schedule: (kotlin.coroutines.Continuation<Unit>) -> Unit): Unit =
+    kotlin.coroutines.suspendCoroutine(schedule)
+suspend fun finallyAfterSuspend(schedule: (kotlin.coroutines.Continuation<Unit>) -> Unit) {
+    val h = NativeBridge.nativeCreate("fixture")
+    try {
+        resumeFixture(schedule)
+    } finally {
+        NativeBridge.nativeDestroy(h)
+    }
+}
+suspend fun positionlessSuspendHandle() {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+"""
+
 # The 33rd distinct function exceeds the initializer search budget. Keep
 # this receiver independent of NativeBridge and its positive control.
 KOTLIN += ''.join(f'fun hop{i}() {{ hop{i + 1}() }}\n' for i in range(32))
@@ -213,6 +258,7 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.ir.builders.irCall
 import org.jetbrains.kotlin.ir.builders.irCallConstructor
 import org.jetbrains.kotlin.ir.builders.irGet
 import org.jetbrains.kotlin.ir.builders.irReturn
@@ -220,6 +266,10 @@ import org.jetbrains.kotlin.ir.builders.irSet
 import org.jetbrains.kotlin.ir.declarations.*
 import org.jetbrains.kotlin.ir.expressions.*
 import org.jetbrains.kotlin.ir.expressions.impl.IrThrowImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrTypeOperatorCallImpl
+import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
+import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 
 class OffsetProbe : CompilerPluginRegistrar(), IrGenerationExtension {
     override val supportsK2 = true
@@ -251,6 +301,41 @@ class OffsetProbe : CompilerPluginRegistrar(), IrGenerationExtension {
             check(exit.startOffset < 0 && exit.endOffset < 0)
             body.add(1, exit)
         }
+        // Inject the checked IR operator itself: unlike a source-level !!,
+        // this cannot pass the test by producing a separate unmatched IrCall.
+        val nullOwner = functions.single { it.name.asString() == "implicitNotNullHandle" }
+        val nullBody = (nullOwner.body as IrBlockBody).statements
+        val local = nullBody.first() as IrVariable
+        // K2 may wrap an unused Int result in a Unit coercion.
+        val destroyCalls = mutableListOf<IrCall>()
+        val findDestroy = object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                if (element is IrCall && element.symbol.isBound &&
+                    element.symbol.owner.name.asString() == "nativeDestroy") {
+                    destroyCalls.add(element)
+                }
+                element.acceptChildrenVoid(this)
+            }
+        }
+        nullBody[1].accept(findDestroy, null)
+        val destroy = destroyCalls.single()
+        val pos = local.endOffset
+        check(pos >= 0 && pos < destroy.startOffset)
+        val nullableRead = DeclarationIrBuilder(pluginContext, nullOwner.symbol, pos, pos + 1)
+            .irGet(nullOwner.parameters.single())
+        val stringType = pluginContext.irBuiltIns.stringType
+        nullBody.add(1, IrTypeOperatorCallImpl(pos, pos + 1, stringType,
+            IrTypeOperator.IMPLICIT_NOTNULL, stringType, nullableRead))
+
+        val suspendOwner = functions.single { it.name.asString() == "positionlessSuspendHandle" }
+        val pause = functions.single { it.name.asString() == "pauseFixture" }
+        val suspendCall = DeclarationIrBuilder(pluginContext, suspendOwner.symbol, -1, -1)
+            .irCall(pause.symbol)
+        check(pause.isSuspend && suspendCall.startOffset < 0 && suspendCall.endOffset < 0)
+        val suspendBody = (suspendOwner.body as IrBlockBody).statements
+        check(suspendBody.size >= 2 && suspendBody.first() is IrVariable)
+        suspendBody.add(1, suspendCall)
+
         // No syntax call site or argument offsets can reveal this recursive boundary.
         val target = functions.single { it.name.asString() == "positionlessConstructor" }
         val reenter = declarations.filterIsInstance<IrClass>().single {
@@ -345,6 +430,7 @@ interface Boot {
 }
 """
         (repo / 'Check.kt').write_text(source)
+        (repo / 'Flow.kt').write_text(HANDLE_BOUNDARIES)
         (repo / 'Plain.kt').write_text("""package io.github.tinmachine.eidolon
 fun plainRelay() {}
 """)
@@ -396,7 +482,7 @@ public final class FieldGate {
         if implements_boot:
             k2.append('-jvm-default=enable')
         run(*k2, '-Xplugin=' + str(jar), '-d', root / 'classes',
-            'Check.kt', 'Plain.kt', 'Relay.kt', 'FieldGate.java')
+            'Check.kt', 'Flow.kt', 'Plain.kt', 'Relay.kt', 'FieldGate.java')
         bridge = root / 'classes/io/github/tinmachine/eidolon/NativeBridge.class'
         (root / 'bridge.javap').write_bytes(run('javap', '-p', '-s', '-c', bridge))
         if implements_boot:
@@ -456,9 +542,11 @@ public final class FieldGate {
                     or declarations[0][1].get('jvm_owner') != 'io/github/tinmachine/eidolon/NativeBridge'):
                 raise SystemExit(f'K2 bridge syntax mismatch: {inherited=} {method=} '
                                  f'declarations={len(declarations)}')
-        destroy_sites = [c for c in kotlin['calls'] if c['spelling'] == 'nativeDestroy']
+        destroy_sites = [c for c in kotlin['calls'] if c['spelling'] == 'nativeDestroy'
+                         and kotlin['functions'][c['caller']]['path'] == 'Check.kt']
         destroys = [c['offset'] for c in destroy_sites if c['resolution'] == 'k2_ir_reference']
-        proofs = [e['start'] for e in kotlin['ir_events'] if e['kind'] == 'local_argument']
+        proofs = [e['start'] for e in kotlin['ir_events']
+                  if e['kind'] == 'local_argument' and e['path'] == 'Check.kt']
         intervening_expressions = {
             'enumReentry': 'Gate.ENTRY',
             'staticReadReentry': 'FieldGate.value',
@@ -550,10 +638,22 @@ public final class FieldGate {
             summary = graph['kotlin_flow']['by_kotlin_index'][str(caller)]
             transfers = [kotlin['functions'][r['kotlin']]['name']
                          for r in graph['jni_flow_candidates'] if r['caller'] == caller]
+            gap = ('kotlin_exception_flow_not_resolved'
+                   if name in ('positionlessThrow', 'misplacedThrow') else reason)
             if (transfers != ['nativeCreate', 'nativeDestroy']
                     or not summary.get(reason)
-                    or dict(caller=caller, reason=reason) not in flow['unresolved']):
+                    or dict(caller=caller, reason=gap) not in flow['unresolved']
+                    or any(r['caller'] == caller for r in flow['candidates'])):
                 raise SystemExit('K2 unsupported boundary was not isolated: ' + name)
+            if name in ('positionlessThrow', 'misplacedThrow'):
+                fn = kotlin['functions'][caller]
+                throws = [pos for kind, pos in summary['exits'] if kind == 'throw']
+                if (len(throws) != 1 or not fn['start'] <= throws[0] <= fn['offset']
+                        or not any(e['kind'] == 'throw' and e['path'] == fn['path']
+                                   and e['owner_span'] == [throws[0], fn['end']]
+                                   and e['start'] == throws[0] and e['end'] == fn['end']
+                                   for e in kotlin['ir_events'] if 'owner_span' in e)):
+                    raise SystemExit('K2 throw lost its executing function anchor: ' + name)
             if name == 'aliasReentry':
                 # Both receivers must be reads of the same parameter, not
                 # singleton accesses accidentally covered by the old check.
@@ -624,7 +724,79 @@ public final class FieldGate {
                 and 'owner_span' in e and outer['start'] <= e['owner_span'][0] <= outer['offset']
                 and e['owner_span'][1] == outer['end'] for e in kotlin['ir_events'])):
             raise SystemExit('K2 nested boundary lost or misattributed its actual IR owner')
-        candidates = flow['candidates']
+        boundary_cases = {
+            'safeCastHandle': [],
+            'checkedCastHandle': ['incomplete_control'],
+            'implicitNotNullHandle': ['incomplete_control'],
+            'finallyHandle': ['kotlin_exception_flow_not_resolved'],
+            'resumedHandle': ['kotlin_resume_flow_not_collected'],
+            'positionlessSuspendHandle': ['kotlin_resume_flow_not_collected'],
+            'finallyAfterSuspend': ['kotlin_resume_flow_not_collected',
+                                    'kotlin_exception_flow_not_resolved'],
+        }
+        for name, expected_gaps in boundary_cases.items():
+            caller, fn = next((i, fn) for i, fn in enumerate(kotlin['functions'])
+                              if fn['path'] == 'Flow.kt' and fn['name'] == name)
+            sites = [c for c in kotlin['calls'] if c['caller'] == caller
+                     and c['spelling'] in ('nativeCreate', 'nativeDestroy')]
+            rows = [r for r in graph['jni_flow_candidates'] if r['caller'] == caller]
+            if ([(c['spelling'], c['resolution']) for c in sites] != [
+                    ('nativeCreate', 'k2_ir_reference'), ('nativeDestroy', 'k2_ir_reference')]
+                    or [r['call_offset'] for r in rows] != [c['offset'] for c in sites]):
+                raise SystemExit('K2 boundary fixture lost a direct JNI transfer: ' + name)
+            joined = [r for r in flow['candidates'] if r['caller'] == caller]
+            gaps = [r['reason'] for r in flow['unresolved'] if r.get('caller') == caller]
+            if len(joined) != int(not expected_gaps) or gaps != expected_gaps:
+                raise SystemExit(f'K2 handle boundary mismatch: {name=} {gaps=}')
+            summary = graph['kotlin_flow']['by_kotlin_index'][str(caller)]
+            if name in ('safeCastHandle', 'checkedCastHandle'):
+                # The checked cast must contribute its own boundary between
+                # the two calls; a lost or unrelated observation cannot pass.
+                boundaries = [e for e in kotlin['ir_events']
+                              if e['path'] == 'Flow.kt' and e['kind'] == 'incomplete_control'
+                              and e.get('owner_span') == sites[0]['owner_span']
+                              and sites[0]['ir_end'] <= e['start'] < e['end'] <= sites[1]['offset']]
+                if name == 'checkedCastHandle':
+                    if not any(HANDLE_BOUNDARIES[e['start']:e['end']] == 'value as String'
+                               for e in boundaries):
+                        raise SystemExit('K2 checked cast has no exception boundary')
+                elif boundaries or set(joined[0]['mir']['paths']) != {'normal', 'unwind'}:
+                    raise SystemExit('K2 safe cast changed the direct MIR join')
+            if name == 'implicitNotNullHandle':
+                # The injected operator must be the boundary, not a lost
+                # reference, an unrelated check, or a synthetic unmatched call.
+                definitions = [dst for kind, _, dst in summary['data'] if kind == 'define']
+                ends = [e['end'] for e in kotlin['ir_events']
+                        if e['kind'] == 'define' and e['path'] == fn['path']
+                        and e['start'] in definitions]
+                if (len(ends) != 1 or summary.get('unmatched_ir_call')
+                        or not sites[0]['ir_end'] <= ends[0] < sites[1]['offset']
+                        or not any(e['kind'] == 'incomplete_control' and e['path'] == fn['path']
+                                   and e.get('owner_span') == sites[0]['owner_span'] == sites[1]['owner_span']
+                                   and e['start'] == ends[0] and e['end'] == ends[0] + 1
+                                   for e in kotlin['ir_events'])):
+                    raise SystemExit('K2 implicit null check has no exception boundary')
+            if name in ('finallyHandle', 'finallyAfterSuspend'):
+                if not any(kind == 'finally' for kind, _, _ in summary['control']):
+                    raise SystemExit('K2 finally fixture lacks finally evidence: ' + name)
+                if name == 'finallyHandle' and not any(kind == 'throw' for kind, _ in summary['exits']):
+                    raise SystemExit('K2 finally fixture lacks throw evidence')
+            if name in ('resumedHandle', 'positionlessSuspendHandle', 'finallyAfterSuspend'):
+                offsets = [pos for kind, pos in summary['exits'] if kind == 'suspend']
+                if name != 'positionlessSuspendHandle':
+                    expression = ('pauseFixture()' if name == 'resumedHandle'
+                                  else 'resumeFixture(schedule)')
+                    pause = HANDLE_BOUNDARIES.index(expression, fn['start'], fn['end'])
+                    if offsets != [pause] or not sites[0]['ir_end'] <= pause < sites[1]['offset']:
+                        raise SystemExit('K2 positioned suspension not observed between JNI calls: ' + name)
+                    if name == 'finallyAfterSuspend' and not any(
+                            kind == 'finally' and body <= pause < cleanup <= sites[1]['offset']
+                            for kind, body, cleanup in summary['control']):
+                        raise SystemExit('K2 finally does not bracket the suspension and destroy')
+                elif (len(offsets) != 1 or not fn['start'] <= offsets[0] <= fn['offset']
+                      or not summary.get('unmatched_ir_call')):
+                    raise SystemExit('K2 positionless suspension lost its caller anchor')
+        candidates = [r for r in flow['candidates'] if r['path'] != 'Flow.kt']
         if len(candidates) != 1 or candidates[0]['destroy_call_offset'] != destroys[0]:
             raise SystemExit('ABI handle join mismatch: ' + repr(flow['unresolved']))
         row = candidates[0]
