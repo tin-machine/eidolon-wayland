@@ -13,6 +13,11 @@ def check_bounds(hops, limit, edge_limit, max_bytes, direction):
         raise ValueError('invalid neighborhood bounds')
 
 
+def _parser_errors(graph):
+    return {language: graph[language]['error'] for language in ('rust', 'kotlin')
+            if graph[language]['status'] == 'unavailable' and 'error' in graph[language]}
+
+
 def test_basis(node):
     if node.get('test_marker'):
         return node['test_marker']
@@ -70,6 +75,9 @@ def add_impact(result, sides, hops, limit, edge_limit, max_bytes):
                             evidence=graph['evidence'], semantic_scope=graph['semantic_scope'],
                             coverage={k: graph[k]['status'] for k in ('rust', 'kotlin')},
                             reference_gaps=dict(gaps), changed_declarations=len(roots), paths=[])
+        parser_errors = _parser_errors(graph)
+        if parser_errors:
+            report[side]['parser_errors'] = parser_errors
     used = encoded_size(result)
     if used > max_bytes:
         raise ValueError('byte budget smaller than diff and provenance')
@@ -181,6 +189,9 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
                   direction=direction, hops=hops, slice_truncated=False,
                   graph_omitted_candidates=omitted, candidate_only=True,
                   coverage={k: graph[k]['status'] for k in ('rust', 'kotlin')})
+    parser_errors = _parser_errors(graph)
+    if parser_errors:
+        result['parser_errors'] = parser_errors
     if 'evidence' in graph:
         result['evidence'] = graph['evidence']
         if 'semantic_scope' in graph:
@@ -188,7 +199,9 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
     if 'external_javap' in graph:
         result['external_revision_verified'] = False
     used = encoded_size(result)
-    if used > max_bytes:
+    # Reserve space for the longer flag while adding edges, but don't
+    # reject a root that fits if traversal later marks it truncated.
+    if used - 1 > max_bytes:
         raise ValueError('byte budget smaller than root and provenance')
     ranks = {'k2_ir_reference': 0, 'rust_analyzer_reference': 0,
              'short_name_candidate': 1, 'long_name_candidate': 1,
@@ -224,4 +237,7 @@ def neighborhood(graph, symbol, hops=1, limit=80, edge_limit=160, max_bytes=6553
     # already displayed edge. Only unseen edges imply a hop cutoff.
     if any(id(edge) not in visited for current in frontier for edge in adjacency[current]):
         result['slice_truncated'] = True
+    # Compact JSON encodes true with one byte fewer than false.
+    if used - int(result['slice_truncated']) > max_bytes:
+        raise ValueError('byte budget smaller than root and provenance')
     return result

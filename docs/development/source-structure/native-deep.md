@@ -46,7 +46,8 @@ python scripts/deep_structure.py native-deep --diff "$base_sha" \
 `test_candidate` の根拠は `test_basis` の構文上のテスト印またはパス。テストの実行・検出・合格の証明ではない。`type_unknown` は参照と型の確度の違い、`reference_gaps` は各グラフ全体の欠測理由別件数を示す。
 SHA・profile・producer・入力種別・記録された classpath / Cargo 構成などの不一致、両側に残る Kotlin ファイルの観測集合の違いは拒否する。未記録の構成の同一性は保証しない。
 各起点と呼出元の組では最初の最短経路だけをさらに展開する。上限は両側合計で HEAD 側から適用し、重複表示する経路の各ステップも辺数に含む。`truncated_by` は hop・node・edge・byte の打ち切り理由。差分と出所だけでバイト上限を超える場合は拒否する。
-文法が欠ける場合は言語別 status が unavailable。partial はパースエラーあり。構文候補は失敗した部分の外でも不完全になり得る。
+文法が欠ける場合は言語別 status が `unavailable`。`partial` はパースエラーあり。構文候補は失敗した部分の外でも不完全になり得る。
+片方の言語が解析できる場合はその言語を探索できる。slice と意味差分の `before` / `after` は `coverage` に両言語の状態を、`parser_errors` に利用不能なパーサの例外種別を残す。この診断と末尾改行も出力バイト上限に含む。解析器構成が異なる成果物は、同じ SHA でも使い回せない。
 
 ## コンパイラの結果を追加する
 

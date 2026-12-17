@@ -60,10 +60,20 @@ class Native(unittest.TestCase):
                  'commit', '-qm', 'fixture')
         return self.git('rev-parse', 'HEAD')
 
-    def cli(self, *args, ok=True, isolated=False):
-        proc = subprocess.run([sys.executable, *(['-S'] if isolated else []),
-                               CLI, 'native-deep', *args], cwd=self.repo, capture_output=True)
+    def cli(self, *args, ok=True, isolated=False, without=None, error=None):
+        command = [sys.executable, *(['-S'] if isolated else [])]
+        if without is not None:
+            command += ['-c',
+                        'import runpy, sys; from pathlib import Path; '
+                        'sys.modules[sys.argv.pop(1)] = None; '
+                        'script = sys.argv.pop(1); '
+                        'sys.path.insert(0, str(Path(script).parent)); '
+                        'runpy.run_path(script, run_name="__main__")', without]
+        proc = subprocess.run([*command, CLI, 'native-deep', *args], cwd=self.repo,
+                              capture_output=True)
         self.assertEqual(proc.returncode, 0 if ok else 2, proc.stderr)
+        if error is not None:
+            self.assertIn(error.encode(), proc.stderr)
         return proc.stdout
 
     def test_missing_parsers_do_not_claim_empty_success(self):
@@ -196,7 +206,36 @@ class Native(unittest.TestCase):
         shallow = json.loads(self.cli(*opts, '--hops', '1'))['semantic_impact']
         self.assertTrue(shallow['truncated_by']['hops'])
         self.assertFalse(any(p['test_candidate'] for p in shallow['after']['paths']))
-        self.cli(*opts, '--max-bytes', '1024', ok=False)
+        missing = {'without': 'tree_sitter_rust'}
+        partial_raw = self.cli(*opts, '--hops', '2', **missing)
+        self.assertEqual(partial_raw, self.cli(*opts, '--hops', '2', '--incremental', **missing))
+        partial_delta = json.loads(partial_raw)
+        partial = partial_delta['semantic_impact']
+        self.assertFalse(partial['truncated'])
+        for side in ('before', 'after'):
+            self.assertEqual(partial[side]['coverage'], {'rust': 'unavailable', 'kotlin': 'syntax'})
+            self.assertEqual(partial[side]['parser_errors'], {'rust': 'ModuleNotFoundError'})
+            self.assertEqual(partial[side]['paths'], impact[side]['paths'])
+        # The semantic report echoes max_bytes. Account for its decimal width
+        # when computing the exact budget, then compare every other field unchanged.
+        default_budget = partial['max_bytes']
+        exact_budget = len(partial_raw) + len(str(len(partial_raw))) - len(str(default_budget))
+        expected = partial_delta | {'semantic_impact': partial | {'max_bytes': exact_budget}}
+        exact = self.cli(*opts, '--hops', '2', '--max-bytes', str(exact_budget), **missing)
+        self.assertEqual(len(exact), exact_budget)
+        self.assertEqual(exact, (json.dumps(expected, separators=(',', ':')) + '\n').encode())
+        budget = exact_budget - 1
+        bounded = self.cli(*opts, '--hops', '2', '--max-bytes', str(budget), **missing)
+        self.assertLessEqual(len(bounded), budget)
+        report = json.loads(bounded)['semantic_impact']
+        self.assertTrue(report['truncated_by']['bytes'])
+        self.assertEqual(report['max_bytes'], budget)
+        self.assertEqual(report['after']['paths'], partial['after']['paths'])
+        self.assertEqual(report['before']['paths'], partial['before']['paths'][:-1])
+        for side in ('before', 'after'):
+            self.assertEqual(report[side]['parser_errors'], partial[side]['parser_errors'])
+        self.cli(*opts, '--max-bytes', '1024', ok=False,
+                 error='byte budget smaller than diff and provenance')
         self.cli('--diff', old, '--evidence', current, '--profile', 'debug', ok=False)
         self.cli('--diff', old, '--base-evidence', current, '--evidence', current,
                  '--profile', 'debug', ok=False)
@@ -357,6 +396,80 @@ class Native(unittest.TestCase):
             artifact.write_bytes(normal)
             self.cli('--verify', artifact, isolated=True, ok=False)
         self.assertEqual(normal, self.cli('--incremental'))
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_one_missing_parser_preserves_other_language_and_invalidates_artifact(self):
+        (self.repo / 'Use.kt').write_text('fun leaf() = 1\nfun useLeaf() = leaf()\n')
+        rev = self.status_fixture(STATUS_DIRECT)
+        full = self.cli()
+        self.assertEqual(full, self.cli('--incremental'))
+        self.assertEqual(len(json.loads(full)['jni_candidates']), 1)
+        missing = {'without': 'tree_sitter_rust'}
+        partial = self.cli(**missing)
+        self.assertEqual(partial, self.cli('--incremental', **missing))
+        graph = json.loads(partial)
+        self.assertEqual(graph['revision'], rev)
+        self.assertEqual(graph['rust']['sources'], json.loads(full)['rust']['sources'])
+        self.assertEqual(graph['rust']['status'], 'unavailable')
+        self.assertEqual(graph['rust']['error'], 'ModuleNotFoundError')
+        self.assertFalse(graph['rust']['functions'])
+        self.assertFalse(graph['jni_candidates'])
+        self.assertEqual(graph['kotlin']['status'], 'syntax')
+        caller, = [i for i, fn in enumerate(graph['kotlin']['functions']) if fn['name'] == 'useLeaf']
+        symbol = f'kotlin:{caller}'
+        artifact = self.repo / '.git' / 'partial-index.json'
+        artifact.write_bytes(full)
+        args = ('--artifact', artifact, '--symbol', symbol, '--direction', 'out')
+        self.cli(*args)
+        self.cli(*args, **missing, ok=False, error='cannot slice stale or altered artifact')
+        artifact.write_bytes(partial)
+        raw = self.cli(*args, **missing)
+        result = json.loads(raw)
+        self.assertEqual(result['coverage'], {'rust': 'unavailable', 'kotlin': 'syntax'})
+        self.assertEqual(result['parser_errors'], {'rust': 'ModuleNotFoundError'})
+        edge, = result['edges']
+        self.assertEqual(edge['source'], symbol)
+        self.assertEqual(result['nodes'][edge['target']]['name'], 'leaf')
+        self.assertFalse(result['slice_truncated'])
+        # Include the final newline and the parser diagnostic in the byte budget.
+        self.assertEqual(raw, self.cli(*args, '--max-bytes', str(len(raw)), **missing))
+        budget = len(raw) - 1
+        bounded = self.cli(*args, '--max-bytes', str(budget), **missing)
+        self.assertLessEqual(len(bounded), budget)
+        limited = json.loads(bounded)
+        self.assertTrue(limited['slice_truncated'])
+        self.assertEqual(limited['parser_errors'], result['parser_errors'])
+        self.assertEqual(list(limited['nodes']), [symbol])
+        self.assertFalse(limited['edges'])
+        # A hop cutoff makes the root-only JSON one byte shorter than a
+        # complete root-only slice. Accept only the final size of each.
+        for root, truncated in [(symbol, True), (edge['target'], False)]:
+            with self.subTest(root=root):
+                root_args = ('--artifact', artifact, '--symbol', root, '--direction', 'out',
+                             '--hops', '0')
+                root_raw = self.cli(*root_args, **missing)
+                root_slice = json.loads(root_raw)
+                self.assertIs(root_slice['slice_truncated'], truncated)
+                self.assertEqual(list(root_slice['nodes']), [root])
+                self.assertFalse(root_slice['edges'])
+                self.assertEqual(root_slice['parser_errors'], result['parser_errors'])
+                self.assertEqual(root_raw, self.cli(*root_args, '--max-bytes',
+                                                    str(len(root_raw)), **missing))
+                self.cli(*root_args, '--max-bytes', str(len(root_raw) - 1), **missing,
+                         ok=False, error='byte budget smaller than root and provenance')
+        self.assertEqual(full, self.cli('--incremental'))
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_incremental_rebuilds_row_with_bad_checksum(self):
+        full = self.cli()
+        self.assertEqual(full, self.cli('--incremental'))
+        row, = (self.repo / '.git' / 'deep-native-cache').iterdir()
+        original = row.read_bytes()
+        # Valid JSON with the wrong checksum must not replace a parsed row.
+        row.write_bytes(original[:64] + b'{}')
+        self.assertEqual(full, self.cli('--incremental'))
+        self.assertEqual(row.read_bytes(), original)
+        self.assertEqual(full, self.cli('--incremental'))
 
     @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
     def test_incremental_move_and_delete_rebind_jni_and_reject_old_artifact(self):
