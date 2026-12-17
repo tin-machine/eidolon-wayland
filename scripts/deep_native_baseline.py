@@ -112,7 +112,8 @@ def build(sha, cache, evidence, profile, listings):
         sources = [(path, oid) for path, oid in tree if path.endswith(suffix)]
         graph[language] = measure(language, sources, cache, identity, graph['versions'])
     if evidence:
-        listings = apply(graph, evidence, profile)
+        listings = apply(graph, evidence, profile,
+                         read_blob=lambda oid: git('cat-file', 'blob', oid))
     semantic_scope(graph)
     refine(graph, listings)
     summarize(graph)

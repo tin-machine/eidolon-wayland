@@ -67,7 +67,18 @@ rust_analyzer_reference は宣言位置への参照であり、動的ディス�
 `trait_member` は構文上の required / default / implementation と単純な名前を記録する。
 `trait_impl_candidates` は一意な LSIF 定義が impl 内のメソッドを指す場合だけその添字を含む。
 trait 宣言への参照から同名の impl を補わない。実行時の選択は `dispatch_unknown`。
-LSIF から式の型・受信者型・全実装集合は取得していない。Cargo の features は metadata の観測で、
+LSIF が明示的に `textDocument/typeDefinition` を出した場合は、呼出セレクタの UTF-16 開始・終了位置が
+一意に一致し、`typeDefinitionResult` の `item` が文書の一致する一つの追跡対象内範囲を指すときだけ、
+`type_definition` にその位置を記録する。`next` は一意な resultSet の連鎖を最大16頂点までたどる。
+ルートと文書は authority のない絶対パスの `file:` URI に限定する。型定義先の両端は対象 SHA の追跡 blob 上で検証し、
+行・列の範囲外や UTF-16 サロゲート対の途中は `lsif_type_target_out_of_bounds` とする。
+明示的な `contains` がセレクタまたは型定義先の文書と矛盾する場合は `lsif_type_document_mismatch` とする。
+`contains` がない範囲は従来どおり rust-analyzer の文書出力順を前提にし、型定義先は `item` の文書とも照合する。
+競合、未対応形式、範囲や文書の欠測は `type_definition_unknown` に記録し、参照や hover の表示から補わない。
+これはセレクタに対して報告された型定義位置であり、呼出式の結果型・具体化した受信者型・全実装集合ではない。
+型定義だけでは参照・実装候補・探索辺を増やさない。参照のない型観測は全件グラフの呼出記録で確認する。
+この観測が LSIF に出ない構成では、宣言参照が取得できても型定義は欠測のまま。製品出力での観測率は未検証。
+Cargo の features は metadata の観測で、
 空配列は有効な機能なし、null は resolve 情報の欠測。これだけで cfg や LSIF のビルド条件を推定しない。
 `mir` は eidolon-model のテキスト MIR の一部。パスと関数名が一意な候補のみ。行は MIR 上の位置。
 借用生成・move・drop・cleanup・unwind とブロック内の直接の def-use のみを観測し、借用期間・別名・経路実現性は保証しない。

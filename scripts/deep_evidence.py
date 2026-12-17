@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
@@ -21,7 +22,153 @@ def resolve(call, target, kind):
     call.update(resolution=kind, candidates=[target], candidate_count=1)
 
 
-def rust_references(data, source):
+def _local_lsif_path(uri):
+    try:
+        parts = urlsplit(uri)
+        if parts.scheme != 'file' or parts.netloc or parts.query or parts.fragment:
+            return None
+        path = unquote(parts.path, errors='strict')
+    except ValueError:
+        return None
+    if not path.startswith('/') or path.startswith('//') or '\0' in path:
+        return None
+    local = PurePosixPath(path)
+    return local if '..' not in local.parts else None
+
+
+def _lsif_type_definitions(source, docs, queries, results, anchors, token_documents, read_source):
+    """Return token-level type-definition locations, never inferred type strings."""
+    if not queries:
+        return {}
+
+    def records():
+        # Production input is a seekable manifest file. Reiterable fixtures
+        # can also be read again without buffering the LSIF dump.
+        if hasattr(source, 'seek'):
+            source.seek(0)
+        return map(json.loads, source)
+
+    next_nodes = defaultdict(set)
+    result_sets = set()
+    items = defaultdict(set)
+    invalid_items = set()
+    for row in records():
+        label = row['label']
+        if label == 'next':
+            next_nodes[row['outV']].add(row['inV'])
+        elif label == 'resultSet':
+            result_sets.add(row['id'])
+        elif label == 'item' and row['outV'] in results:
+            group = row['outV']
+            if row.get('property') is not None or not row['inVs']:
+                invalid_items.add(group)
+            else:
+                items[group].update((row.get('document'), i) for i in row['inVs'])
+
+    def target(ids):
+        if len(ids) != 1:
+            return 'lsif_type_ambiguous_range'
+        node = next(iter(ids))
+        seen = set()
+        groups = set()
+        while True:
+            if node in seen or len(seen) == 16:
+                return 'lsif_type_invalid_next'
+            seen.add(node)
+            groups.update(queries.get(node, ()))
+            following = next_nodes.get(node)
+            if not following:
+                break
+            if len(following) != 1 or not following <= result_sets:
+                return 'lsif_type_invalid_next'
+            node = next(iter(following))
+        if not groups:
+            return 'lsif_type_definition_missing'
+        if len(groups) != 1:
+            return 'lsif_type_conflicting_results'
+        group = next(iter(groups))
+        if group not in results or group in invalid_items:
+            return 'lsif_type_invalid_result'
+        targets = items.get(group, ())
+        if not targets:
+            return 'lsif_type_target_missing'
+        if len(targets) != 1:
+            return 'lsif_type_ambiguous_target'
+        return next(iter(targets))
+
+    sites = {key: target(ids) for key, ids in anchors.items()}
+    wanted = {value[1] for value in sites.values() if isinstance(value, tuple)}
+    anchored = {key: next(iter(anchors[key])) for key, value in sites.items()
+                if isinstance(value, tuple)}
+    relevant = wanted | set(anchored.values())
+    owners = defaultdict(set)
+    locations = {}
+
+    @lru_cache(maxsize=1)
+    def lines(path):
+        return read_source(path).split(b'\n')
+
+    def boundary(path, line, column):
+        rows = lines(path)
+        if line >= len(rows):
+            return False
+        raw = rows[line]
+        if line < len(rows) - 1:
+            raw = raw.removesuffix(b'\r')
+        units = raw.decode().encode('utf-16-le')
+        offset = 2 * column
+        # A position may be at EOL but not between a surrogate pair.
+        return offset == len(units) or (offset < len(units)
+                                       and not 0xDC <= units[offset + 1] <= 0xDF)
+
+    if wanted:
+        # Resolve only the selected target ranges in a second scan. In
+        # particular, a definition need not be in the function index.
+        document = None
+        for row in records():
+            if row['label'] == 'document':
+                document = row['id']
+            elif row['label'] == 'contains':
+                for identifier in row['inVs']:
+                    if identifier in relevant:
+                        owners[identifier].add(row['outV'])
+            elif row['label'] == 'range' and row['id'] in wanted:
+                identifier = row['id']
+                if identifier in locations:
+                    locations[identifier] = None
+                    continue
+                locations[identifier] = None
+                start, end = (row.get(field) or {} for field in ('start', 'end'))
+                a = (start.get('line'), start.get('character'))
+                b = (end.get('line'), end.get('character'))
+                if (document in docs and all(type(n) is int and n >= 0 for n in (*a, *b))
+                        and a < b):
+                    locations[identifier] = (document, dict(
+                        source='rust_analyzer_lsif_type_definition', path=docs[document],
+                        line=a[0] + 1, column=a[1], end_line=b[0] + 1, end_column=b[1]))
+    for key, value in sites.items():
+        if isinstance(value, tuple):
+            document, identifier = value
+            location = locations.get(identifier)
+            anchor = anchored[key]
+            owner = owners.get(anchor)
+            if ((owner and owner != {token_documents[key, anchor]})
+                    or (identifier in owners and owners[identifier] != {document})):
+                sites[key] = 'lsif_type_document_mismatch'
+            elif not location or location[0] != document:
+                sites[key] = 'lsif_type_unmapped_target'
+            elif read_source is None:
+                sites[key] = 'lsif_type_source_unavailable'
+            else:
+                span = location[1]
+                path = span['path']
+                sites[key] = (span if boundary(path, span['line'] - 1, span['column'])
+                              and boundary(path, span['end_line'] - 1, span['end_column'])
+                              else 'lsif_type_target_out_of_bounds')
+    return sites
+
+
+def rust_references(data, source, read_source=None):
     """Join rust-analyzer LSIF 0.5 item edges on referenceResult, not spelling."""
     declarations = defaultdict(set)
     calls = defaultdict(list)
@@ -36,6 +183,10 @@ def rust_references(data, source):
     incomplete = set()
     inconsistent_references = set()
     references = defaultdict(set)
+    type_queries = defaultdict(set)
+    type_results = set()
+    token_ranges = defaultdict(set)
+    token_documents = {}
     root = None
     # File coverage includes tracked files with no indexed functions.
     paths = set(data['sources']) if 'sources' in data else {f['path'] for f in data['functions']}
@@ -47,13 +198,15 @@ def rust_references(data, source):
             if (root or record['positionEncoding'] != 'utf-16' or record['version'] != '0.5.0'
                     or record['toolInfo']['name'] != 'rust-analyzer'):
                 raise ValueError('unsupported LSIF producer or encoding')
-            root = PurePosixPath(unquote(urlsplit(record['projectRoot']).path))
+            root = _local_lsif_path(record['projectRoot'])
+            if root is None:
+                raise ValueError('unsupported LSIF project root URI')
             data['lsif_tool'] = record['toolInfo']
         elif label == 'document':
             if not root:
                 raise ValueError('missing LSIF metadata')
-            path = PurePosixPath(unquote(urlsplit(record['uri']).path))
-            current = str(path.relative_to(root)) if path.is_relative_to(root) else None
+            path = _local_lsif_path(record['uri'])
+            current = str(path.relative_to(root)) if path is not None and path.is_relative_to(root) else None
             current_doc = record['id']
             if current in paths:
                 docs[current_doc] = current
@@ -61,6 +214,18 @@ def rust_references(data, source):
             key = (current, record['start']['line'] + 1, record['start']['character'])
             if key in declarations or key in calls:
                 positions[record['id']] = (current_doc, key)
+            sites = calls.get(key, ())
+            if len(sites) == 1 and sites[0].get('spelling'):
+                width = len(sites[0]['spelling'].encode('utf-16-le')) // 2
+                # A start-only join is not enough: an enclosing range can
+                # start at the same token and describe something else.
+                if record.get('end') == dict(line=key[1] - 1, character=key[2] + width):
+                    token_ranges[key].add(record['id'])
+                    token_documents[key, record['id']] = current_doc
+        elif label == 'textDocument/typeDefinition':
+            type_queries[record['outV']].add(record['inV'])
+        elif label == 'typeDefinitionResult':
+            type_results.add(record['id'])
         elif label == 'item' and record.get('property') in ('definitions', 'references'):
             kind, group = record['property'], record['outV']
             for identifier in record['inVs']:
@@ -83,7 +248,17 @@ def rust_references(data, source):
         raise ValueError('empty LSIF')
     covered = set(docs.values())
     ranges = {key for _, key in positions.values()}
+    types = _lsif_type_definitions(source, docs, type_queries, type_results, token_ranges,
+                                  token_documents, read_source)
     for key, sites in calls.items():
+        if len(sites) != 1:
+            type_observation = 'lsif_ambiguous_syntax_site'
+        elif key[0] not in covered:
+            type_observation = 'lsif_file_missing'
+        elif type_queries and key not in token_ranges:
+            type_observation = 'lsif_type_token_range_missing'
+        else:
+            type_observation = types.get(key, 'lsif_type_definition_missing')
         groups = references.get(key, set())
         candidates = {i for group in groups for i in definitions.get(group, ())}
         if len(sites) != 1:
@@ -98,6 +273,8 @@ def rust_references(data, source):
             reason = 'lsif_reference_missing'
         elif len(groups) != 1:
             reason = 'lsif_ambiguous_reference'
+        elif groups & type_results:
+            reason = 'lsif_reference_type_result'
         elif groups & incomplete:
             reason = 'lsif_unmapped_definition'
         elif not candidates:
@@ -107,6 +284,10 @@ def rust_references(data, source):
         else:
             reason = None
         for call in sites:
+            if isinstance(type_observation, dict):
+                call['type_definition'] = type_observation
+            else:
+                call['type_definition_unknown'] = type_observation
             if reason:
                 call['reference_unknown'] = reason
             else:
@@ -310,6 +491,8 @@ def semantic_scope(graph):
                     call['syntax_only'] = {k: call[k] for k in (
                         'resolution', 'candidates', 'candidate_count')}
                 call.update(resolution='unresolved', candidates=[], candidate_count=0)
+    if 'lsif_files' in graph['rust']:
+        scope['rust']['type_definition'] = 'lsif_explicit_token_target_only'
     graph['semantic_scope'] = scope
 
 
@@ -323,7 +506,7 @@ def cargo_profile(metadata):
             for p in metadata['packages'] if p['id'] in metadata['workspace_members']]
 
 
-def apply(graph, manifest, expected_profile):
+def apply(graph, manifest, expected_profile, read_blob=None):
     """Check a trusted producer's manifest; hashes cannot authenticate the producer."""
     raw = manifest.read_bytes()
     spec = json.loads(raw)
@@ -343,7 +526,9 @@ def apply(graph, manifest, expected_profile):
             raise ValueError('compiler input digest mismatch: ' + name)
         with path.open('rb') as stream:
             if name == 'host.lsif':
-                rust_references(graph['rust'], stream)
+                rust = graph['rust']
+                read_source = (lambda path: read_blob(rust['sources'][path])) if read_blob else None
+                rust_references(rust, stream, read_source)
             elif name == 'kotlin.tsv':
                 kotlin_references(graph['kotlin'], stream)
             elif name == 'kotlin.tsv.classpath':

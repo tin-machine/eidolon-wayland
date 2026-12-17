@@ -1296,6 +1296,139 @@ fn bind(env: Env) {
                     self.assertEqual(list(result['nodes']), [symbol])
 
     @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_lsif_type_definitions_are_independent_of_references_and_dispatch(self):
+        source = ('trait Select { fn select(&self) -> i32; }\n'
+                  'struct Widget;\nstruct Other;\n'
+                  'impl Select for Widget { fn select(&self) -> i32 { 1 } }\n'
+                  'fn use_select() {\n    let _ = "🌏"; Widget.select();\n'
+                  + '    Widget.select();\n' * 8 + '}\nfn a() {}\n')
+        (self.repo / 'a.rs').write_text(source)
+        rev = self.commit()
+        rows = [dict(label='metaData', projectRoot='file:///x', version='0.5.0',
+                     positionEncoding='utf-16', toolInfo=dict(name='rust-analyzer')),
+                dict(label='document', id=100, uri='file:///x/a.rs')]
+        for line, text in enumerate(source.splitlines()[:14], 1):
+            if line == 5:
+                continue
+            token = {2: 'Widget', 3: 'Other'}.get(line, 'select')
+            column = len(text[:text.index(token)].encode('utf-16-le')) // 2
+            rows.append(dict(label='range', id=line, start=dict(line=line - 1, character=column),
+                             end=dict(line=line - 1, character=column + len(token) + (line == 11))))
+        rows += [dict(label='document', id=101, uri='file:///x/b.rs')]
+        for node in (60, 61, 62):
+            rows.append(dict(label='resultSet', id=node))
+        for start, end in [(6, 60), (60, 61), (9, 62)]:
+            rows.append(dict(label='next', outV=start, inV=end))
+        for group, targets, document in [(70, [2], 100), (71, [3], 100),
+                                          (72, [2], 101), (73, [2, 99], 100)]:
+            rows.extend([dict(label='typeDefinitionResult', id=group),
+                         dict(label='item', outV=group, inVs=targets, document=document)])
+        for node, group in [(61, 70), (7, 70), (9, 70), (62, 71), (10, 72),
+                            (11, 70), (12, 73), (13, 50)]:
+            rows.append(dict(label='textDocument/typeDefinition', outV=node, inV=group))
+        # The ordinary reference groups are not type results. An explicitly
+        # typed group with reference item properties cannot supply references.
+        rows.extend([dict(label='referenceResult', id=50), dict(label='referenceResult', id=51),
+                     dict(label='typeDefinitionResult', id=74),
+                     dict(label='textDocument/typeDefinition', outV=14, inV=74)])
+        for group, definition, refs in [(50, 4, [6, 9, 13]), (51, 1, [8]), (74, 4, [14])]:
+            for role, ids in [('definitions', [definition]), ('references', refs)]:
+                rows.append(dict(label='item', outV=group, inVs=ids, document=100, property=role))
+        inputs = {'host.lsif': ''.join(json.dumps(row) + '\n' for row in rows).encode()}
+        graph = self.compiler_fixture(rev, 'explicit-types', inputs)
+        self.assertEqual(graph['semantic_scope']['rust']['result_type'], 'not_imported')
+        self.assertEqual(graph['semantic_scope']['rust']['type_definition'],
+                         'lsif_explicit_token_target_only')
+        data = graph['rust']
+        calls = {c['line']: c for c in data['calls'] if c['spelling'] == 'select'}
+        evidence = dict(source='rust_analyzer_lsif_type_definition', path='a.rs',
+                        line=2, column=7, end_line=2, end_column=13)
+        for line in (6, 7):
+            self.assertEqual(calls[line]['type_definition'], evidence)
+            self.assertNotIn('type_definition_unknown', calls[line])
+        self.assertEqual(calls[6]['trait_impl_candidates'], calls[6]['candidates'])
+        self.assertEqual(data['functions'][calls[6]['candidates'][0]]['line'], 4)
+        self.assertEqual(calls[6]['dispatch_unknown'], 'lsif_reference_only')
+        self.assertEqual(calls[6]['type_unknown'], 'lsif_result_type_not_imported')
+        self.assertEqual(calls[7]['reference_unknown'], 'lsif_reference_missing')
+        self.assertFalse(calls[7]['candidates'])
+        self.assertNotIn('trait_impl_candidates', calls[7])
+        self.assertEqual(calls[8]['trait_impl_candidates'], [])
+        self.assertEqual(calls[8]['dispatch_unknown'], 'trait_declaration_only')
+        for line, reason in [(8, 'definition_missing'), (9, 'conflicting_results'),
+                             (10, 'unmapped_target'), (11, 'token_range_missing'),
+                             (12, 'ambiguous_target'), (13, 'invalid_result'),
+                             (14, 'invalid_result')]:
+            with self.subTest(line=line):
+                self.assertEqual(calls[line]['type_definition_unknown'], 'lsif_type_' + reason)
+                self.assertNotIn('type_definition', calls[line])
+        for line in (9, 13):
+            self.assertEqual(calls[line]['resolution'], 'rust_analyzer_reference')
+            self.assertEqual(calls[line]['candidates'], calls[6]['candidates'])
+        self.assertEqual(calls[14]['reference_unknown'], 'lsif_reference_type_result')
+        self.assertFalse(calls[14]['candidates'])
+        self.assertTrue(all('result_type' not in call for call in calls.values()))
+        symbol = f"rust:{calls[6]['caller']}"
+        sliced = self.compiler_fixture(rev, 'explicit-types', inputs, '--symbol', symbol,
+                                       '--revision', rev, '--direction', 'out')
+        self.assertEqual({edge['line'] for edge in sliced['edges']}, {6, 8, 9, 13})
+        self.assertEqual([edge['type_definition'] for edge in sliced['edges']
+                          if 'type_definition' in edge], [evidence])
+
+        def check(changed, expected=None, target=evidence):
+            payload = ''.join(json.dumps(row) + '\n' for row in changed).encode()
+            result = self.compiler_fixture(rev, 'explicit-types', {'host.lsif': payload})
+            call = next(c for c in result['rust']['calls'] if c['line'] == 6
+                        and c['spelling'] == 'select')
+            for field in ('resolution', 'candidates', 'trait_impl_candidates', 'dispatch_unknown'):
+                self.assertEqual(call[field], calls[6][field])
+            self.assertNotIn('result_type', call)
+            if expected is None:
+                self.assertEqual(call['type_definition'], target)
+                self.assertNotIn('type_definition_unknown', call)
+            else:
+                self.assertEqual(call['type_definition_unknown'], expected)
+                self.assertNotIn('type_definition', call)
+
+        split = source.splitlines()[5].index('🌏') + 1
+        past_eof = len(source.splitlines()) + 1
+        for label, line, start, end in [('line', past_eof, 7, 13),
+                                        ('start column', 1, 100, 101),
+                                        ('end column', 1, 7, 100),
+                                        ('surrogate pair', 5, split, split + 1)]:
+            with self.subTest(boundary=label):
+                check([dict(row, start=dict(line=line, character=start),
+                            end=dict(line=line, character=end))
+                       if row['label'] == 'range' and row['id'] == 2 else row for row in rows],
+                      'lsif_type_target_out_of_bounds')
+
+        for identifier in (2, 6):  # Type target and queried selector, respectively.
+            with self.subTest(contains=identifier):
+                correct = dict(label='contains', outV=100, inVs=[identifier])
+                wrong = dict(correct, outV=101)
+                check(rows + [correct])
+                check(rows + [wrong], 'lsif_type_document_mismatch')
+                check(rows + [correct, wrong], 'lsif_type_document_mismatch')
+
+        # Keep the selector and reference in a.rs; vary only the URI for
+        # the tracked target so a type rejection cannot hide a lost reference.
+        for uri in ('file:///x/b.rs', 'file://other-host/x/b.rs', 'https:///x/b.rs'):
+            with self.subTest(uri=uri):
+                target_range = dict(label='range', id=90, start=dict(line=0, character=7),
+                                    end=dict(line=0, character=8))
+                changed = []
+                for row in rows:
+                    if row['label'] == 'document' and row['id'] == 101:
+                        changed.extend([dict(row, uri=uri), target_range,
+                                        dict(label='contains', outV=101, inVs=[90])])
+                    elif row['label'] == 'item' and row['outV'] == 70:
+                        changed.append(dict(row, document=101, inVs=[90]))
+                    else:
+                        changed.append(row)
+                check(changed, None if uri == 'file:///x/b.rs' else 'lsif_type_unmapped_target',
+                      dict(evidence, path='b.rs', line=1, end_line=1, end_column=8))
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
     def test_utf16_lsif_and_ambiguous_names(self):
         (self.repo / 'a.rs').write_text('fn a() {}\nmod m { fn a() {} }\n')
         (self.repo / 'b.rs').write_text('fn b() { let _ = "🌏"; a(); }\n')
@@ -1318,3 +1451,6 @@ fn bind(env: Env) {
         graph = json.loads(self.cli('--profile', 'fixture', '--evidence', manifest))
         self.assertEqual(graph['rust']['calls'][0]['candidates'], [0])
         self.assertEqual(graph['rust']['calls'][0]['resolution'], 'rust_analyzer_reference')
+        self.assertEqual(graph['rust']['calls'][0]['type_definition_unknown'],
+                         'lsif_type_definition_missing')
+        self.assertNotIn('type_definition', graph['rust']['calls'][0])
