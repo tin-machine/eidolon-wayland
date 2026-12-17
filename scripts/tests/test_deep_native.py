@@ -709,6 +709,8 @@ object Bridge {
  @JvmStatic fun String.receive(n: Int): Int = n
  @JvmStatic fun uncertain(n: Int): Int = n
  @JvmStatic fun uncertain(vararg n: Int): Int = n.size
+ @JvmStatic @kotlin.jvm.`JvmName`("formerlyQuoted") fun quoted(n: Int): Int = n
+ @JvmStatic @JvmName("quoted") fun otherSource(n: Int): Int = n
 }
 ''')
         calls = [
@@ -720,6 +722,7 @@ object Bridge {
             ('ordinary', 'receive', '(I)I'),
             ('unsupported_extension', 'receive', '(Ljava/lang/String;I)I'),
             ('ambiguous', 'uncertain', '(I)I'),
+            ('quoted_rename', 'quoted', '(I)I'),
         ]
         (self.repo / 'a.rs').write_text(''.join(
             f'fn {caller}(env: Env) {{\n'
@@ -744,6 +747,10 @@ object Bridge {
     descriptor: (I)I
   public static int uncertain(int...);
     descriptor: ([I)I
+  public static int formerlyQuoted(int);
+    descriptor: (I)I
+  public static int quoted(int);
+    descriptor: (I)I
 }
 ''')
         for opts in [(), ('--javap', listing)]:
@@ -758,6 +765,10 @@ object Bridge {
                 rows = {rust[b['caller']]['name']: b for b in graph['rust']['boundaries']}
                 self.assertEqual(rows['wrong_vararg']['reason'], 'unsupported_callback_vararg')
                 self.assertEqual(rows['renamed_source']['reason'], 'unsupported_callback_jvm_name')
+                for name, reason in [('quoted_rename', 'unsupported_callback_jvm_name'),
+                                     ('ambiguous', 'ambiguous_callback_shape')]:
+                    self.assertEqual(rows[name]['resolution'], 'dynamic_unknown')
+                    self.assertEqual(rows[name]['reason'], reason)
                 self.assertFalse(graph['jni_flow_candidates'])
                 for lang, direction in [('rust', 'out'), ('kotlin', 'in')]:
                     for index, fn in enumerate(graph[lang]['functions']):
@@ -772,6 +783,47 @@ object Bridge {
                             self.assertEqual([(e['source'], e['target'], e['boundary_path'],
                                                e['line'], e['descriptor']) for e in sliced['edges']],
                                              expected)
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_callback_declaration_does_not_compete_with_native_registration(self):
+        (self.repo / 'Bridge.kt').write_text('''package demo
+object Bridge {
+ @JvmStatic external fun choose(x: Int): Int
+ @JvmStatic @JvmName("other") fun String.choose(x: Int): Int = x
+}
+''')
+        (self.repo / 'a.rs').write_text('''extern "system" fn imp(_: EnvUnowned, _: JClass, x: jint) -> jint { x }
+fn bind(env: Env) {
+    env.register_native_methods("demo/Bridge", &[NativeMethod {
+        name: "choose".into(), sig: "(I)I".into(), fn_ptr: imp as *mut _
+    }]);
+}
+''')
+        rev = self.commit()
+        listing = self.repo / '.git' / 'registration.javap'
+        listing.write_text('''class demo.Bridge {
+  public static native int choose(int);
+    descriptor: (I)I
+  public static int other(java.lang.String, int);
+    descriptor: (Ljava/lang/String;I)I
+}
+''')
+        for opts in [(), ('--javap', listing)]:
+            with self.subTest(listed=bool(opts)):
+                graph = json.loads(self.cli(*opts))
+                link, = graph['jni_candidates']
+                self.assertEqual(link['resolution'], 'registration_candidate')
+                self.assertEqual(graph['kotlin']['functions'][link['kotlin']]['line'], 3)
+                self.assertEqual(graph['rust']['functions'][link['rust']]['name'], 'imp')
+                self.assertFalse(graph['jni_unresolved'])
+                source, target = f"kotlin:{link['kotlin']}", f"rust:{link['rust']}"
+                for symbol, direction in [(source, 'out'), (target, 'in')]:
+                    sliced = json.loads(self.cli(*opts, '--revision', rev, '--symbol', symbol,
+                                                 '--direction', direction))
+                    edge, = sliced['edges']
+                    self.assertEqual((edge['source'], edge['target'], edge['resolution'],
+                                      edge['boundary_path'], edge['boundary_line'], edge['descriptor']),
+                                     (source, target, 'registration_candidate', 'a.rs', 3, '(I)I'))
 
     def status_fixture(self, rust, declaration='@JvmStatic external fun nativeDestroy(handle: Long): Int'):
         bridge = self.repo / 'native/android/src/bridge.rs'

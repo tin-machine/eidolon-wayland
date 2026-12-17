@@ -346,6 +346,31 @@ def _has_vararg(parameters):
     return False
 
 
+def _is_jvm_name(annotation):
+    if annotation.type != 'annotation':
+        return False
+    # Inspect only the annotation's type, never names in its arguments.
+    pending = list(reversed(annotation.named_children))
+    while pending:
+        part = pending.pop()
+        if part.type in ('constructor_invocation', 'unescaped_annotation'):
+            pending.extend(reversed(part.named_children))
+        elif part.type == 'user_type':
+            tokens = []
+            components = [part]
+            while components:
+                component = components.pop()
+                if component.type in ('line_comment', 'block_comment', 'multiline_comment'):
+                    continue
+                if component.type in ('identifier', 'simple_identifier') or not component.children:
+                    tokens.append(component.text.strip(b'`'))
+                else:
+                    components.extend(reversed(component.children))
+            if tokens in ([b'JvmName'], [b'kotlin', b'.', b'jvm', b'.', b'JvmName']):
+                return True
+    return False
+
+
 def declaration(node, path, positions, package):
     name = node.child_by_field_name('name')
     if not name or name.has_error:
@@ -409,8 +434,7 @@ def declaration(node, path, positions, package):
                 body = next((c for c in node.named_children if c.type == 'function_body'), None)
                 if previous is not None and previous.type == '.':
                     item['callback_extension'] = True
-                if any(re.match(rb'@\s*(?:kotlin\s*\.\s*jvm\s*\.\s*)?JvmName\b', c.text)
-                       for c in modifiers.named_children):
+                if any(_is_jvm_name(c) for c in modifiers.named_children):
                     item['callback_shape_unknown'] = 'unsupported_callback_jvm_name'
                 elif previous is None or previous.type not in ('fun', 'type_parameters'):
                     item['callback_shape_unknown'] = 'unsupported_callback_receiver'

@@ -79,7 +79,8 @@ def dynamic_links(graph, evidence):
         registration = 'implementation' in row
         shape = signature if registration else _callback_signature
         matches = [i for i, fn in enumerate(kotlin)
-                   if i not in excluded and fn.get('jvm_owner') == row['owner']
+                   if i not in excluded and (not registration or 'jni_name' in fn)
+                   and fn.get('jvm_owner') == row['owner']
                    and _method_name(fn) == row['name']
                    and shape(fn.get('kotlin_types', [])) == row['descriptor']]
         if not registration:
@@ -90,6 +91,8 @@ def dynamic_links(graph, evidence):
             if not plain and matches:
                 row['reason'] = 'unsupported_callback_receiver'
             matches = plain
+            if len(matches) > 1 and any(kotlin[i].get('callback_shape_unknown') for i in matches):
+                row['reason'] = 'ambiguous_callback_shape'
         if len(matches) != 1:
             continue
         index = matches[0]

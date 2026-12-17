@@ -117,8 +117,8 @@ Rust の `call_static_method` は、owner・メソッド名・descriptor がそ�
 対象 owner の javap があれば同じ descriptor の非 native・static メソッドも必要。
 拡張 receiver を含む形状は照合しない。明示的な拡張宣言は receiver を省いた仮の descriptor で通常の overload と競合させないが、他の未知形状は一律に競合から除外しない。
 `vararg` は未対応で、要素型の descriptor では結ばない。明示的な `Unit?` 戻り値は `Lkotlin/Unit;` とし、`V` とは区別する。戻り型を省略した式本体は `Unit` に置き換えて照合しない。
-`@JvmName` / `@kotlin.jvm.JvmName` を明示した宣言はソース名で結ばず、変更後の JVM 名や import 別名からの解決も行わない。
-形状不明と判定した一致候補の棄却理由は全件グラフの `rust.boundaries` に記録する。descriptor の不一致などで候補がなければ `dynamic_unknown` のままとなる。
+`@JvmName` / `@kotlin.jvm.JvmName` を明示した宣言は、識別子がバッククォート付きでもソース名で結ばない。変更後の JVM 名や import 別名からの解決も行わない。非 external の callback 宣言は動的登録の照合対象にしない。
+形状不明と判定した一致候補の棄却理由は全件グラフの `rust.boundaries` に記録する。形状不明の宣言を含む複数一致は `ambiguous_callback_shape` とし、探索辺を作らない。descriptor の不一致などで候補がなければ `dynamic_unknown` のままとなる。
 探索では Rust の呼出行 (`boundary_path` / `boundary_line`) から Kotlin の宣言へ出る辺を、Rust 側の `out` と Kotlin 側の `in` で確認できる。
 文字列のエスケープ・変数・式、インスタンス callback、動的なクラス解決は追わない。Rust 側の receiver の型、実引数の整合性、JVM での呼出成功は証明しない。
 compatible_shape は引数と戻り型の単純な形状比較であり、ABI の証明ではない。
