@@ -84,6 +84,7 @@ def kotlin_references(data, source):
         declarations[fn['path'], fn['name']].append(i)
     calls = {(data['functions'][c['caller']]['path'], c['offset']): c for c in data['calls']}
     observed = defaultdict(list)
+    unmatched_sites = defaultdict(list)
     events = []
     files = set()
     for row in source:
@@ -93,25 +94,78 @@ def kotlin_references(data, source):
             files.add(path)
             continue
         start, end = map(int, fields[:2])
+        scope = {}
+        foreign_site = False
+        # Older observations have no owner tag. Never interpret an argument
+        # offset or a control operand as an enclosing function position.
+        if fields[2:3] == ['@owner']:
+            owner_start, owner_end = map(int, fields[3:5])
+            if not 0 <= owner_start <= start < end <= owner_end:
+                raise ValueError('invalid K2 boundary owner span')
+            scope['owner_span'] = [owner_start, owner_end]
+            del fields[2:5]
+            site = calls.get((path, start))
+            if site is not None:
+                caller = data['functions'][site['caller']]
+                foreign_site = not (caller['start'] <= owner_start < owner_end <= caller['end'])
         if kind != 'call':
-            if kind not in ('read', 'write', 'try', 'branch', 'throw', 'loop', 'return', 'define', 'suspend'):
+            if kind not in ('read', 'write', 'try', 'branch', 'throw', 'loop', 'return',
+                            'define', 'suspend', 'local_argument', 'unmatched_ir_call',
+                            'incomplete_control'):
                 raise ValueError('unknown K2 IR event')
-            events.append(dict(kind=kind, path=path, start=start, end=end, operands=fields[2:]))
+            if kind == 'unmatched_ir_call' and not foreign_site:
+                unmatched_sites[path, start].append((end, scope))
+            events.append(dict(kind=kind, path=path, start=start, end=end,
+                               operands=fields[2:], **scope))
             continue
         dest, position, name, result, suspend, args = fields[2:]
+        if suspend not in ('true', 'false'):
+            raise ValueError('invalid K2 suspend flag')
+        # Only an entirely empty field means zero arguments. Never renumber
+        # argument slots by discarding a missing offset.
+        slots = args.split(',') if args else []
+        if '' in slots:
+            raise ValueError('missing K2 argument offset')
+        offsets = [int(slot) for slot in slots]
         targets = [i for i in declarations[dest, name]
                    if data['functions'][i]['start'] <= int(position) <= data['functions'][i]['offset']]
-        if len(targets) == 1:
-            observed[path, start].append((targets[0], result, suspend, args))
+        if foreign_site:
+            # This is a boundary of the IR owner, not a reference at the
+            # coincident syntax site in a different function.
+            events.append(dict(kind='unmatched_ir_call', path=path, start=start,
+                               end=end, operands=[], **scope))
+            continue
+        # Retain failed joins too: a syntax index can omit recursive or implicit calls.
+        observed[path, start].append((end, dest, targets, result, suspend, offsets, scope))
     if not files or not files <= set(data['sources']):
         raise ValueError('K2 input outside tracked source set')
-    for key, observations in observed.items():
-        if key in calls and len(observations) == 1:
-            index, result, suspend, args = observations[0]
-            call = calls[key]
-            resolve(call, index, 'k2_ir_reference')
-            call.update(result_type=result, suspend=suspend == 'true',
-                        argument_offsets=[int(x) for x in args.split(',') if x])
+    for (path, start), observations in observed.items():
+        end, dest, targets, result, suspend, offsets, scope = observations[0]
+        call = calls.get((path, start))
+        # Check after reading all file records: a callee may occur later in the TSV.
+        # In which(1) + which("value"), the external plus and the first
+        # call share a start. Only an exact syntax end and a common tagged
+        # owner distinguish the inner call from a strictly larger boundary.
+        # Keep that boundary in events so it still vetoes a handle join.
+        conflict = any(
+            not (scope and scope == other_scope and end < other_end
+                 and call is not None and call.get('syntax_end') == end)
+            for other_end, other_scope in unmatched_sites.get((path, start), ()))
+        if (conflict or path not in files or dest not in files
+                or call is None or len(observations) != 1 or len(targets) != 1):
+            # A missing start can group observations from different callers.
+            # Preserve every end anchor, independently of the TSV row order.
+            for row in sorted(observations, key=lambda item: item[0]):
+                rejected = dict(kind='unmatched_ir_call', path=path, start=start,
+                                end=row[0], operands=[], **row[6])
+                # Diagnostic only: do not restore a rejected call edge.
+                if len(row[2]) == 1:
+                    rejected['rejected_target'] = row[2][0]
+                events.append(rejected)
+            continue
+        resolve(call, targets[0], 'k2_ir_reference')
+        call.update(result_type=result, suspend=suspend == 'true', ir_end=end,
+                    argument_offsets=offsets, **scope)
     data.update(ir_events=events, k2_files=sorted(files))
 
 

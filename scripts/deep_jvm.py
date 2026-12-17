@@ -35,14 +35,16 @@ def extract(data):
             if not owner or not header:
                 raise ValueError('missing class or method header')
             descriptor = line.split()[1]
-            name = header.split('(')[0].split()[-1]
+            prefix = header.split('(')[0].split()
+            name = prefix[-1]
             if header == 'static {};':
                 name = '<clinit>'
             elif name == owner.replace('/', '.'):
                 name = '<init>'
             current = dict(name=name, descriptor=descriptor, calls=[], listing_line=number)
             methods.append(current)
-            if 'native' in header.split('(')[0].split():
+            if 'native' in prefix[:-1]:
+                current['static'] = 'static' in prefix[:-1]
                 short = 'Java_' + escape(owner) + '_' + escape(name)
                 args = descriptor[1:descriptor.index(')')]
                 current['jni_candidates'] = [short, short + '__' + escape(args)]

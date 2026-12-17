@@ -168,6 +168,9 @@ def analyze(parser, path, source):
                 name = target.text.decode()
                 result['calls'].append(dict(caller=owner, spelling=name, nested=nested,
                                             **positions.locate(target.start_byte)))
+                if path.endswith('.kt'):
+                    # An enclosing IR operator can share the selector's start.
+                    result['calls'][-1]['syntax_end'] = positions.locate(node.end_byte)['offset']
                 if name in ('register_native_methods', 'RegisterNatives', 'call_method',
                             'call_static_method', 'GetMethodID', 'GetStaticMethodID'):
                     entries = literal_arguments(node, name) if path.endswith('.rs') else []

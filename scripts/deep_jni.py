@@ -138,6 +138,7 @@ def refine(graph, listings):
                         continue
                     link['rust_shape'] = shape
                     if shape == 'compatible_shape':
+                        link['javap_static'] = matching[0]['static']
                         link['arguments'] = [[i, i + 2] for i in range(
                             len(rust[target]['export']['parameters']) - 2)]
                         link['return_candidate'] = not desc.endswith('V')

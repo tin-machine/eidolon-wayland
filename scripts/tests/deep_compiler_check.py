@@ -15,10 +15,245 @@ impl Select for A { fn which(&self) -> i32 { 1 } }
 impl Select for B { fn which(&self) -> i32 { 2 } }
 pub fn check() -> i32 { A.which() + B.which() }
 """
-KOTLIN = """package demo
+# Standalone ABI fixture, not the product bridge. Compile only; never load or call it.
+HANDLE_RUST = """#![allow(non_camel_case_types, non_snake_case)]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct EnvUnowned(usize);
+#[repr(transparent)]
+pub struct JClass(usize);
+#[repr(transparent)]
+pub struct JString(usize);
+pub type jlong = i64;
+pub type jint = i32;
+struct RuntimeHandle { handle: i64 }
+impl Drop for RuntimeHandle {
+    fn drop(&mut self) { std::hint::black_box(self.handle); }
+}
+struct Guard { env: EnvUnowned }
+impl Drop for Guard {
+    fn drop(&mut self) { assert!(self.env.0 != 0); }
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeCreate(
+    _: EnvUnowned, _: JClass, _: JString,
+) -> jlong { 17 }
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_tinmachine_eidolon_NativeBridge_nativeDestroy(
+    env: EnvUnowned, _: JClass, handle: jlong,
+) -> jint {
+    {
+        let _carrier = RuntimeHandle { handle };
+        let _guard = Guard { env };
+    }
+    0
+}
+"""
+KOTLIN = """package io.github.tinmachine.eidolon
 fun which(value: Int): Int = value
 fun which(value: String): Int = value.length
 fun check(): Int = which(1) + which("value")
+object NativeBridge {
+    init { bridgeReentry() }
+    @JvmStatic external fun nativeCreate(config: String): Long
+    @JvmStatic external fun nativeDestroy(handle: Long): Int
+}
+fun directHandle() {
+    val h = NativeBridge.nativeCreate("fixture")
+    "value=literal"
+    NativeBridge.nativeDestroy(h)
+}
+fun capturedHandle() {
+    val h = NativeBridge.nativeCreate("fixture")
+    class Deferred {
+        init { NativeBridge.nativeDestroy(h) }
+    }
+}
+fun bridgeReentry() {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+class Probe {
+    override fun toString(): String {
+        templateReentry(this)
+        return "probe"
+    }
+}
+fun templateReentry(p: Probe) {
+    val h = NativeBridge.nativeCreate("fixture")
+    "value=$p"
+    NativeBridge.nativeDestroy(h)
+}
+fun positionlessWrite(): Int {
+    var probe = 0
+    probe = 1
+    return probe
+}
+fun positionlessReturn(result: Unit) {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+fun positionlessThrow(cause: Throwable) {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+fun positionlessConstructor() {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+fun positionedConstructor() {
+    val h = NativeBridge.nativeCreate("fixture")
+    Reenter()
+    NativeBridge.nativeDestroy(h)
+}
+fun emptySpanConstructor() {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+fun misplacedThrow(cause: Throwable) {
+    val h = NativeBridge.nativeCreate("fixture")
+    NativeBridge.nativeDestroy(h)
+}
+fun nestedSpanConstructor() {
+    val h = NativeBridge.nativeCreate("fixture")
+    fun localMarker() {}
+    NativeBridge.nativeDestroy(h)
+}
+fun objectReentry() {
+    val h = NativeBridge.nativeCreate("fixture")
+    ReenterOnAccess
+    NativeBridge.nativeDestroy(h)
+}
+fun enumReentry() {
+    val h = NativeBridge.nativeCreate("fixture")
+    Gate.ENTRY
+    NativeBridge.nativeDestroy(h)
+}
+fun staticReadReentry() {
+    val h = NativeBridge.nativeCreate("fixture")
+    FieldGate.value
+    NativeBridge.nativeDestroy(h)
+}
+fun staticWriteReentry() {
+    val h = NativeBridge.nativeCreate("fixture")
+    FieldGate.value = 1
+    NativeBridge.nativeDestroy(h)
+}
+enum class Gate {
+    ENTRY;
+    init { enumReentry() }
+}
+object ReenterOnAccess {
+    init { objectReentry() }
+}
+class Reenter {
+    init {
+        positionlessConstructor()
+        emptySpanConstructor()
+        nestedSpanConstructor()
+    }
+}
+"""
+
+# Test-only IR pass preceding the real producer. Remove the assignment span and
+# insert positionless exits and a recursive constructor call, not synthetic TSV rows.
+OFFSET_PROBE = """@file:OptIn(org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi::class,
+    org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI::class)
+package fixture
+
+import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
+import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
+import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
+import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.ir.builders.irCallConstructor
+import org.jetbrains.kotlin.ir.builders.irGet
+import org.jetbrains.kotlin.ir.builders.irReturn
+import org.jetbrains.kotlin.ir.builders.irSet
+import org.jetbrains.kotlin.ir.declarations.*
+import org.jetbrains.kotlin.ir.expressions.*
+import org.jetbrains.kotlin.ir.expressions.impl.IrThrowImpl
+
+class OffsetProbe : CompilerPluginRegistrar(), IrGenerationExtension {
+    override val supportsK2 = true
+    override val pluginId = "fixture.offsets"
+    override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
+        IrGenerationExtension.registerExtension(this@OffsetProbe)
+    }
+    override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+        val declarations = moduleFragment.files.flatMap { it.declarations }
+        val functions = declarations.filterIsInstance<IrSimpleFunction>()
+        val fn = functions.single { it.name.asString() == "positionlessWrite" }
+        val statements = (fn.body as IrBlockBody).statements
+        val write = statements.filterIsInstance<IrSetValue>().single()
+        val builder = DeclarationIrBuilder(pluginContext, fn.symbol, -1, -1)
+        val synthetic = builder.irSet(write.symbol, write.value)
+        check(synthetic.startOffset < 0 && synthetic.endOffset < 0)
+        statements[statements.indexOf(write)] = synthetic
+        for (name in listOf("positionlessReturn", "positionlessThrow")) {
+            val owner = functions.single { it.name.asString() == name }
+            val body = (owner.body as IrBlockBody).statements
+            check(body.size >= 2 && body.first() is IrVariable)
+            val ir = DeclarationIrBuilder(pluginContext, owner.symbol, -1, -1)
+            val value = ir.irGet(owner.parameters.single())
+            val exit = if (name == "positionlessReturn") {
+                ir.irReturn(value)
+            } else {
+                IrThrowImpl(-1, -1, pluginContext.irBuiltIns.nothingType, value)
+            }
+            check(exit.startOffset < 0 && exit.endOffset < 0)
+            body.add(1, exit)
+        }
+        // No syntax call site or argument offsets can reveal this recursive boundary.
+        val target = functions.single { it.name.asString() == "positionlessConstructor" }
+        val reenter = declarations.filterIsInstance<IrClass>().single {
+            it.name.asString() == "Reenter"
+        }
+        val ctor = reenter.declarations.filterIsInstance<IrConstructor>().single()
+        val call = DeclarationIrBuilder(pluginContext, target.symbol, -1, -1)
+            .irCallConstructor(ctor.symbol, emptyList())
+        check(call.startOffset < 0 && call.endOffset < 0 && call.arguments.isEmpty())
+        val body = (target.body as IrBlockBody).statements
+        check(body.size >= 2 && body.first() is IrVariable)
+        body.add(1, call)
+
+        // Nonnegative but empty: the recursive call must veto its actual caller.
+        val empty = functions.single { it.name.asString() == "emptySpanConstructor" }
+        val emptyCall = DeclarationIrBuilder(pluginContext, empty.symbol, 0, 0)
+            .irCallConstructor(ctor.symbol, emptyList())
+        check(emptyCall.startOffset == 0 && emptyCall.endOffset == 0 && emptyCall.arguments.isEmpty())
+        val emptyBody = (empty.body as IrBlockBody).statements
+        check(emptyBody.size >= 2 && emptyBody.first() is IrVariable)
+        emptyBody.add(1, emptyCall)
+
+        // The call executes in the outer function but carries the complete
+        // source span of a local function inside it.
+        val outer = functions.single { it.name.asString() == "nestedSpanConstructor" }
+        val outerBody = (outer.body as IrBlockBody).statements
+        val marker = outerBody.filterIsInstance<IrSimpleFunction>().single {
+            it.name.asString() == "localMarker"
+        }
+        check(outerBody.first() is IrVariable && outer.startOffset < marker.startOffset &&
+            marker.startOffset < marker.endOffset && marker.endOffset < outer.endOffset)
+        val nestedCall = DeclarationIrBuilder(pluginContext, outer.symbol,
+            marker.startOffset, marker.endOffset).irCallConstructor(ctor.symbol, emptyList())
+        check(nestedCall.startOffset == marker.startOffset && nestedCall.endOffset == marker.endOffset)
+        outerBody.add(1, nestedCall)
+
+        // A nonempty span belonging to the positive fixture must not veto that fixture.
+        val direct = functions.single { it.name.asString() == "directHandle" }
+        val misplaced = functions.single { it.name.asString() == "misplacedThrow" }
+        check(direct.startOffset >= 0 && direct.startOffset < direct.endOffset &&
+            direct.endOffset <= misplaced.startOffset)
+        val cause = DeclarationIrBuilder(pluginContext, misplaced.symbol, -1, -1)
+            .irGet(misplaced.parameters.single())
+        val misplacedExit = IrThrowImpl(direct.startOffset, direct.endOffset,
+            pluginContext.irBuiltIns.nothingType, cause)
+        val misplacedBody = (misplaced.body as IrBlockBody).statements
+        check(misplacedBody.size >= 2 && misplacedBody.first() is IrVariable)
+        misplacedBody.add(1, misplacedExit)
+    }
+}
 """
 
 
@@ -32,8 +267,23 @@ def check():
             '[package]\nname="native_check"\nversion="0.1.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
         (repo / 'lib.rs').write_text(RUST)
         (repo / 'Check.kt').write_text(KOTLIN)
+        # Supply Java field symbols to K2 without loading the class. The field
+        # is mutable so neither access can be replaced by a compile-time constant.
+        (repo / 'FieldGate.java').write_text("""package io.github.tinmachine.eidolon;
+public final class FieldGate {
+    public static int value;
+    static {
+        CheckKt.staticReadReentry();
+        CheckKt.staticWriteReentry();
+    }
+}
+""")
+        model = repo / 'native/model/src/lib.rs'
+        model.parent.mkdir(parents=True)
+        model.write_text(HANDLE_RUST)
         env = dict(os.environ, CARGO_NET_OFFLINE='true', CARGO_TARGET_DIR=str(root / 'target'),
-                   DEEP_K2_OUTPUT=str(root / 'kotlin.tsv'), GIT_CONFIG_GLOBAL=os.devnull,
+                   DEEP_SOURCE_ROOT=str(repo), DEEP_K2_OUTPUT=str(root / 'kotlin.tsv'),
+                   GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_CONFIG_NOSYSTEM='1')
 
         def run(*args, stdout=subprocess.PIPE):
@@ -52,13 +302,20 @@ def check():
         plugin = root / 'plugin'
         registration = plugin / 'META-INF/services/org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar'
         registration.parent.mkdir(parents=True)
-        registration.write_text('deep.Registrar\n')
-        run(*k2, '-d', plugin, SCRIPTS / 'DeepK2.kt')
+        probe_source = root / 'OffsetProbe.kt'
+        probe_source.write_text(OFFSET_PROBE)
+        registration.write_text('fixture.OffsetProbe\ndeep.Registrar\n')
+        run(*k2, '-d', plugin, probe_source, SCRIPTS / 'DeepK2.kt')
         jar = root / 'plugin.jar'
         run('jar', 'cf', jar, '-C', plugin, '.')
-        run(*k2, '-Xplugin=' + str(jar), '-d', root / 'classes', 'Check.kt')
+        run(*k2, '-Xplugin=' + str(jar), '-d', root / 'classes', 'Check.kt', 'FieldGate.java')
+        bridge = root / 'classes/io/github/tinmachine/eidolon/NativeBridge.class'
+        (root / 'bridge.javap').write_bytes(run('javap', '-p', '-s', '-c', bridge))
+        run('rustc', '--edition=2024', '--crate-type=lib', '-Cpanic=unwind',
+            '-Copt-level=0', '--emit=mir=' + str(root / 'model.mir'),
+            'native/model/src/lib.rs')
         inputs = {f: hashlib.sha256((root / f).read_bytes()).hexdigest()
-                  for f in ('host.lsif', 'kotlin.tsv')}
+                  for f in ('host.lsif', 'kotlin.tsv', 'bridge.javap', 'model.mir')}
         manifest = root / 'manifest.json'
         manifest.write_text(json.dumps(dict(schema=1, revision=sha, profile='fixture',
                                              producer='offline-fixture', inputs=inputs)))
@@ -73,6 +330,122 @@ def check():
             print(lang, 'observed:', observed, 'expected:', expected)
             if observed != expected:
                 raise SystemExit('compiler fixture mismatch: ' + lang)
+        # The captured call must lack local evidence. Control and constructor
+        # probes retain direct local evidence but must not produce a handle path.
+        kotlin = graph['kotlin']
+        index, probe = next((i, fn) for i, fn in enumerate(kotlin['functions'])
+                            if fn['name'] == 'positionlessWrite')
+        summary = graph['kotlin_flow']['by_kotlin_index'][str(index)]
+        definitions = [dst for kind, _, dst in summary['data'] if kind == 'define']
+        if (len(definitions) != 1 or not summary.get('unmapped_ir_event')
+                or not any(e['kind'] == 'write' and e['path'] == probe['path']
+                           and e['start'] < 0 and e['operands'] == [str(definitions[0])]
+                           for e in kotlin['ir_events'])):
+            raise SystemExit('K2 positionless write lost its declaration evidence')
+        destroys = [c['offset'] for c in kotlin['calls']
+                    if c['spelling'] == 'nativeDestroy' and c['resolution'] == 'k2_ir_reference']
+        proofs = [e['start'] for e in kotlin['ir_events'] if e['kind'] == 'local_argument']
+        intervening_expressions = {
+            'enumReentry': 'Gate.ENTRY',
+            'staticReadReentry': 'FieldGate.value',
+            'staticWriteReentry': 'FieldGate.value = 1',
+            'templateReentry': '"value=$p"',
+        }
+        if (len(destroys) != 11 + len(intervening_expressions)
+                or proofs != [destroys[0], *destroys[2:]]):
+            raise SystemExit('K2 direct/captured handle evidence mismatch')
+        flow = graph['jni_handle_flow']
+        for name, reason in (('positionlessReturn', 'incomplete_control'),
+                             ('positionlessThrow', 'incomplete_control'),
+                             ('positionlessConstructor', 'unmatched_ir_call'),
+                             ('positionedConstructor', 'unmatched_ir_call'),
+                             ('emptySpanConstructor', 'unmatched_ir_call'),
+                             ('nestedSpanConstructor', 'unmatched_ir_call'),
+                             ('objectReentry', 'incomplete_control'),
+                             ('bridgeReentry', 'incomplete_control'),
+                             *((name, 'incomplete_control') for name in intervening_expressions),
+                             ('misplacedThrow', 'incomplete_control')):
+            caller = next(i for i, fn in enumerate(kotlin['functions']) if fn['name'] == name)
+            summary = graph['kotlin_flow']['by_kotlin_index'][str(caller)]
+            transfers = [kotlin['functions'][r['kotlin']]['name']
+                         for r in graph['jni_flow_candidates'] if r['caller'] == caller]
+            if (transfers != ['nativeCreate', 'nativeDestroy']
+                    or not summary.get(reason)
+                    or dict(caller=caller, reason=reason) not in flow['unresolved']):
+                raise SystemExit('K2 unsupported boundary was not isolated: ' + name)
+            if name == 'bridgeReentry':
+                # Only this caller is directly referenced by NativeBridge.init.
+                # The create receiver itself must carry the reentry boundary.
+                sites = [c for c in kotlin['calls'] if c['caller'] == caller]
+                if len(sites) != 2 or not any(
+                        e['kind'] == reason and 'owner_span' in e
+                        and e['owner_span'] == sites[0].get('owner_span') == sites[1].get('owner_span')
+                        and e['start'] == sites[0]['argument_offsets'][0]
+                        and e['start'] < e['end'] <= sites[0]['ir_end']
+                        for e in kotlin['ir_events']):
+                    raise SystemExit('K2 dispatch receiver lost its direct initializer reentry')
+            if name in intervening_expressions:
+                # The expression itself must veto the join, not a lost JNI call,
+                # an unrelated initializer, or a boundary in another function.
+                fn = kotlin['functions'][caller]
+                expression = intervening_expressions[name]
+                start = KOTLIN.index(expression, fn['start'], fn['end'])
+                sites = [c for c in kotlin['calls'] if c['caller'] == caller]
+                if len(sites) != 2 or not any(
+                        e['kind'] == reason and e['path'] == fn['path'] and 'owner_span' in e
+                        and e['owner_span'] == sites[0].get('owner_span') == sites[1].get('owner_span')
+                        and sites[0]['ir_end'] <= start <= e['start'] < e['end']
+                        <= start + len(expression) <= sites[1]['offset']
+                        for e in kotlin['ir_events']):
+                    raise SystemExit('K2 expression boundary missing or misattributed: ' + name)
+            if name == 'objectReentry':
+                # Only the two JNI calls have syntax sites. The intervening
+                # singleton access must itself supply the reentry boundary.
+                sites = [c for c in kotlin['calls'] if c['caller'] == caller]
+                if len(sites) != 2 or not any(
+                        e['kind'] == reason and 'owner_span' in e
+                        and e['owner_span'] == sites[0].get('owner_span') == sites[1].get('owner_span')
+                        and sites[0]['ir_end'] <= e['start'] < e['end'] <= sites[1]['offset']
+                        and KOTLIN[e['start']:e['end']] == 'ReenterOnAccess'
+                        for e in kotlin['ir_events']):
+                    raise SystemExit('K2 singleton initialization boundary missing or misattributed')
+            if name in ('positionlessConstructor', 'emptySpanConstructor', 'misplacedThrow'):
+                fn = kotlin['functions'][caller]
+                sites = [c for c in kotlin['calls'] if c['caller'] == caller]
+                if len(sites) != 2 or not any(
+                        e['kind'] == reason and e['path'] == fn['path']
+                        and fn['start'] <= e['start'] <= fn['offset']
+                        and e['end'] == fn['end'] for e in kotlin['ir_events']):
+                    raise SystemExit('K2 boundary lost its caller anchor: ' + name)
+        outer = next(fn for fn in kotlin['functions'] if fn['name'] == 'nestedSpanConstructor')
+        marker_index, marker = next((i, fn) for i, fn in enumerate(kotlin['functions'])
+                                    if fn['name'] == 'localMarker')
+        marker_summary = graph['kotlin_flow']['by_kotlin_index'].get(str(marker_index), {})
+        if (marker_summary.get('unmatched_ir_call') or not any(
+                e['kind'] == 'unmatched_ir_call' and e['path'] == outer['path']
+                and marker['start'] <= e['start'] <= marker['offset'] and e['end'] == marker['end']
+                and 'owner_span' in e and outer['start'] <= e['owner_span'][0] <= outer['offset']
+                and e['owner_span'][1] == outer['end'] for e in kotlin['ir_events'])):
+            raise SystemExit('K2 nested boundary lost or misattributed its actual IR owner')
+        candidates = flow['candidates']
+        if len(candidates) != 1 or candidates[0]['destroy_call_offset'] != destroys[0]:
+            raise SystemExit('ABI handle join mismatch: ' + repr(flow['unresolved']))
+        row = candidates[0]
+        paths = row['mir']['paths']
+        if (kotlin['functions'][row['caller']]['name'] != 'directHandle'
+                or paths['normal']['exit'] != 'return'
+                or paths['unwind']['exit'] != 'terminate(abi)'
+                or paths['normal'].get('drop_unwind_target') != paths['unwind']['blocks'][-1]
+                or paths['normal']['drop_line'] == paths['unwind']['drop_line']
+                or paths['unwind']['unwind_from_line'] is None):
+            raise SystemExit('ABI handle exit mismatch: ' + repr(paths))
+        lines = (root / 'model.mir').read_text().splitlines()
+        for route in ('normal', 'unwind'):
+            drop = lines[paths[route]['drop_line'] - 1].strip()
+            if not drop.startswith('drop(' + row['mir']['carrier'] + ') ->'):
+                raise SystemExit('ABI handle drop evidence mismatch: ' + route)
+        if lines[paths['unwind']['exit_line'] - 1].strip() != 'terminate(abi);':
+            raise SystemExit('ABI termination evidence mismatch')
 
 
 if __name__ == '__main__':
