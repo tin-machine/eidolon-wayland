@@ -468,6 +468,31 @@ fn bridge::PREFIXnativeDestroy(_1: EnvUnowned, _2: JClass, _3: i64) -> i32 {
                 self.assertEqual([(r['caller'], r['kotlin']) for r in graph['jni_flow_candidates']],
                                  [(0, 1), (0, 2), (3, 1), (3, 2)])
 
+    def test_suspend_and_try_body_missing_keeps_both_gaps_and_direct_transfers(self):
+        owner = ('@owner', 0, 110)
+        graph = self.handle_graph(with_valid_caller=True, extra_rows=[
+            ('try', 'Use.kt', 49, 91, *owner, -1, 56, ''),
+            ('suspend', 'Use.kt', 51, 55, *owner)])
+        summarize(graph)
+        summary = graph['kotlin_flow']['by_kotlin_index']['0']
+        self.assertEqual(summary['control'], [])
+        self.assertEqual(summary['exits'], [['suspend', 51]])
+        self.assertEqual(summary['unlocated_exception_boundaries'], [49])
+        self.assertTrue(summary['incomplete_control'])
+        flow = graph['jni_handle_flow']
+        self.assertEqual(flow['unresolved'], [
+            dict(caller=0, reason='kotlin_resume_flow_not_collected'),
+            dict(caller=0, reason='kotlin_exception_flow_not_resolved')])
+        self.assertEqual([r['caller'] for r in flow['candidates']], [3])
+        self.assertEqual(set(flow['candidates'][0]['mir']['paths']), {'normal', 'unwind'})
+        self.assertEqual([(r['caller'], r['call_offset'], r['kotlin'], r['rust'],
+                           r['argument_to_rust'], r['return_to_call'])
+                          for r in graph['jni_flow_candidates']],
+                         [(0, 30, 1, 0, [[43, 2]], True),
+                          (0, 70, 2, 1, [[84, 2]], True),
+                          (3, 30, 1, 0, [[43, 2]], True),
+                          (3, 70, 2, 1, [[84, 2]], True)])
+
     def test_suspend_in_try_with_finally_keeps_both_gaps_and_direct_transfers(self):
         owner = ('@owner', 0, 110)
         graph = self.handle_graph(with_valid_caller=True, extra_rows=[
@@ -512,6 +537,29 @@ fn bridge::PREFIXnativeDestroy(_1: EnvUnowned, _2: JClass, _3: i64) -> i32 {
         self.assertEqual([(r['caller'], r['path']) for r in flow['candidates']],
                          [(3, 'Other.kt')])
         self.assertEqual(set(flow['candidates'][0]['mir']['paths']), {'normal', 'unwind'})
+        self.assertEqual([(r['caller'], r['kotlin']) for r in graph['jni_flow_candidates']],
+                         [(0, 1), (0, 2), (3, 1), (3, 2)])
+
+    def test_borrowed_try_without_suspend_keeps_only_exception_gap(self):
+        owner = ('@owner', 0, 110)
+        graph = self.handle_graph(with_valid_caller=True, extra_rows=[
+            ('try', 'Use.kt', 46, 56, *owner, 47, 52, '')])
+        graph['kotlin']['functions'].append(dict(name='inner', path='Use.kt',
+                                                  start=46, offset=49, end=56))
+        summarize(graph)
+        summaries = graph['kotlin_flow']['by_kotlin_index']
+        outer = summaries['0']
+        self.assertEqual(outer['unlocated_exception_boundaries'], [0])
+        self.assertEqual(outer['control'], [])
+        self.assertEqual(outer['exits'], [])
+        inner = summaries.get('4', {})
+        self.assertNotIn('unlocated_exception_boundaries', inner)
+        self.assertEqual(inner.get('control', []), [])
+        flow = graph['jni_handle_flow']
+        self.assertEqual(flow['unresolved'], [
+            dict(caller=0, reason='kotlin_exception_flow_not_resolved')])
+        self.assertEqual([(r['caller'], r['path']) for r in flow['candidates']],
+                         [(3, 'Other.kt')])
         self.assertEqual([(r['caller'], r['kotlin']) for r in graph['jni_flow_candidates']],
                          [(0, 1), (0, 2), (3, 1), (3, 2)])
 
@@ -986,6 +1034,9 @@ fn bridge::PREFIXnativeDestroy(_1: EnvUnowned, _2: JClass, _3: i64) -> i32 {
                 self.assertTrue(summary['incomplete_control'])
                 self.assertEqual(graph['jni_handle_flow']['unresolved'],
                                  [dict(caller=0, reason='incomplete_control')])
+                if kind == 'try' and operands[0] == -1:
+                    self.assertEqual(summary['control'], [])
+                    self.assertEqual(summary['unlocated_exception_boundaries'], [51])
 
     def test_scope_anchored_incomplete_control_blocks_only_its_caller(self):
         for start, end, rejected in ((0, 110, True), (120, 180, False)):
