@@ -4,6 +4,9 @@
 Codex が調査する箇所を選ぶための読み取り専用ツールであり、製品コードの正しさや Host / Android / Quest 受入れの判定器ではない。
 [最初の実コード評価](source-structure-deep-evaluation-20261115.md)に、固定 main の件数、slice、リファクタリング候補と未解決境界を記録する。
 
+Rust・Kotlin・JNI は別の [Native Deep 実験プロファイル](native-deep.md) を参照する。
+以下は従来の Python プロファイルの仕様である。
+
 ## 方針と PR #30 との関係
 
 2026-11-15 の実装開始時点で、[PR #30](https://github.com/tin-machine/eidolon-wayland/pull/30) は未マージだった。
