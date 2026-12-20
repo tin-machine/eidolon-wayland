@@ -90,6 +90,54 @@ class RetirementTests(unittest.TestCase):
         self.assertFalse(result["host_v3_acceptance_passed"])
         self.assertEqual(result["verified_n07_assertions"], [])
 
+    def test_first_stop_with_unsupported_window_error_has_specific_diagnostic(self):
+        native, env = retired_fixture()
+        native["last_snapshot"]["runtime"]["app"]["error"] = "APP_WINDOW_UNSUPPORTED"
+        with patch.object(probe, "_retirement_binding", side_effect=lambda n, e, s, session: (
+                e, probe.n02.ordinal_events(n["trace"]["events"], limit=128),
+                probe.n02.ordinal_events(n["observations"], limit=128),
+                {"session": "2", "capture_id": "a" * 64}, {"synthetic": True})):
+            with self.assertRaisesRegex(probe.B4Invalid, "N07_B4_FIRST_STOP_APP_WINDOW_UNSUPPORTED"):
+                probe.validate_retirement(native, env, {}, "first")
+
+    def test_second_stop_with_unsupported_window_error_keeps_original_rejection(self):
+        native, env = retired_fixture()
+        native["last_snapshot"]["runtime"]["app"]["error"] = "APP_WINDOW_UNSUPPORTED"
+        with patch.object(probe, "_retirement_binding", side_effect=lambda n, e, s, session: (
+                e, probe.n02.ordinal_events(n["trace"]["events"], limit=128),
+                probe.n02.ordinal_events(n["observations"], limit=128),
+                {"session": "2", "capture_id": "a" * 64}, {"synthetic": True})):
+            with self.assertRaisesRegex(probe.B4Invalid, "N07_B4_APP_RETIRED"):
+                probe.validate_retirement(native, env, {}, "second")
+
+    def test_first_stop_with_other_app_error_keeps_original_rejection(self):
+        native, env = retired_fixture()
+        native["last_snapshot"]["runtime"]["app"]["error"] = "OTHER_APP_ERROR"
+        with self.assertRaisesRegex(probe.B4Invalid, "N07_B4_APP_RETIRED"):
+            self.check_first(native, env)
+
+    def test_first_stop_with_missing_app_keeps_original_rejection(self):
+        native, env = retired_fixture()
+        native["last_snapshot"]["runtime"]["app"] = None
+        with self.assertRaisesRegex(probe.B4Invalid, "N07_B4_APP_RETIRED"):
+            self.check_first(native, env)
+
+    def test_first_stop_with_unsupported_error_and_missing_terminal_is_rejected_first(self):
+        native, env = retired_fixture()
+        native["last_snapshot"]["runtime"]["app"]["error"] = "APP_WINDOW_UNSUPPORTED"
+        stopped = next(row["data"]["record"]["event"]["payload"] for row in native["trace"]["events"]
+                       if row["kind"] == "protocol_event" and row["data"]["record"]["event"]["type"] == "stopped")
+        stopped["remote_cleaned"] = False
+        with self.assertRaisesRegex(probe.B4Invalid, "N07_B4_RETIREMENT_TERMINAL"):
+            self.check_first(native, env)
+
+    def check_first(self, native, environment):
+        bound = (environment, probe.n02.ordinal_events(native["trace"]["events"], limit=128),
+                 probe.n02.ordinal_events(native["observations"], limit=128),
+                 {"session": "2", "capture_id": "a" * 64}, {"synthetic": True})
+        with patch.object(probe, "_retirement_binding", return_value=bound):
+            return probe.validate_retirement(native, environment, {}, "first")
+
     def test_actual_cleanup_residue_missing_sdk_terminal_and_finalizer_rejected(self):
         mutations = (
             lambda n, e: e["final"].update(app_process_count=1),

@@ -761,7 +761,17 @@ def validate_retirement(native, environment, source, session):
         need(reason == "stop", "N07_B4_RETIREMENT_TERMINAL")
         n04.validate_control_sequence(native["trace"]["events"])
         app_error = None
-    _cleanup(native, env, events, observed, app_error)
+    try:
+        _cleanup(native, env, events, observed, app_error)
+    except B4Invalid as error:
+        snapshot = native.get("last_snapshot")
+        runtime = snapshot.get("runtime") if type(snapshot) is dict else None
+        app = runtime.get("app") if type(runtime) is dict else None
+        if (str(error) == "N07_B4_APP_RETIRED" and session == "first"
+                and reason == "stop" and type(app) is dict
+                and app.get("error") == "APP_WINDOW_UNSUPPORTED"):
+            raise B4Invalid("N07_B4_FIRST_STOP_APP_WINDOW_UNSUPPORTED") from error
+        raise
     return {"status": "product_retirement_verified", "session": session,
             "runtime": native["runtime"], "owner_id": native["owner_id"],
             "capture": capture, "context": context, "native_error": native["error"],
