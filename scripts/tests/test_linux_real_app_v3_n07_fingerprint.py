@@ -274,6 +274,80 @@ class FingerprintTests(unittest.TestCase):
             with self.assertRaises(fp.FingerprintError):
                 fp.prepare_fixture(disposable=True)
 
+    def test_docker_apt_run_separates_update_download_and_cached_install(self):
+        dockerfile = (fp.ROOT / "scripts/fixtures/linux-desktop-v3-acceptance/Dockerfile.n01").read_text()
+        command = re.search(r"(?ms)^RUN (.*?)(?=\n\n)", dockerfile).group(1)
+        # Run the actual shell, with only the clock, APT and cleanup replaced.
+        # The isolated PATH cannot fall back to host apt-get or rm.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "bash").symlink_to("/bin/bash")
+            for name, script in {
+                "timeout": 'echo "limit $1 $2 $3"\nshift 3\nexec "$@"',
+                "sleep": "exit 0",
+                "rm": "echo cleanup",
+                "apt-get": r"""
+case " $* " in
+    *" update "*) phase=update ;;
+    *" --download-only install "*) phase=download ;;
+    *" --no-download install "*) phase=install ;;
+    *) exit 93 ;;
+esac
+echo "$phase"
+if [[ $phase != update ]]; then
+    [[ " $* " == *" python3-venv "* && " $* " == *" fontconfig "* ]] || exit 94
+fi
+if [[ $phase == "$FAIL" ]]; then
+    if [[ $ONCE == 0 || ! -e "$MARK" ]]; then
+        : > "$MARK"
+        exit "$CODE"
+    fi
+fi
+""",
+            }.items():
+                stub = folder / name
+                stub.write_text("#!/bin/bash\n" + script + "\n")
+                stub.chmod(0o755)
+
+            def check(phase, once, code, expected, trace):
+                mark = folder / "failed"
+                mark.unlink(missing_ok=True)
+                result = subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", command],
+                    env=dict(PATH=tmp, I6_N07_REVIEW_DEPS="1", FAIL=phase, ONCE=str(once),
+                             MARK=str(mark), CODE=str(code)), text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                # The outer timer wraps both attempts. A fresh inner timer must
+                # precede each APT command, including the last cached install.
+                limits = {"update": 90, "download": 240, "install": 180}
+                actions = {"update": "index update", "download": "archive download"}
+                calls = ["limit --signal=TERM --kill-after=5s 900s"]
+                logs = []
+                attempt = failures = 0
+                for action in trace.split():
+                    if action in limits:
+                        calls.append(f"limit -k 5s {limits[action]}s")
+                    calls.append(action)
+                    if action == "update":
+                        attempt += 1
+                    if action in actions:
+                        logs.append(f"APT {actions[action]} (attempt {attempt}/2)")
+                        if action == phase and (not once or not failures):
+                            logs.append(f"APT {action} failed (exit {code})")
+                            failures += 1
+                    elif action == "install":
+                        logs.append("APT cached install")
+                self.assertEqual(result.stdout.splitlines(), calls)
+                self.assertEqual(result.stderr.splitlines(), logs)
+
+            normal = "update download install cleanup"
+            check("", 0, 0, 0, normal)
+            check("update", 1, 124, 0, "update " + normal)
+            check("download", 1, 100, 0, "update download " + normal)
+            check("update", 0, 124, 124, "update update")
+            check("download", 0, 100, 100, "update download update download")
+            check("download", 0, 124, 124, "update download update download")
+            check("install", 1, 100, 100, "update download install")
+
     def test_docker_review_font_packages_are_opt_in_and_unknown_modes_reject(self):
         dockerfile = (fp.ROOT / "scripts/fixtures/linux-desktop-v3-acceptance/Dockerfile.n01").read_text()
         default = re.search(r"(?m)^ARG I6_N07_REVIEW_DEPS=(\S+)$", dockerfile).group(1)
