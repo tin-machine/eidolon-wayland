@@ -427,6 +427,8 @@ def declaration(node, path, positions, package):
             if external:
                 item['jni_name'] = 'Java_' + escape(owner) + '_' + escape(item['name'].strip('`'))
             else:
+                if any(c.text == b'internal' for c in modifiers.named_children):
+                    item['callback_shape_unknown'] = 'unsupported_callback_internal_jvm_name'
                 # Only a plain function prefix excludes a hidden extension receiver.
                 previous = name.prev_sibling
                 while previous and previous.type in ('line_comment', 'block_comment', 'multiline_comment'):

@@ -38,6 +38,28 @@ def _is_constructor(header, owner):
     return declaration == owner.replace('/', '.')
 
 
+def _type_parameters(text):
+    """Read only a leading generic declaration, not applied type arguments."""
+    if not text.startswith('<'):
+        return set()
+    depth, names, token = 0, set(), []
+    for char in text[1:]:
+        if not depth and char in ',>':
+            part = ''.join(token).strip().split()
+            if part:
+                names.add(part[0])
+            if char == '>':
+                return names
+            token.clear()
+        elif char == '<':
+            depth += 1
+        elif char == '>':
+            depth -= 1
+        elif not depth:
+            token.append(char)
+    return set()
+
+
 def extract(data):
     owner = header = current = None
     methods = []
@@ -48,6 +70,7 @@ def extract(data):
             if not match or owner:
                 raise ValueError('expected one JVM class')
             owner = match[1].replace('.', '/')
+            class_types = _type_parameters(line[match.end():])
         elif re.match(r'^  \S', line):
             header = line.strip()
             current = None
@@ -74,21 +97,59 @@ def extract(data):
                 name = '<clinit>'
             elif _is_constructor(header, owner):
                 name = '<init>'
-            # Reserve at least one token for the return type. A JVM class
-            # name can itself be a Java modifier keyword.
             modifiers = set()
-            for token in prefix[:-2]:
-                if token not in ('public', 'protected', 'private', 'static', 'final',
-                                 'synchronized', 'native', 'abstract', 'strictfp', 'default'):
-                    break
-                modifiers.add(token)
+            ambiguous = False
             if name not in ('<init>', '<clinit>'):
-                name = ''.join(plain).lstrip().split(' ', len(modifiers)+1)[-1]
-                if not name:
+                remaining = ''.join(plain).lstrip()
+                # Match the return type before treating another token as a modifier.
+                # JVM class names can themselves be modifier keywords.
+                result = descriptor.rpartition(')')[2]
+                element = result.lstrip('[')
+                suffix = '[]' * (len(result) - len(element))
+                if element.startswith('L') and element.endswith(';'):
+                    expected = element[1:-1].replace('/', '.') + suffix
+                else:
+                    primitives = {'V': 'void', 'I': 'int', 'Z': 'boolean', 'B': 'byte',
+                                  'S': 'short', 'C': 'char', 'J': 'long', 'D': 'double', 'F': 'float'}
+                    if element not in primitives:
+                        raise ValueError('unsupported method descriptor')
+                    expected = primitives[element] + suffix
+                keywords = {'public', 'protected', 'private', 'static', 'final',
+                            'synchronized', 'native', 'abstract', 'strictfp', 'default'}
+                # A generic method declaration fixes the end of its modifiers.
+                before, _, _ = declaration.partition('<')
+                method_types = set()
+                if before.endswith(' ') or not before:
+                    method_types = _type_parameters(declaration[len(before):])
+                types = class_types | method_types
+                choices = []
+                consumed = set()
+                while remaining:
+                    token, _, tail = remaining.partition(' ')
+                    # javap can mix binary and source notation for nested types.
+                    matches = (len(token) == len(expected) and all(
+                        a == b or (a == '.' and b == '$') for a, b in zip(token, expected)))
+                    variable = (element.startswith('L') and token.endswith(suffix)
+                                and token.removesuffix(suffix) in types)
+                    if tail and (matches or variable) and (
+                            not method_types or len(consumed) == len(before.split())):
+                        choices.append((consumed.copy(), tail))
+                    if token not in keywords or token in consumed:
+                        break
+                    consumed.add(token)
+                    remaining = tail
+                if not choices:
                     raise ValueError('unsupported method header')
+                modifiers, name = choices[0]
+                ambiguous = len(choices) > 1
             current = dict(name=name, descriptor=descriptor, calls=[], listing_line=number,
                            static=header == 'static {};' or 'static' in modifiers)
             methods.append(current)
+            if ambiguous:
+                current.update(name=None, ambiguous_header=header)
+                if any('native' in flags for flags, _ in choices):
+                    current['jni_candidates'] = []
+                continue
             if 'native' in modifiers:
                 short = 'Java_' + escape(owner) + '_' + escape(name)
                 args = descriptor[1:descriptor.index(')')]

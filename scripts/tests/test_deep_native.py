@@ -697,6 +697,129 @@ fn rejected(env: Env) {
                     if i != link['kotlin']:
                         self.assertFalse(slice_at(f'kotlin:{i}', 'in')['edges'])
 
+    def test_spaced_jvm_name_after_modifier_spelled_return_type(self):
+        spec = importlib.util.spec_from_file_location('deep_jvm', SCRIPTS / 'deep_jvm.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        listing = b'''class demo.Bridge {
+  public static final native on receive(int);
+    descriptor: (I)Lnative;
+}
+'''
+        method, = module.extract(listing)['methods']
+        self.assertEqual(method['name'], 'on receive')
+        self.assertNotIn('jni_candidates', method)
+        repeated = listing.replace(b'on receive', b'on native receive')
+        self.assertEqual(module.extract(repeated)['methods'][0]['name'], 'on native receive')
+        adjacent = listing.replace(b'native on receive', b'native native native receive')
+        for ambiguous in (adjacent, listing.replace(b'native on', b'native native')):
+            method, = module.extract(ambiguous)['methods']
+            self.assertIsNone(method['name'])
+            self.assertEqual(method['jni_candidates'], [])
+            self.assertIn('native native', method['ambiguous_header'])
+        generic = '''class demo.Bridge {
+  public static <型> 型 receive(型);
+    descriptor: (Ljava/lang/Object;)Ljava/lang/Object;
+}
+'''
+        for parameter in ('型', '$T', 'native'):
+            data = generic.replace('型', parameter).encode()
+            self.assertEqual(module.extract(data)['methods'][0]['name'], 'receive')
+        with self.assertRaises(ValueError):
+            module.extract(listing.replace(b'native on ', b'').replace(b'Lnative;', b'I'))
+
+        nested = b'''class demo.Bridge {
+  public static demo.Outer<java.lang.String>.Inner<java.lang.Integer> ordinary();
+    descriptor: ()Ldemo/Outer$Inner;
+}
+'''
+        method, = module.extract(nested)['methods']
+        self.assertEqual(method['name'], 'ordinary')
+
+        mixed = nested.replace(b'Outer', b'Outer$Mid')
+        self.assertEqual(module.extract(mixed)['methods'][0]['name'], 'ordinary')
+        for owner in (b'java.util.Map$Entry', b'java.util.Map.Entry'):
+            data = nested.replace(b'demo.Outer<java.lang.String>.Inner<java.lang.Integer>', owner)
+            data = data.replace(b'demo/Outer$Inner', b'java/util/Map$Entry')
+            self.assertEqual(module.extract(data)['methods'][0]['name'], 'ordinary')
+        generic_class = nested.replace(b'Bridge', b'Bridge<T>').replace(
+            b'static demo.Outer<java.lang.String>.Inner<java.lang.Integer>', b'T')
+        generic_class = generic_class.replace(b'demo/Outer$Inner', b'java/lang/Object')
+        self.assertEqual(module.extract(generic_class)['methods'][0]['name'], 'ordinary')
+        flagged = listing.replace(b'final native on', b'final native final').replace(
+            b'Lnative;', b'Lfinal;')
+        self.assertIsNone(module.extract(flagged)['methods'][0]['name'])
+        actual = listing.replace(b'final native on', b'native <native> java.lang.String').replace(
+            b'Lnative;', b'Ljava/lang/String;')
+        method, = module.extract(actual)['methods']
+        self.assertEqual(method['name'], 'receive')
+        self.assertTrue(method['jni_candidates'])
+
+        bogus = b'''class demo.Bridge {
+  public static Bogus receive(int);
+    descriptor: (I)Ljava/lang/String;
+}
+'''
+        with self.assertRaises(ValueError):
+            module.extract(bogus)
+        with self.assertRaises(ValueError):
+            module.extract(bogus.replace(b'Bogus', b'Bogus<Bogus>'))
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_callback_internal_and_spaced_jvm_names_with_and_without_listing(self):
+        (self.repo / 'Bridge.kt').write_text('''package demo
+object Bridge {
+ @JvmStatic internal fun receive(n: Int): Int = n
+ @JvmStatic @JvmName("receive") fun other(n: Int): Int = n
+ @JvmStatic fun `on receive`(n: Int): Int = n
+ @JvmStatic fun publicReceive(n: Int): Int = n
+}
+''')
+        (self.repo / 'a.rs').write_text('''fn send(env: Env) {
+    env.call_static_method("demo/Bridge", "receive", "(I)I", &[JValue::Int(7)]);
+    env.call_static_method("demo/Bridge", "on receive", "(I)I", &[JValue::Int(7)]);
+    env.call_static_method("demo/Bridge", "publicReceive", "(I)I", &[JValue::Int(7)]);
+}
+''')
+        rev = self.commit()
+        listing = self.repo / '.git' / 'internal-callback.javap'
+        listing.write_text('''class demo.Bridge {
+  public static final int receive$main(int);
+    descriptor: (I)I
+  public static final int receive(int);
+    descriptor: (I)I
+  public static final int on receive(int);
+    descriptor: (I)I
+  public static final int publicReceive(int);
+    descriptor: (I)I
+}
+''')
+        spaced = listing.with_name('spaced.javap')
+        spaced.write_text(listing.read_text().replace('int publicReceive(', 'int on publicReceive('))
+        for opts in [(), ('--javap', listing), ('--javap', spaced)]:
+            with self.subTest(opts=opts):
+                graph = json.loads(self.cli(*opts))
+                rust, kotlin = graph['rust']['functions'], graph['kotlin']['functions']
+
+                targets = {fn['name'].strip('`'): f'kotlin:{i}' for i, fn in enumerate(kotlin)}
+                source = next(f'rust:{i}' for i, fn in enumerate(rust) if fn['name'] == 'send')
+                expected = {targets['on receive'], targets['publicReceive']}
+                if spaced in opts:
+                    expected.remove(targets['publicReceive'])
+                self.assertEqual(len(graph['jni_candidates']), len(expected))
+                self.assertEqual(graph['rust']['boundaries'][0]['reason'],
+                                 'unsupported_callback_internal_jvm_name')
+
+                def edges(symbol, direction):
+                    result = json.loads(self.cli(*opts, '--revision', rev, '--symbol', symbol,
+                                                 '--direction', direction))
+                    return {(e['source'], e['target']) for e in result['edges']}
+
+                self.assertEqual(edges(source, 'out'), {(source, t) for t in expected})
+                for target in targets.values():
+                    self.assertEqual(edges(target, 'in'),
+                                     {(source, target)} if target in expected else set())
+
     @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
     def test_callback_jvm_shape_guards_and_extension_overload(self):
         (self.repo / 'Bridge.kt').write_text('''package demo
