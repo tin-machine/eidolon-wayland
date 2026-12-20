@@ -141,7 +141,7 @@ def refine(graph, listings):
             raise ValueError('duplicate JVM class; use one variant at a time')
         evidence[owner] = parsed
         for method in parsed['methods']:
-            if 'jni_candidates' in method:
+            if method.get('jni_candidates'):
                 methods[method['jni_candidates'][0]].append((owner, method))
     exports = defaultdict(list)
     rust = graph['rust']['functions']
