@@ -17,6 +17,21 @@ class WindowControlLayoutTest {
             for((a,b) in positions.zipWithNext()) assertEquals(spec.gap,abs(a.x-b.x)-(a.diameter+b.diameter)/2,.000001)
         }
     }
+    @Test fun actionValidationAcceptsNormalAndPinnedLayoutsAndRejectsLegacyOrMalformedLists() {
+        val layout = WindowControlLayout()
+        assertTrue(layout.matchesActions(listOf("resize", "menu", "move", "close")))
+        assertTrue(layout.matchesActions(listOf("pin", "resize", "menu", "move", "close"), anchorControl = true))
+        assertFalse(layout.matchesActions(listOf("resize", "menu", "move")))
+        assertFalse(layout.matchesActions(listOf("resize", "menu", "move", "close", "pin")))
+        assertFalse(layout.matchesActions(listOf("resize", "menu", "move", "close", "unknown"), anchorControl = true))
+        assertFalse(layout.matchesActions(listOf("resize", "menu", "move", "close", "pin"), anchorControl = true))
+        assertFalse(layout.matchesActions(listOf("pin", "resize", "menu", "move", "close")))
+        assertFalse(layout.matchesActions(listOf("resize", "menu", "move", "unknown")))
+        assertFalse(layout.matchesActions(listOf("resize", "menu", "menu", "move")))
+        assertFalse(layout.matchesActions(listOf("pin", "resize", "menu", "menu", "close"), anchorControl = true))
+        assertFalse(layout.matchesActions(listOf("pin", "resize", "menu", "move", "move"), anchorControl = true))
+    }
+
     @Test fun pinAddsOneButtonWithoutMovingExistingButtons() {
         val layout = WindowControlLayout()
         val withPin = layout.positions(1.2, .9, anchorControl = true)

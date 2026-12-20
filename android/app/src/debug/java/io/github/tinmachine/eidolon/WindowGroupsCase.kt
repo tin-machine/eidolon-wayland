@@ -12,6 +12,22 @@ import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+// Wait for the show command's internal list and an independent list before completing.
+internal class CliVisibilityReadGate(private val id: String, private val generation: String) {
+    private var visibleLists = 0
+
+    fun observe(windows: JSONArray): Boolean {
+        val visible = (0 until windows.length()).any { index ->
+            val row = windows.getJSONObject(index)
+            row.optString("id") == id &&
+                row.optString("generation") == generation &&
+                row.optBoolean("visible")
+        }
+        if (visible) visibleLists++
+        return visibleLists >= 2
+    }
+}
+
 /** First group gate: two owned foot windows. Native actions are not normal menu/physical acceptance. */
 object WindowGroupsCase {
     private val ids=AtomicLong(9_600_000)
@@ -29,15 +45,12 @@ object WindowGroupsCase {
         check.advance("expand")
     }
     internal fun cliVisibilityObserved(windows: JSONArray) {
-        val check = active?.takeIf { it.cli && it.stage in setOf("expand","await_cli_visibility") } ?: return
-        val target=check.result.getJSONObject("cli_show_target")
-        if ((0 until windows.length()).any {
-                val row=windows.getJSONObject(it)
-                row.optString("id")==target.getString("id") && row.optString("generation")==target.getString("generation") &&
-                    row.optBoolean("visible")
-            }) {
-            check.result.put("cli_visibility_observed",true)
-            if (check.stage=="await_cli_visibility") check.stopFixture()
+        val check = active?.takeIf { it.cli && it.stage in setOf("expand", "await_cli_visibility") } ?: return
+        val gate = check.cliVisibilityGate ?: return
+        val observed = gate.observe(windows)
+        if (observed) {
+            check.result.put("cli_visibility_observed", true)
+            if (check.stage == "await_cli_visibility") check.stopFixture()
         }
     }
     private class Check(val nonce:String,val adapter:SpatialPanelAdapter,val scene:()->Scene,val cli:Boolean,val complete:(JSONObject)->Unit):Runnable {
@@ -54,6 +67,7 @@ object WindowGroupsCase {
         val motion=JSONArray();var priorMotion:Vector3?=null
         var hiddenStart=0L;var backClock=0L;var backFrames=0L;var frontClock=0L
         var done=false
+        var cliVisibilityGate: CliVisibilityReadGate? = null
         fun cliTarget(): InputWindowKey? =
             if (cli && stage=="await_cli_show") WindowGroupWire.key(handle, firstKey) else null
         fun stopFixture() {
@@ -118,7 +132,12 @@ object WindowGroupsCase {
                     .put("pose",placement?.optJSONObject("applied_pose")?.let {same(it.getJSONObject("target"),key) && PanelPoseCodec.near(it.getJSONObject("pose"),placement.getJSONObject("pose"))}==true)
                     .put("physical",window?.getJSONObject("sizing")?.let {it.optJSONObject("applied_physical_size_m")?.toString()==it.getJSONObject("physical_size_m").toString()}==true)
                     .put("controls",c!=null && c.optBoolean("enabled") && c.optLong("failures")==0L &&
-                        rows(c.getJSONArray("buttons")).let {it.size==3 && it.all {button->button.optBoolean("ready") && same(button.getJSONObject("target"),key)}})
+                        rows(c.getJSONArray("buttons")).let {buttons->
+                            val actions=buttons.map {it.optString("action")}
+                            (WindowControlLayout().matchesActions(actions) ||
+                                WindowControlLayout().matchesActions(actions, anchorControl=true)) &&
+                                buttons.all {button->button.optBoolean("ready") && same(button.getJSONObject("target"),key)}
+                        })
                     .put("mode",b.optJSONObject("mode_badge")?.optBoolean("object_ready")==true)
                     .put("input_target",NativeSessionHost.inputTarget(key.toString())!=null)
             }
@@ -263,8 +282,10 @@ object WindowGroupsCase {
                             result.put("front_switched",true).put("held_key_released",true);record("next_front",s)
                             if (cli) {
                                 val key=WindowGroupWire.key(handle, firstKey)
+                                val id = listOf(key.runtime,key.session,key.window,key.scene).joinToString(":")
+                                cliVisibilityGate = CliVisibilityReadGate(id, key.generation)
                                 result.put("cli_show_target", JSONObject()
-                                    .put("id",listOf(key.runtime,key.session,key.window,key.scene).joinToString(":"))
+                                    .put("id",id)
                                     .put("generation",key.generation))
                                 advance("await_cli_show",30000)
                             } else {
