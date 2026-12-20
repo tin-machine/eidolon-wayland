@@ -12,6 +12,24 @@ import sys
 EXITS = ('return;', 'resume;', 'unreachable;', 'terminate(abi);')
 
 
+def _without_type_args(text):
+    """Skip the balanced type arguments in a generic call, retaining operands."""
+    start = text.find('::<')
+    if start < 0:
+        return text
+    depth = 0
+    result = list(text[:start])
+    for i in range(start, len(text)):
+        char = text[i]
+        if char == '<' and (depth or text[i-2:i] == '::'):
+            depth += 1
+        elif depth and char == '>' and text[i-1] != '-':
+            depth -= 1
+        elif not depth:
+            result.append(char)
+    return ''.join(result)
+
+
 def extract(data):
     functions = []
     unknown = []
@@ -99,6 +117,7 @@ def extract(data):
                 raise ValueError('multiple MIR terminators')
             block['exit'] = text[:-1]
         operands = assignment[2] if assignment else text
+        operands = _without_type_args(operands)
         if assignment:
             # A named function may have the same spelling as a temporary.
             operands = re.sub(r'^_\d+\(', '(', operands)

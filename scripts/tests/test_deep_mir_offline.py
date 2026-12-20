@@ -116,3 +116,19 @@ class MirOfflineTest(unittest.TestCase):
         self.assertEqual(block['events'], [['call', 7, '_3']])
         self.assertEqual(block['local_def_use'], [])
         self.assertNotIn('drop_candidate_line', block)
+
+    def test_generic_call_only_uses_value_operands(self):
+        data = b"""fn f(_1: String) -> () {
+    bb0: {
+        _2 = const 1_i32;
+        _0 = consume::<_2>(move _1) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        return;
+    }
+}
+"""
+        for ty in (b'_2', b'Option<_2>'):
+            block = extract(data.replace(b'<_2>', b'<' + ty + b'>'))['functions'][0]['blocks'][0]
+            self.assertEqual(block['live_in_candidates'], [['_1', 4]])
+            self.assertEqual(block['local_def_use'], [])
