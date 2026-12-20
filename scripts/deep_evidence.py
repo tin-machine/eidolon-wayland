@@ -37,7 +37,7 @@ def _local_lsif_path(uri):
 
 
 def _lsif_type_definitions(source, docs, queries, results, anchors, token_documents,
-                           conflicting_documents, read_source):
+                           conflicting_documents, read_source, conflicts):
     """Return token-level type-definition locations, never inferred type strings."""
     if not queries:
         return {}
@@ -67,12 +67,14 @@ def _lsif_type_definitions(source, docs, queries, results, anchors, token_docume
                 items[group].update((row.get('document'), i) for i in row['inVs'])
 
     def target(ids):
-        if len(ids) != 1:
+        if len(ids) != 1 or not ids.isdisjoint(conflicts):
             return 'lsif_type_ambiguous_range'
         node = next(iter(ids))
         seen = set()
         groups = set()
         while True:
+            if node in conflicts:
+                return 'lsif_type_invalid_next'
             if node in seen or len(seen) == 16:
                 return 'lsif_type_invalid_next'
             seen.add(node)
@@ -90,6 +92,8 @@ def _lsif_type_definitions(source, docs, queries, results, anchors, token_docume
         group = next(iter(groups))
         if group not in results or group in invalid_items:
             return 'lsif_type_invalid_result'
+        if group in conflicts:
+            return 'lsif_type_conflicting_results'
         targets = items.get(group, ())
         if not targets:
             return 'lsif_type_target_missing'
@@ -139,7 +143,9 @@ def _lsif_type_definitions(source, docs, queries, results, anchors, token_docume
                     locations[identifier] = None
                     continue
                 locations[identifier] = None
-                start, end = (row.get(field) or {} for field in ('start', 'end'))
+                start, end = row.get('start'), row.get('end')
+                if not isinstance(start, dict) or not isinstance(end, dict):
+                    continue
                 a = (start.get('line'), start.get('character'))
                 b = (end.get('line'), end.get('character'))
                 if (document in docs and all(type(n) is int and n >= 0 for n in (*a, *b))
@@ -154,7 +160,9 @@ def _lsif_type_definitions(source, docs, queries, results, anchors, token_docume
             anchor = anchored[key]
             anchor_document = token_documents[key, anchor]
             owner = owners.get(anchor)
-            if document in conflicting_documents or anchor_document in conflicting_documents:
+            if identifier in conflicts:
+                sites[key] = 'lsif_type_unmapped_target'
+            elif document in conflicting_documents or anchor_document in conflicting_documents:
                 sites[key] = 'lsif_type_document_conflict'
             elif ((owner and owner != {anchor_document})
                   or (identifier in owners and owners[identifier] != {document})):
@@ -172,6 +180,52 @@ def _lsif_type_definitions(source, docs, queries, results, anchors, token_docume
     return sites
 
 
+def _lsif_conflicts(source):
+    # Check before joining items: a later vertex may invalidate a prior ID.
+    # Track only the vertices used by the token and reference joins.
+    seen, repeated = set(), set()
+    for raw in source:
+        row = json.loads(raw)
+        label = row['label']
+        if 'id' in row and (label in ('range', 'resultSet') or label.endswith('Result')):
+            identifier = row['id']
+            if identifier in seen:
+                repeated.add(identifier)
+            seen.add(identifier)
+    if hasattr(source, 'seek'):
+        source.seek(0)
+    if not repeated:
+        return set(), set(), set()
+    # Keep locations for repeated IDs only, not a copy of the entire LSIF dump.
+    del seen
+    vertices, conflicts = {}, set()
+    locations, local_conflicts = {}, set()
+    document = None
+    for raw in source:
+        row = json.loads(raw)
+        label = row['label']
+        if label == 'document':
+            document = row['id']
+        if row.get('id') not in repeated:
+            continue
+        if label == 'range':
+            vertex = (label, document, row.get('start'), row.get('end'))
+            local = (row['id'], document)
+            # Reference edges use a document and start, independently of
+            # whether the full token range is valid for a type query.
+            if locations.setdefault(local, vertex[2]) != vertex[2]:
+                local_conflicts.add(local)
+        elif label == 'resultSet' or label.endswith('Result'):
+            vertex = (label,)
+        else:
+            continue
+        if vertices.setdefault(row['id'], vertex) != vertex:
+            conflicts.add(row['id'])
+    if hasattr(source, 'seek'):
+        source.seek(0)
+    return conflicts, local_conflicts, locations.keys()
+
+
 def rust_references(data, source, read_source=None):
     """Join rust-analyzer LSIF 0.5 item edges on referenceResult, not spelling."""
     declarations = defaultdict(set)
@@ -185,6 +239,13 @@ def rust_references(data, source, read_source=None):
     document_uris = {}
     conflicting_documents = set()
     positions = {}
+    ambiguous_positions = defaultdict(set)
+    ambiguous_references = defaultdict(set)
+    if not hasattr(source, 'seek') and iter(source) is source:
+        source = list(source)
+    conflicts, local_conflicts, repeated_ranges = _lsif_conflicts(source)
+    qualified_positions = {}
+    mismatched = set()
     definitions = defaultdict(set)
     incomplete = set()
     inconsistent_references = set()
@@ -222,9 +283,20 @@ def rust_references(data, source, read_source=None):
             if current in paths:
                 docs[current_doc] = current
         elif label == 'range' and current in paths:
-            key = (current, record['start']['line'] + 1, record['start']['character'])
+            start = record.get('start')
+            if not isinstance(start, dict) or any(
+                    type(start.get(k)) is not int or start[k] < 0 for k in ('line', 'character')):
+                continue
+            key = (current, start['line'] + 1, start['character'])
             if key in declarations or key in calls:
-                positions[record['id']] = (current_doc, key)
+                # A reference item supplies a document, while next edges do not.
+                local = (record['id'], current_doc)
+                if local in local_conflicts:
+                    ambiguous_positions[key].add(local)
+                elif record['id'] in conflicts:
+                    qualified_positions[local] = key
+                else:
+                    positions[record['id']] = (current_doc, key)
             sites = calls.get(key, ())
             if len(sites) == 1 and sites[0].get('spelling'):
                 width = len(sites[0]['spelling'].encode('utf-16-le')) // 2
@@ -242,8 +314,15 @@ def rust_references(data, source, read_source=None):
         elif label == 'item' and record.get('property') in ('definitions', 'references'):
             kind, group = record['property'], record['outV']
             for identifier in record['inVs']:
+                if kind == 'references' and identifier in conflicts:
+                    local = (identifier, record.get('document'))
+                    ambiguous_references[local].add(group)
+                    if local not in repeated_ranges:
+                        mismatched.add(identifier)
                 position = positions.get(identifier)
-                key = position[1] if position and position[0] == record.get('document') else None
+                key = qualified_positions.get((identifier, record.get('document')))
+                if position and position[0] == record.get('document'):
+                    key = position[1]
                 if kind == 'definitions':
                     if key in declarations:
                         definitions[group].update(declarations[key])
@@ -259,10 +338,12 @@ def rust_references(data, source, read_source=None):
                     inconsistent_references.add(position[1])
     if not root:
         raise ValueError('empty LSIF')
+    inconsistent_references.update(key for (identifier, _), key in qualified_positions.items()
+                                   if identifier in mismatched and key in calls)
     covered = set(docs.values())
-    ranges = {key for _, key in positions.values()}
+    ranges = {key for _, key in positions.values()} | set(qualified_positions.values())
     types = _lsif_type_definitions(source, docs, type_queries, type_results, token_ranges,
-                                  token_documents, conflicting_documents, read_source)
+                                  token_documents, conflicting_documents, read_source, conflicts)
     # Legacy reference items need not have a result vertex. However, a
     # type-query destination cannot use that fallback without an explicit
     # referenceResult, and a typeDefinitionResult is never a reference.
@@ -283,6 +364,9 @@ def rust_references(data, source, read_source=None):
             reason = 'lsif_ambiguous_syntax_site'
         elif key[0] not in covered:
             reason = 'lsif_file_missing'
+        elif key in ambiguous_positions and (not groups or any(
+                ambiguous_references[vertex] - groups for vertex in ambiguous_positions[key])):
+            reason = 'lsif_ambiguous_range'
         elif key not in ranges:
             reason = 'lsif_range_missing'
         elif key in inconsistent_references:

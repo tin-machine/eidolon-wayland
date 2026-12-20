@@ -1772,6 +1772,124 @@ fn bind(env: Env) {
                                   'lsif_type_document_conflict')
 
     @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_lsif_type_definition_id_conflict_result_conflict_and_missing_start(self):
+        source = ('trait Select { fn select(&self) -> i32; }\nstruct Widget;\nstruct Other;\n'
+                  'impl Select for Widget { fn select(&self) -> i32 { 1 } }\n'
+                  'fn use_select() {\n    Widget.select();\n    Widget.select();\n}\n')
+        (self.repo / 'a.rs').write_text(source)
+        rev = self.commit()
+
+        def observe(case):
+            rows = [dict(label='metaData', projectRoot='file:///x', version='0.5.0',
+                         positionEncoding='utf-16', toolInfo=dict(name='rust-analyzer')),
+                    dict(label='document', id=100, uri='file:///x/a.rs')]
+            duplicate = case in ('duplicate', 'separate', 'competing', 'unrelated')
+            for line in (2, 4, 6, 7):
+                token = 'Widget' if line == 2 else 'select'
+                column = source.splitlines()[line - 1].index(token)
+                identifier = 6 if duplicate and line == 7 else line
+                row = dict(label='range', id=identifier,
+                           start=dict(line=line - 1, character=column),
+                           end=dict(line=line - 1, character=column + len(token)))
+                if line == 2 and case == 'missing':
+                    del row['start']
+                if line == 2 and case in ('start', 'end'):
+                    row[case] = 1
+                rows.append(row)
+            rows.extend([dict(label='referenceResult', id=50),
+                         dict(label='item', outV=50, inVs=[4], document=100, property='definitions'),
+                         dict(label='item', outV=50, inVs=[6], document=100, property='references'),
+                         dict(label='resultSet', id=60), dict(label='next', outV=6, inV=60),
+                         dict(label='typeDefinitionResult', id=70),
+                         dict(label='item', outV=70, inVs=[2], document=100),
+                         dict(label='textDocument/typeDefinition', outV=60, inV=70)])
+            if not duplicate:
+                rows.append(dict(label='textDocument/typeDefinition', outV=7, inV=70))
+            if case.endswith('Result'):
+                rows.append(dict(label=case, id=70))
+            if case == 'no_id':
+                rows.append(dict(label='definitionResult'))
+            if case == 'partial_declaration':
+                for entry in rows:
+                    if entry.get('outV') == 70:
+                        entry['inVs'] = [4]
+                rows.append(dict(label='range', id=4, start=rows[3]['start']))
+            if case == 'mismatched':
+                rows.extend([dict(label='document', id=101, uri='file:///x/b.rs'),
+                             dict(label='range', id=6, start=dict(line=0, character=0),
+                                  end=dict(line=0, character=6)),
+                             dict(label='referenceResult', id=51),
+                             dict(label='item', outV=51, inVs=[6], document=102, property='references')])
+            if case == 'other_file':
+                for entry in rows:
+                    if entry.get('outV') == 70:
+                        entry.update(document=101, inVs=[4])
+                rows.extend([dict(label='document', id=101, uri='file:///x/b.rs'),
+                             dict(label='range', id=4, start=dict(line=0, character=7),
+                                  end=dict(line=0, character=8))])
+            if case == 'no_query':
+                rows = [r for r in rows if r['label'] != 'textDocument/typeDefinition']
+                rows.append(dict(label='definitionResult', id=50))
+            if case == 'repeat':
+                rows.extend([r for r in rows if r.get('id') in (6, 50)])
+            if case in ('separate', 'competing', 'unrelated'):
+                rows.insert(2, dict(label='range', id=80, start=dict(line=5, character=11),
+                                 end=dict(line=5, character=19)))
+                for row in rows:
+                    if row.get('property') == 'references':
+                        row['inVs'] = [80]
+            if case in ('competing', 'unrelated'):
+                document = 100 if case == 'competing' else 101
+                rows += [dict(label='document', id=101, uri='file:///x/b.rs'),
+                         dict(label='referenceResult', id=51),
+                         dict(label='item', outV=51, inVs=[6], document=document, property='references')]
+            if case in ('middle', 'declaration', 'late_declaration'):
+                identifier = 60 if case == 'middle' else 4
+                at = len(rows) if case == 'late_declaration' else 2
+                rows.insert(at, dict(label='range', id=identifier, start=dict(line=0, character=18),
+                                     end=dict(line=0, character=24)))
+            payload = ''.join(json.dumps(row) + '\n' for row in rows).encode()
+            graph = self.compiler_fixture(rev, case, {'host.lsif': payload})
+            return {c['line']: c for c in graph['rust']['calls'] if c['spelling'] == 'select'}
+
+        for case, reason in [('normal', None), ('duplicate', 'lsif_type_ambiguous_range'),
+                             ('separate', 'lsif_type_ambiguous_range'),
+                             ('unrelated', 'lsif_type_ambiguous_range'),
+                             ('competing', 'lsif_type_ambiguous_range'), ('repeat', None),
+                             ('middle', 'lsif_type_invalid_next'),
+                             ('declaration', None), ('late_declaration', None),
+                             ('referenceResult', 'lsif_type_conflicting_results'),
+                             ('definitionResult', 'lsif_type_conflicting_results'),
+                             ('no_id', None), ('mismatched', 'lsif_type_ambiguous_range'),
+                             ('partial_declaration', 'lsif_type_unmapped_target'),
+                             ('other_file', 'lsif_type_unmapped_target'),
+                             ('no_query', 'lsif_type_definition_missing'),
+                             ('start', 'lsif_type_unmapped_target'),
+                             ('end', 'lsif_type_unmapped_target'),
+                             ('missing', 'lsif_type_unmapped_target')]:
+            with self.subTest(case=case):
+                calls = observe(case)
+                for line in (6, 7):
+                    if reason and (case not in ('middle', 'mismatched') or line == 6):
+                        self.assertNotIn('type_definition', calls[line])
+                        self.assertEqual(calls[line]['type_definition_unknown'], reason)
+                    else:
+                        self.assertEqual(calls[line]['type_definition']['line'], 2)
+                if case in ('duplicate', 'competing'):
+                    for line in (6, 7):
+                        self.assertEqual(calls[line]['reference_unknown'], 'lsif_ambiguous_range')
+                        self.assertNotIn('trait_impl_candidates', calls[line])
+                elif case == 'mismatched':
+                    self.assertEqual(calls[6]['reference_unknown'], 'lsif_reference_document_mismatch')
+                    self.assertNotIn('trait_impl_candidates', calls[6])
+                elif case in ('declaration', 'late_declaration'):
+                    self.assertEqual(calls[6]['reference_unknown'], 'lsif_unmapped_definition')
+                    self.assertNotIn('trait_impl_candidates', calls[6])
+                else:
+                    self.assertEqual(calls[6]['resolution'], 'rust_analyzer_reference')
+                    self.assertTrue(calls[6]['trait_impl_candidates'])
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
     def test_utf16_lsif_and_ambiguous_names(self):
         (self.repo / 'a.rs').write_text('fn a() {}\nmod m { fn a() {} }\n')
         (self.repo / 'b.rs').write_text('fn b() { let _ = "🌏"; a(); }\n')
