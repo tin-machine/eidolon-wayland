@@ -8,6 +8,13 @@ data class WindowControlLayout(val anchor: String="top-right", val offsetX: Doub
     fun valid()=anchor in setOf("top-left","top-right","bottom-left","bottom-right") &&
         listOf(offsetX,offsetY).all {it.isFinite() && it in 0.0..0.2} && diameter.isFinite() && diameter in 0.06..0.16 && gap.isFinite() && gap in 0.02..0.08
     data class Placement(val action: String,val x: Double,val y: Double,val diameter: Double)
+
+    /** True only when the observed button actions match a complete supported layout, in order. */
+    fun matchesActions(actions: List<String>, anchorControl: Boolean = false): Boolean {
+        val expected = if (anchorControl) listOf("pin", "resize", "menu", "move", "close")
+            else listOf("resize", "menu", "move", "close")
+        return actions == expected
+    }
     fun positions(width: Double,height: Double,anchorControl: Boolean = false): List<Placement> {
         require(valid() && listOf(width,height).all {it.isFinite() && it in 0.25..WindowPhysicalSize.MAX_METERS.toDouble()})
         val side=if(anchor.endsWith("right")) 1 else -1
