@@ -834,6 +834,62 @@ fn bind(env: Env) {
         return self.commit()
 
     @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
+    def test_syntax_diff_reports_parser_status_and_incremental_results(self):
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            from deep_native_baseline import changed
+        finally:
+            sys.path.pop(0)
+        base = self.status_fixture(STATUS_DIRECT)
+        before = {parser: json.loads(self.cli(without=parser))
+                  for parser in (None, 'tree_sitter_rust')}
+        (self.repo / 'native/android/src/bridge.rs').unlink()
+        after = self.commit()
+        for without in (None, 'tree_sitter_rust'):
+            with self.subTest(without=without):
+                raw = self.cli('--diff', base, without=without)
+                self.assertEqual(raw, self.cli('--diff', base, '--incremental', without=without))
+                result = json.loads(raw)
+                current = json.loads(self.cli(without=without))
+                self.assertEqual(result['parser_status'],
+                                 changed(before[without], current)['parser_status'])
+                self.assertNotIn('parser_status', changed(before[without], current, syntax=False))
+                self.assertEqual(result['base'], base)
+                self.assertEqual(result['revision'], after)
+                self.assertEqual(result['changed_files']['rust'], ['native/android/src/bridge.rs'])
+                self.assertFalse(result['added_jni'])
+                removed = [['NativeBridge.kt', 'native/android/src/bridge.rs', DESTROY]]
+                self.assertEqual(result['removed_jni'], [] if without else removed)
+                for side in ('before', 'after'):
+                    status = result['parser_status'][side]
+                    self.assertEqual(status['kotlin']['status'], 'syntax')
+                    self.assertEqual(status['kotlin']['parsed_without_errors'], 1)
+                    if without:
+                        self.assertEqual(status['rust']['status'], 'unavailable')
+                        self.assertEqual(status['rust']['error'], 'ModuleNotFoundError')
+                    else:
+                        self.assertEqual(status['rust']['status'], 'syntax')
+                        self.assertNotIn('error', status['rust'])
+
+        unchanged = self.cli('--diff', after)
+        self.assertEqual(unchanged, self.cli('--diff', after, '--incremental'))
+        unchanged_delta = json.loads(unchanged)
+        self.assertFalse(unchanged_delta['added_jni'])
+        self.assertFalse(unchanged_delta['removed_jni'])
+        for side in ('before', 'after'):
+            self.assertEqual(unchanged_delta['parser_status'][side]['rust']['status'], 'syntax')
+            self.assertEqual(unchanged_delta['parser_status'][side]['kotlin']['status'], 'syntax')
+
+        (self.repo / 'invalid.rs').write_text('fn broken( {')
+        self.commit()
+        raw = self.cli('--diff', after)
+        self.assertEqual(raw, self.cli('--diff', after, '--incremental'))
+        status = json.loads(raw)['parser_status']
+        self.assertEqual(status['before']['rust']['status'], 'syntax')
+        self.assertEqual(status['after']['rust']['status'], 'partial')
+        self.assertTrue(status['after']['rust']['first_error_per_file'])
+
+    @unittest.skipUnless(HAS_PARSERS, 'install native-deep optional parsers')
     def test_status_entry_and_direct_export_evidence(self):
         create = ('#[unsafe(no_mangle)]\npub extern "system" fn ' + BRIDGE_PREFIX
                   + "nativeCreate<'a>(_: EnvUnowned<'a>, _: JClass<'a>, _: JString<'a>) -> jlong { 1 }\n")
