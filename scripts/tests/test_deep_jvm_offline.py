@@ -26,6 +26,30 @@ class OfflineJvmTest(unittest.TestCase):
         self.assertEqual(ambiguous['jni_candidates'], [])
         self.assertEqual(caller['calls'][0]['name'], hello['name'])
 
+    def test_javap_preserves_name_and_descriptor_boundaries(self):
+        result = extract(b"""class Edge {
+  public native void is (ready)();
+    descriptor: ()V
+  public native void  hello();
+    descriptor: ()V
+  public native void test(Space Name);
+    descriptor: (LSpace Name;)V
+  public <T> T example();
+    descriptor: ()Ljava/lang/Object;
+         1: invokevirtual #7 // Method "is (ready)":()V
+         5: invokevirtual #12 // Method " hello":()V
+        10: invokevirtual #15 // Method test:(LSpace Name;)V
+}
+""")
+        methods = result['methods']
+        self.assertEqual([m['name'] for m in methods],
+                         ['is (ready)', ' hello', 'test', 'example'])
+        for declaration, call in zip(methods, methods[-1]['calls']):
+            self.assertEqual(declaration['name'], call['name'])
+            self.assertEqual(declaration['descriptor'], call['descriptor'])
+        self.assertEqual(methods[1]['jni_candidates'][0], 'Java_Edge__00020hello')
+        self.assertEqual(methods[2]['jni_candidates'][1], 'Java_Edge_test__LSpace_00020Name_2')
+
     def test_default_package_static_native_method_named_like_class(self):
         result = extract('''public class A {
   public static native void A();

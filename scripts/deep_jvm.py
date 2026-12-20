@@ -19,7 +19,7 @@ def escape(name):
 
 
 def _is_constructor(header, owner):
-    declaration = header.split('(', 1)[0].strip()
+    declaration = header.rsplit('(', 1)[0].strip()
     declaration = re.sub(r'^(?:public|protected|private)\s+', '', declaration)
     if declaration.startswith('<'):
         depth = 0
@@ -54,13 +54,15 @@ def extract(data):
         elif line.startswith('    descriptor: ('):
             if not owner or not header:
                 raise ValueError('missing class or method header')
-            descriptor = line.split()[1]
-            declaration = header.split('(')[0]
+            descriptor = line.split('descriptor: ', 1)[1]
+            declaration = header.rsplit('(', 1)[0]
             # Spaces in generic type arguments are part of the type.
             depth = 0
             plain = []
             for char in declaration:
                 if char == '<':
+                    if not depth and plain and plain[-1] == ' ':
+                        plain.pop()
                     depth += 1
                 elif char == '>':
                     depth -= 1
@@ -81,7 +83,7 @@ def extract(data):
                     break
                 modifiers.add(token)
             if name not in ('<init>', '<clinit>'):
-                name = ''.join(plain).split(None, len(modifiers)+1)[-1].strip('"')
+                name = ''.join(plain).lstrip().split(' ', len(modifiers)+1)[-1]
                 if not name:
                     raise ValueError('unsupported method header')
             current = dict(name=name, descriptor=descriptor, calls=[], listing_line=number,
@@ -96,7 +98,7 @@ def extract(data):
                 current['jni_candidates'] = [short, short + '__' + escape(args)]
         elif re.match(r'\s+\d+: invoke', line):
             match = re.fullmatch(
-                r'\s+(\d+): (invoke\w+)\s+.*// (?:InterfaceMethod|Method) (.+):(\(\S+)', line)
+                r'\s+(\d+): (invoke\w+)\s+.*// (?:InterfaceMethod|Method) (.+):(\(.+)', line)
             if not match or current is None:
                 unknown.append(number)
                 continue
