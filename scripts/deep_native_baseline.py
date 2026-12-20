@@ -125,7 +125,7 @@ def build(sha, cache, evidence, profile, listings):
     return graph
 
 
-def changed(before, after):
+def changed(before, after, *, syntax=True):
     files = {}
     for language in LANGUAGES:
         a, b = before[language]['sources'], after[language]['sources']
@@ -138,9 +138,25 @@ def changed(before, after):
                 if not link.get('name_only')}
 
     old, new = links(before), links(after)
-    return dict(base=before['revision'], revision=after['revision'], changed_files=files,
-                added_jni=sorted(new - old), removed_jni=sorted(old - new),
-                generator=after['generator'], versions=after['versions'], candidate_only=True)
+    delta = dict(base=before['revision'], revision=after['revision'], changed_files=files,
+                 added_jni=sorted(new - old), removed_jni=sorted(old - new),
+                 generator=after['generator'], versions=after['versions'], candidate_only=True)
+    # Semantic diffs already account for parser coverage in their byte budget.
+    if syntax:
+        delta['parser_status'] = syntax_status(before, after)
+    return delta
+
+
+def syntax_status(before, after):
+    return {
+        side: {
+            language: {key: graph[language][key]
+                       for key in ('status', 'error', 'files', 'parsed_without_errors', 'first_error_per_file')
+                       if key in graph[language]}
+            for language in LANGUAGES
+        }
+        for side, graph in (('before', before), ('after', after))
+    }
 
 
 def _declaration_texts(graph, files):
@@ -230,7 +246,7 @@ def run(args):
             raise ValueError('expected full base SHA')
         base = git('rev-parse', '--verify', args.diff + '^{commit}').decode().strip()
         previous = build(base, cache, args.base_evidence, args.profile, [])
-        delta = changed(previous, graph)
+        delta = changed(previous, graph, syntax=not args.base_evidence)
         if args.base_evidence:
             sides = _impact_sides(previous, graph, delta['changed_files'])
             add_impact(delta, sides, args.hops, args.max_nodes, args.max_edges, args.max_bytes)
