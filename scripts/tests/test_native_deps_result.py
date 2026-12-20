@@ -8,6 +8,132 @@ import unittest
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from quest_checks import native_deps_result
 
+import importlib.machinery
+import importlib.util
+import io
+import tempfile
+import urllib.error
+
+_build_native_deps_path = Path(__file__).parents[1] / "build-native-deps"
+_build_native_deps_loader = importlib.machinery.SourceFileLoader("build_native_deps", str(_build_native_deps_path))
+_build_native_deps_spec = importlib.util.spec_from_loader(_build_native_deps_loader.name, _build_native_deps_loader)
+build_native_deps = importlib.util.module_from_spec(_build_native_deps_spec)
+_build_native_deps_loader.exec_module(build_native_deps)
+
+
+class NativeArchiveDownloadTests(unittest.TestCase):
+    def download(self, responses, expected):
+        calls = []
+        waits = []
+        archive = Path(self.temp.name) / "xkeyboard-config.tar"
+
+        def opener(url, timeout):
+            calls.append((url, timeout))
+            response = responses.pop(0)
+            if isinstance(response, BaseException):
+                raise response
+            return response
+
+        build_native_deps.download_archive("https://example.invalid/fixed.tar.xz", archive, expected, opener, waits.append)
+        return archive, calls, waits
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_timeout_after_partial_read_retries_with_clean_data(self):
+        payload = b"complete fixed archive"
+
+        class PartialTimeout:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                if not hasattr(self, "read_once"):
+                    self.read_once = True
+                    return b"partial"
+                raise TimeoutError("read timed out")
+
+        archive, calls, waits = self.download([PartialTimeout(), io.BytesIO(payload)], hashlib.sha256(payload).hexdigest())
+        self.assertEqual(archive.read_bytes(), payload)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(waits, [1])
+        self.assertFalse(archive.with_suffix(".download").exists())
+
+    def test_url_error_timeout_retries_and_records_finite_backoff(self):
+        payload = b"fixed archive"
+        archive, calls, waits = self.download(
+            [urllib.error.URLError(TimeoutError("connect timed out")), urllib.error.URLError(TimeoutError("connect timed out")), io.BytesIO(payload)],
+            hashlib.sha256(payload).hexdigest(),
+        )
+        self.assertEqual(archive.read_bytes(), payload)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(waits, [1, 2])
+
+    def test_timeout_exhaustion_fails_without_publishing_cache(self):
+        archive = Path(self.temp.name) / "xkeyboard-config.tar"
+        waits = []
+
+        def opener(url, timeout):
+            raise TimeoutError("connect timed out")
+
+        with self.assertRaises(TimeoutError):
+            build_native_deps.download_archive("https://example.invalid/fixed.tar.xz", archive, "0" * 64, opener, waits.append)
+        self.assertEqual(waits, [1, 2])
+        self.assertFalse(archive.exists())
+        self.assertFalse(archive.with_suffix(".download").exists())
+
+    def test_hash_mismatch_and_permanent_error_fail_on_first_attempt(self):
+        archive = Path(self.temp.name) / "xkeyboard-config.tar"
+        calls = []
+        waits = []
+
+        def opener(url, timeout):
+            calls.append(url)
+            return io.BytesIO(b"wrong archive")
+
+        with self.assertRaisesRegex(RuntimeError, "hash mismatch"):
+            build_native_deps.download_archive("https://example.invalid/fixed.tar.xz", archive, hashlib.sha256(b"expected").hexdigest(), opener, waits.append)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(waits, [])
+        self.assertFalse(archive.exists())
+        self.assertFalse(archive.with_suffix(".download").exists())
+
+        calls.clear()
+        def permanent_error(url, timeout):
+            calls.append(url)
+            raise urllib.error.URLError("name resolution failed")
+
+        with self.assertRaises(urllib.error.URLError):
+            build_native_deps.download_archive("https://example.invalid/fixed.tar.xz", archive, "0" * 64, permanent_error, waits.append)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(waits, [])
+        self.assertFalse(archive.exists())
+        self.assertFalse(archive.with_suffix(".download").exists())
+
+    def test_archive_is_not_published_until_hash_matches(self):
+        payload = b"verified archive"
+        archive = Path(self.temp.name) / "xkeyboard-config.tar"
+        temporary = archive.with_suffix(".download")
+        observed = []
+
+        class InspectingResponse(io.BytesIO):
+            def __exit__(self, *args):
+                observed.append((archive.exists(), temporary.exists(), temporary.read_bytes()))
+                return super().__exit__(*args)
+
+        build_native_deps.download_archive(
+            "https://example.invalid/fixed.tar.xz", archive, hashlib.sha256(payload).hexdigest(),
+            lambda url, timeout: InspectingResponse(payload), lambda delay: None,
+        )
+        self.assertEqual(observed, [(False, True, payload)])
+        self.assertEqual(archive.read_bytes(), payload)
+
 
 class NativeDependenciesTests(unittest.TestCase):
     def fixture(self):
