@@ -11,6 +11,8 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import time
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,13 +26,34 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def download_archive(url, archive, expected_sha256, opener=None, sleeper=None):
+    opener = opener or urllib.request.urlopen
+    sleeper = sleeper or time.sleep
+    temporary = archive.with_suffix(".download")
+    for attempt in range(3):
+        temporary.unlink(missing_ok=True)
+        try:
+            with opener(url, timeout=60) as response, temporary.open("wb") as out:
+                shutil.copyfileobj(response, out)
+        except (TimeoutError, urllib.error.URLError) as error:
+            temporary.unlink(missing_ok=True)
+            timed_out = isinstance(error, TimeoutError) or (isinstance(error, urllib.error.URLError) and isinstance(error.reason, TimeoutError))
+            if not timed_out or attempt == 2:
+                raise
+            sleeper(1 + attempt)
+            continue
+        if digest(temporary) != expected_sha256:
+            temporary.unlink(missing_ok=True)
+            raise RuntimeError("downloaded source hash mismatch")
+        temporary.replace(archive)
+        return
+    raise RuntimeError("archive download retry loop exhausted")
+
+
 def source(name, spec, cache, licenses):
     archive = cache / (name + ".tar")
     if not archive.exists():
-        temporary = archive.with_suffix(".download")
-        with urllib.request.urlopen(spec["source"], timeout=60) as response, temporary.open("wb") as out:
-            shutil.copyfileobj(response, out)
-        temporary.replace(archive)
+        download_archive(spec["source"], archive, spec["sha256"])
     if digest(archive) != spec["sha256"]:
         raise RuntimeError(name + " source hash mismatch")
     extracted = cache / (name + "-" + spec["sha256"])
