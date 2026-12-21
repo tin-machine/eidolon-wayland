@@ -16,6 +16,198 @@ import linux_real_app_v3_n06_ci as ci
 from linux_real_app_v3_n06 import VERSIONS
 
 
+class N06NaturalCloseHeartbeatRaceTests(unittest.TestCase):
+    @staticmethod
+    def _event(sequence,request_sequence,event_type,payload=None):
+        return {"kind":"protocol_event","data":{"record":{
+            "sequence":str(sequence),"request_sequence":str(request_sequence),
+            "event":{"type":event_type,"payload":payload or {}}}}}
+
+    @staticmethod
+    def _send(action):
+        return {"kind":"control_send_attempt","data":{"action":action}}
+
+    def _base(self,final_action="heartbeat"):
+        rows=[self._event(1,0,"prepared")]
+        actions=["inspect","heartbeat","heartbeat","start"]
+        responses=[("catalog",1),("heartbeat",2),("heartbeat",3),("started",4)]
+        wire_sequence=2
+        for action,(event_type,request) in zip(actions,responses):
+            rows.extend((self._send(action),self._event(wire_sequence,request,event_type)))
+            wire_sequence+=1
+        rows.extend((self._send(final_action),self._event(wire_sequence,4,"stopped",{
+            "reason":"process_exited","process_complete":True,"pipes_eof":True,
+            "remote_cleaned":True,"receipt_written":True})))
+        return rows
+
+    @staticmethod
+    def _validate(rows):
+        return n06.validate_n06_natural_close_control(rows,allow_heartbeat=True)
+
+    def test_shared_validation_defaults_to_stop_only(self):
+        with self.assertRaisesRegex(ValueError,"I6_N06_CLOSE_CONTROL_SEQUENCE"):
+            n06.validate_n06_natural_close_control(self._base())
+        self.assertTrue(n06.validate_n06_natural_close_control(self._base("stop")))
+
+    def test_product_replays_heartbeat_ack_against_capture(self):
+        # Use frozen B2 records. Only the outer environment, transport
+        # extraction and N02 product verdict are outside this unit test.
+        import json
+        from unittest.mock import patch
+
+        b1=n06.n02.b1
+        fixtures=Path(__file__).parent/"fixtures"
+        def records(name):
+            data=json.loads((fixtures/f"linux-desktop-v3-{name}.json").read_bytes())
+            return {row["id"]:json.loads(row["raw"]) for row in data["records"]
+                    if row["id"] in ("context","pins","prepared","catalog",
+                                     "started","heartbeat","stopped")}
+        contract=records("contract")
+        context=b1.Context.parse(evidence.canonical(contract["context"]))
+        pins=b1.Pins.parse(evidence.canonical(contract["pins"]))
+        wire=records("wire")
+        selection=b1.Selection.parse(evidence.canonical(
+            wire["started"]["event"]["payload"]["selection"]))
+        rows=self._base()
+        rows[-2:-2]=[self._send("heartbeat"),self._event(6,5,"heartbeat")]
+        rows[-1]["data"]["record"].update(sequence="7",request_sequence="5")
+        for item in rows:
+            if item["kind"]!="protocol_event":
+                continue
+            old=item["data"]["record"]
+            kind=old["event"]["type"]
+            record=copy.deepcopy(wire[kind])
+            for field in ("sequence","request_sequence"):
+                record[field]=old[field]
+            payload=record["event"]["payload"]
+            if kind=="heartbeat":
+                payload["phase"]="started" if record["sequence"]=="6" else "catalog"
+            if kind=="stopped":
+                payload["reason"]="process_exited"
+            item["data"]["record"]=record
+        rows.append(dict(kind="finalizer_published",sequence=str(len(rows)+1)))
+        end=len(rows)
+        observed=n06.n02.ordinal_events([
+            dict(kind=k,sequence=str(i),transport_sequence=str(pos))
+            for i,(k,pos) in enumerate((
+                ("n06_close_intent",end-3),("n06_main_destroyed",end-2),
+                ("n06_app_exit",end-1),("origin_retired",end),
+                ("runtime_stop_requested",end)),1)],limit=128)
+
+        def check(events):
+            native=dict(n05={},n06={"app_exit":{"app_error":None}},
+                        readback={"target":{}},sdk_observations=[],
+                        run_id="r",owner_id="o",source_sha256="s",
+                        last_snapshot={"runtime":{"app":{"error":None}}},
+                        trace={"events":events})
+            index=n06.n02.ordinal_events(
+                [dict(row,sequence=str(i)) for i,row in enumerate(events,1)],limit=128)
+            binding=(index,{},context,pins,selection)
+            verdict=dict(status="pass",verified_assertions=list(n06.n02.ASSERTIONS))
+            with (patch.object(n06.n01,"_environment"),
+                 patch.object(n06.n02,"transport",return_value=binding),
+                 patch.object(n06.n02,"verify",return_value=verdict)):
+                return n06.verify_product(native,{},None,observed,"close_confirm")
+
+        self.assertTrue(check(rows))
+        for index,field in ((-4,"session"),(-4,"scope"),(-4,"phase"),
+                            (-2,"session"),(-2,"scope")):
+            with self.subTest(index=index,field=field):
+                changed=copy.deepcopy(rows)
+                record=changed[index]["data"]["record"]
+                if field=="session":
+                    record["context"]["session"]=str(int(record["context"]["session"])+1)
+                elif field=="scope":
+                    record["scope"]="0"*64 if record["scope"]!="0"*64 else "1"*64
+                else:
+                    record["event"]["payload"]["phase"]="catalog"
+                with self.assertRaises(b1.ContractError):
+                    check(changed)
+
+    def test_accepts_unanswered_heartbeat_terminal_and_regular_stop(self):
+        self.assertTrue(self._validate(self._base()))
+        stopped=self._base("stop")
+        self.assertTrue(self._validate(stopped))
+
+    def test_accepts_only_the_last_acknowledged_request_number(self):
+        for request in ("2","3","5"):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                rows=self._base()
+                rows[-1]["data"]["record"]["request_sequence"]=request
+                self._validate(rows)
+
+    def test_rejects_wrong_reason_and_incomplete_recovery(self):
+        for change in ({"reason":"lease_expired"},{"receipt_written":False},
+                       {"pipes_eof":False},{"remote_cleaned":False},
+                       {"process_complete":False},{"reason":"stop"}):
+            bad=self._base()
+            bad[-1]["data"]["record"]["event"]["payload"].update(change)
+            with self.assertRaises(ValueError):
+                self._validate(bad)
+        bad=self._base()+[self._send("heartbeat")]
+        with self.assertRaises(ValueError):
+            self._validate(bad)
+
+    def test_rejects_start_without_started(self):
+        # After ACK 3, start is sent but no started response arrives.
+        for req in ("3","4"):
+            rows=self._base()
+            del rows[-3:-1]
+            rows[-1]["data"]["record"].update(sequence="5",request_sequence=req)
+            with self.subTest(req=req), self.assertRaises(ValueError):
+                self._validate(rows)
+
+    def test_rejects_no_start_and_terminal_followed_by_late_ack(self):
+        rows=self._base()
+        del rows[-4:-2]
+        rows[-1]["data"]["record"].update(sequence="5",request_sequence="3")
+        with self.assertRaises(ValueError):
+            self._validate(rows)
+        with self.assertRaises(ValueError):
+            self._validate(self._base()+[self._event(7,5,"heartbeat")])
+
+    def test_rejects_duplicate_terminal_and_wire_sequence_gap(self):
+        events=self._base()
+        duplicate=copy.deepcopy(events[-1])
+        duplicate["data"]["record"]["sequence"]="7"
+        with self.assertRaises(ValueError):
+            self._validate(events+[duplicate])
+        events[-1]["data"]["record"]["sequence"]="7"
+        with self.assertRaises(ValueError):
+            self._validate(events)
+
+    def test_terminal_order_rejects_missing_or_misordered_trace_positions(self):
+        for action in ("heartbeat","stop"):
+            events=self._base(action)
+            native={"trace":{"events":events}}
+            end=len(events)
+            rows=[dict(kind=kind,sequence=str(i),transport_sequence=str(pos))
+                  for i,(kind,pos) in enumerate((
+                      ("n06_close_intent",end-2),("n06_main_destroyed",end-1),
+                      ("n06_app_exit",end),("origin_retired",end)),1)]
+
+            def check(observations):
+                observed=n06.n02.ordinal_events(observations,limit=128)
+                return n06.verify_natural_close_terminal(native,observed)
+
+            self.assertTrue(check(rows))
+            # Preserve monotonic observations, changing only retirement
+            # across the terminal boundary after a Host-observed app exit.
+            early=copy.deepcopy(rows)
+            early[2]["transport_sequence"]=str(end-1)
+            self.assertTrue(check(early))
+            early[3]["transport_sequence"]=str(end-1)
+            with self.assertRaises(ValueError):
+                check(early)
+            for index,pos in ((0,end-1),(0,end),(1,0),(2,end-2),
+                              (3,end-1),(3,end+1),(3,None)):
+                with self.subTest(action=action,index=index,pos=pos):
+                    changed=copy.deepcopy(rows)
+                    changed[index]["transport_sequence"]=str(pos) if pos else pos
+                    with self.assertRaises(ValueError):
+                        check(changed)
+
+
 class N06CloseConfirmDialogOrderTests(unittest.TestCase):
     @staticmethod
     def _rows(rows):

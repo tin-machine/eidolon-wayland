@@ -349,10 +349,11 @@ def verify_gui(native,owner,targets,variant):
     return observations
 
 
-def validate_n06_natural_close_control(events):
+def validate_n06_natural_close_control(events,*,allow_heartbeat=False):
     """R: validate real natural Close C2 order, without an invented Stop ACK.
 
-    A process-exited terminal can be emitted asynchronously while Stop is
+    Only N06 opts into the heartbeat race. Other callers still require Stop.
+    A process-exited terminal can be emitted while a heartbeat or Stop is
     in flight. Its `request_sequence` remains that of the last completed
     action. This is distinct from a regular N04 Stop ACK (which advances the
     sequence); the N04 oracle and all other N06 variants remain strict.
@@ -383,11 +384,12 @@ def validate_n06_natural_close_control(events):
                      and pending is None and record["request_sequence"]=="0",
                      "I6_N06_CLOSE_CONTROL_SEQUENCE")
                 continue
-            need(pending is not None and received==response[pending],
+            need(pending is not None and (received==response[pending]
+                 or (allow_heartbeat and pending=="heartbeat" and received=="stopped")),
                  "I6_N06_CLOSE_CONTROL_SEQUENCE")
             if received=="stopped":
                 payload=record["event"]["payload"]
-                need(pending=="stop" and not spontaneous_terminal
+                need(pending in ("stop","heartbeat") and not spontaneous_terminal
                      and record["request_sequence"]==str(request_number)
                      and payload["reason"]=="process_exited"
                      and all(payload[k] is True for k in (
@@ -403,8 +405,9 @@ def validate_n06_natural_close_control(events):
             pending=None
     need(pending is None and spontaneous_terminal
          and wire_number==request_number+2
-         and actions and actions[0]=="inspect" and actions[-1]=="stop"
-         and actions.count("start")==actions.count("stop")==1,
+         and actions and actions[0]=="inspect" and actions[-1] in ("stop","heartbeat")
+         and actions.count("start")==1
+         and actions.count("stop")==int(actions[-1]=="stop"),
          "I6_N06_CLOSE_CONTROL_SEQUENCE")
     return True
 
@@ -547,17 +550,35 @@ def verify_natural_close_product(base,env,source,observed):
     return True
 
 
+def verify_heartbeat_close_wire(base,standard):
+    """Replay every C2 response against the actual capture and Start selection."""
+    events,_,context,pins,selection=n02.transport(base,standard,"mousepad_editor")
+    catalog,=[e["data"]["record"] for _,e in events["protocol_event"]
+              if e["data"]["record"]["event"]["type"]=="catalog"]
+    expected=n02.wire.ExpectedEvidence(evidence.canonical(
+        catalog["event"]["payload"]["evidence"]))
+    protocol=n02.wire.Protocol(n02.wire.Binding(context,pins),expected)
+    for item in base["trace"]["events"]:
+        if item["kind"]=="control_send_attempt":
+            action=item["data"]["action"]
+            protocol.command(action,selection if action=="start" else None)
+        elif item["kind"]=="protocol_event":
+            protocol.accept(evidence.canonical(item["data"]["record"]))
+    need(protocol.phase=="stopped","I6_N06_CLOSE_CONTROL_SEQUENCE")
+
+
 def verify_natural_close_terminal(native,observed):
     """Independent C2 natural process exit, never Registry Accepted alone."""
     records=native["trace"]["events"]
-    stop_sent=[(i,e) for i,e in enumerate(records,1)
-               if e["kind"]=="control_send_attempt"
-               and e["data"]["action"]=="stop"]
+    # validate_n06_natural_close_control pairs responses with sends.
+    # The last send may still be waiting for its heartbeat response.
+    sends=[(i,e["data"]["action"]) for i,e in enumerate(records,1)
+           if e["kind"]=="control_send_attempt"]
     terminal=[(i,e) for i,e in enumerate(records,1)
               if e["kind"]=="protocol_event"
               and e["data"]["record"]["event"]["type"]=="stopped"]
-    need(len(stop_sent)==len(terminal)==1
-         and stop_sent[0][0]<terminal[0][0],
+    need(len(terminal)==1 and sends and sends[-1][1] in ("stop","heartbeat")
+         and sends[-1][0]<terminal[0][0],
          "I6_N06_TERMINAL_NOT_OBSERVED")
     payload=terminal[0][1]["data"]["record"]["event"]["payload"]
     need(payload["reason"]=="process_exited"
@@ -572,11 +593,17 @@ def verify_natural_close_terminal(native,observed):
     # main is destroyed; by the time the Host *observes* process wait,
     # the terminal event can already have arrived. Do not impose the
     # unsupported "Host app-exit observation before C2 Stop" ordering.
+    positions=[]
+    for _,event in (intent,destroyed,exited,origin):
+        ref=event.get("transport_sequence")
+        need(type(ref) is str and ref.isascii() and ref.isdecimal()
+             and len(ref)<=len(str(len(records))) and not ref.startswith("0"),
+             "I6_N06_TERMINAL_ORDER")
+        positions.append(int(ref))
+    first,main_end,app_end,retired=positions
     need(intent[0]<destroyed[0]<exited[0]<origin[0]
-         and int(intent[1]["transport_sequence"])<stop_sent[0][0]
-         and int(destroyed[1]["transport_sequence"])
-             <=int(exited[1]["transport_sequence"])
-         and int(origin[1]["transport_sequence"])>=terminal[0][0],
+         and first<=main_end<=app_end<=retired<=len(records)
+         and first<sends[-1][0] and retired>=terminal[0][0],
          "I6_N06_TERMINAL_ORDER")
     return True
 
@@ -602,7 +629,11 @@ def verify_product(native,env,source,observed,variant):
     n01._environment(n01_env,native["run_id"],native["owner_id"],
                      native["source_sha256"])
     if variant=="close_confirm":
-        validate_n06_natural_close_control(native["trace"]["events"])
+        records=native["trace"]["events"]
+        validate_n06_natural_close_control(records,allow_heartbeat=True)
+        if not any(item["kind"]=="control_send_attempt" and item["data"]["action"]=="stop"
+                   for item in records):
+            verify_heartbeat_close_wire(base,standard)
     else:
         n04.validate_control_sequence(native["trace"]["events"])
     if variant=="close_confirm":
