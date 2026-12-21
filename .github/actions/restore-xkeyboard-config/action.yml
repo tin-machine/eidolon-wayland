@@ -1,0 +1,15 @@
+name: Restore xkeyboard-config source
+description: Download the pinned archive prepared for this workflow run
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      with:
+        name: xkeyboard-config-source
+        path: native/.cache
+    - name: Locate the source archive
+      shell: bash
+      run: |
+        archive="$GITHUB_WORKSPACE/native/.cache/xkeyboard-config.tar"
+        test -f "$archive"
+        printf 'EIDOLON_XKEYBOARD_CONFIG_ARCHIVE=%s\n' "$archive" >> "$GITHUB_ENV"

@@ -44,6 +44,11 @@ jobs:
             script="$RUNNER_TEMP/ci_scope.py"
           fi
           python3 "$script"
+  xkeyboard-config:
+    needs: scope
+    if: ${{ needs.scope.outputs.host == 'true' || needs.scope.outputs.android == 'true' }}
+    uses: ./.github/workflows/xkeyboard-config.yml
+
   docs:
     # Always present (even on code-only PRs) so this is a stable required check.
     # Never gate it behind workflow paths-ignore or a conditional job skip.
@@ -67,7 +72,7 @@ jobs:
         run: python3 scripts/docs.py context --feature documentation-system --task D3 --format json
 
   host-native:
-    needs: scope
+    needs: [scope, xkeyboard-config]
     if: ${{ needs.scope.outputs.host == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -75,8 +80,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/restore-xkeyboard-config
       - name: Actionsの構文・contextを検証
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= .github/workflows/check.yml .github/workflows/linux-real-app.yml .github/workflows/codeql-kotlin-probe.yml .github/workflows/codeql-advanced.yml .github/workflows/termux-ime.yml
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= .github/workflows/check.yml .github/workflows/linux-real-app.yml .github/workflows/codeql-kotlin-probe.yml .github/workflows/codeql-advanced.yml .github/workflows/termux-ime.yml .github/workflows/xkeyboard-config.yml
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
@@ -127,7 +133,7 @@ jobs:
           [[ "$NATIVE_RESULT" == success && "$PYTHON_RESULT" == success ]]
 
   android-apk:
-    needs: scope
+    needs: [scope, xkeyboard-config]
     if: ${{ needs.scope.outputs.android == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -135,6 +141,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/restore-xkeyboard-config
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
         with:
           distribution: temurin
