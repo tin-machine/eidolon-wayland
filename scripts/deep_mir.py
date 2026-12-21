@@ -30,6 +30,47 @@ def _without_type_args(text):
     return ''.join(result)
 
 
+def _jni_value_type(text):
+    """Strip qualification only after matching a supported by-value type."""
+    primitive = re.fullmatch(r'(?:(?:::)?(?:std|core)::primitive::)?(i32|i64)', text)
+    if primitive:
+        return primitive[1]
+    wrapper = re.fullmatch(r"([\w:]+)(?:<'[A-Za-z_]\w*>)?", text)
+    if not wrapper:
+        return None
+    name = wrapper[1]
+    # Bare fixture names and the supported JNI paths only, not arbitrary suffixes.
+    if name in ('EnvUnowned', 'JClass', 'JString'):
+        return name
+    if name.removeprefix('::') in ('jni::EnvUnowned', 'jni::objects::JClass',
+                                    'jni::objects::JString'):
+        return name.rsplit('::', 1)[-1]
+    return None
+
+
+def _jni_step(text, line):
+    """Strict value-preserving subset for JNI handle summaries, not a general MIR parser."""
+    field = re.fullmatch(r'(_\d+) = ([\w:]+) \{ (\w+): (?:copy|move) (_\d+) \};', text)
+    if field:
+        return ['pack', line, *field.groups()]
+    # This two-instruction creation profile has no local definition to follow.
+    value = re.fullmatch(r'_0 = const ([1-9][0-9]{0,18})_i64;', text)
+    if value and int(value[1]) < 2**63:
+        return ['result', line]
+    if re.fullmatch(r'_0 = const -?\d+_i32;', text):
+        return ['status', line]
+    drop = re.fullmatch(
+        r'drop\((_\d+)\) -> \[return: bb\d+, '
+        r'unwind(?:: bb\d+| continue| unreachable| terminate\((?:abi|cleanup)\))\];', text)
+    if drop:
+        return ['drop', line, drop[1]]
+    if re.fullmatch(r'goto -> bb\d+;', text):
+        return ['goto', line]
+    if text in EXITS:
+        return [text[:-1], line]
+    return ['unsupported', line]
+
+
 def extract(data):
     functions = []
     unknown = []
@@ -40,6 +81,12 @@ def extract(data):
             if function is not None:
                 raise ValueError('unterminated MIR function')
             function = {'header_line': line, 'name': raw[3:].split('(', 1)[0], 'blocks': []}
+            if function['name'].split('::')[-1].startswith('Java_'):
+                header = re.fullmatch(r'fn [^(]+\(_1: ([^,]+), _2: ([^,]+), _3: ([^,)]+)\) -> (\w+) \{', raw)
+                if header:
+                    types = [_jni_value_type(t) for t in header.groups()]
+                    if None not in types:
+                        function['jni_types'] = types
             functions.append(function)
             continue
         if raw == '}':
@@ -66,14 +113,25 @@ def extract(data):
             continue
         if not text or text.startswith('//'):
             continue
+        if block is None and 'jni_types' in function and not function['blocks']:
+            local = re.fullmatch(r'let (?:mut )?(_\d+): (.+);', text)
+            if local:
+                # Retain duplicates: a carrier needs exactly one matching declaration.
+                declared = function.setdefault('jni_locals', {})
+                declared.setdefault(local[1], []).append(local[2])
         if block is None:
             if not text.startswith(('let ', 'debug ', 'scope ')):
                 unknown.append(line)
             continue
         # Quoted constants are not places, calls or branch labels.
         text = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
+        pack = False
+        if 'jni_types' in function:
+            step = _jni_step(text, line)
+            block.setdefault('jni_steps', []).append(step)
+            pack = step[0] == 'pack'
         assignment = re.fullmatch(r'(_\d+) = (.+);', text)
-        if assignment and not (assignment[2].startswith(('copy ', 'move ', 'const ', '&'))
+        if assignment and not (pack or assignment[2].startswith(('copy ', 'move ', 'const ', '&'))
                                or '(' in assignment[2]):
             unknown.append(line)
             definitions.clear()
@@ -145,6 +203,55 @@ def extract(data):
     return {'profile': 'rustc-1.95-text-subset-v2', 'candidate_only': True,
             'sha256': hashlib.sha256(data).hexdigest(), 'functions': functions,
             'unclassified_lines': unknown}
+
+
+def attach(graph, data, root):
+    """Unique file/name joins only. rustc's plain MIR has no reliable source spans."""
+    from collections import Counter, defaultdict
+    from pathlib import PurePosixPath
+
+    parsed = extract(data)
+    by_name = defaultdict(list)
+    declarations = Counter()
+    for i, item in enumerate(graph['rust']['functions']):
+        if item.get('trait_member', {}).get('role') == 'required':
+            # A required trait signature has no body to match against MIR.
+            continue
+        by_name[item['path'], item['name']].append(i)
+        if item['name'].startswith('Java_'):
+            # Non-exported declarations can still supply a same-named MIR body.
+            declarations[item['name']] += 1
+    # Count before guessing source paths: inline modules and #[path] can make
+    # the apparent file match the wrong implementation.
+    bodies = Counter(f['name'].rsplit('::', 1)[-1] for f in parsed['functions'])
+    ambiguous = {name for name, count in declarations.items()
+                 if count > 1 or bodies[name] > 1}
+    candidates = defaultdict(list)
+    for function in parsed['functions']:
+        name = function['name']
+        impl = re.fullmatch(r'.*<impl at ([^:]+):\d+:\d+: \d+:\d+>::(\w+)', name)
+        if impl:
+            path, method = impl.groups()
+            if not PurePosixPath(path).is_relative_to(root):
+                continue
+        elif re.fullmatch(r'\w+(?:::\w+)*', name):
+            *modules, method = name.split('::')
+            path = str(PurePosixPath(root, *modules).with_suffix('.rs') if modules
+                       else PurePosixPath(root, 'lib.rs'))
+        else:
+            continue
+        if method in ambiguous:
+            continue
+        matches = by_name.get((path, method), [])
+        if len(matches) == 1:
+            candidates[matches[0]].append(function)
+    rows = {str(i): fs[0] for i, fs in candidates.items() if len(fs) == 1}
+    graph['mir'] = dict(profile=parsed['profile'], sha256=parsed['sha256'],
+                        total=len(parsed['functions']), matched=len(rows),
+                        unclassified_lines=len(parsed['unclassified_lines']),
+                        join='unique_path_name_candidate', by_rust_index=rows)
+    if ambiguous:
+        graph['mir']['ambiguous_jni_names'] = sorted(ambiguous)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,29 @@
+// Opt-in only: run in a disposable offline build, never in native-deep itself.
+gradle.beforeProject { p ->
+    if (p.path == ':app') {
+        p.tasks.configureEach { task ->
+            if (task.name == 'compileDebugKotlin') {
+                def plugin = new File(System.getenv('DEEP_K2_JAR'))
+                if (!plugin.isFile()) throw new GradleException('DEEP_K2_JAR required')
+                task.compilerOptions.freeCompilerArgs.add("-Xplugin=" + plugin.absolutePath)
+                task.inputs.file(plugin)
+                task.outputs.upToDateWhen { false }
+                task.doFirst {
+                    def hash = java.security.MessageDigest.getInstance('SHA-256')
+                    // Keep order, avoid exposing environment-specific classpath names.
+                    task.libraries.files.each { item ->
+                        if (item.isFile()) {
+                            hash.update(java.security.MessageDigest.getInstance('SHA-256').digest(item.bytes))
+                        } else if (item.isDirectory()) {
+                            p.fileTree(item).files.sort().each { child ->
+                                hash.update(item.toPath().relativize(child.toPath()).toString().bytes)
+                                hash.update(java.security.MessageDigest.getInstance('SHA-256').digest(child.bytes))
+                            }
+                        }
+                    }
+                    new File(System.getenv('DEEP_K2_OUTPUT') + '.classpath').text = hash.digest().encodeHex().toString()
+                }
+            }
+        }
+    }
+}
