@@ -75,6 +75,9 @@ trap 'exit 143' TERM
 git clone --quiet --no-local --no-hardlinks "$i6_source_root" "$i6_work/source"
 git -C "$i6_work/source" checkout --quiet --detach "$i6_source_head"
 git -C "$i6_work/source" remote remove origin
+if [[ -n ${EIDOLON_XKEYBOARD_CONFIG_ARCHIVE:-} ]]; then
+  install -D -m 0600 -- "$EIDOLON_XKEYBOARD_CONFIG_ARCHIVE" "$i6_work/source/native/.cache/xkeyboard-config.tar"
+fi
 timeout --signal=TERM --kill-after=30s 1800s docker build \
   --file "$i6_work/source/scripts/fixtures/linux-desktop-v3-acceptance/Dockerfile.n01" \
   --tag "$i6_build_image" "$i6_work/source"

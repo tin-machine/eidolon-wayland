@@ -50,12 +50,17 @@ def download_archive(url, archive, expected_sha256, opener=None, sleeper=None):
     raise RuntimeError("archive download retry loop exhausted")
 
 
-def source(name, spec, cache, licenses):
+def source_archive(name, spec, cache):
     archive = cache / (name + ".tar")
     if not archive.exists():
         download_archive(spec["source"], archive, spec["sha256"])
     if digest(archive) != spec["sha256"]:
         raise RuntimeError(name + " source hash mismatch")
+    return archive
+
+
+def source(name, spec, cache, licenses):
+    archive = source_archive(name, spec, cache)
     extracted = cache / (name + "-" + spec["sha256"])
     if not extracted.exists():
         extracted.mkdir()
@@ -100,16 +105,22 @@ def main():
     parser.add_argument("--api", type=int, choices=[34], default=34)
     parser.add_argument("--target", choices=["all", "host", "android"], default="all")
     parser.add_argument("--write-keymaps", action="store_true", help="初期選定時だけtracked keymap/licenseを生成する")
+    parser.add_argument("--prefetch-xkeyboard-config", action="store_true",
+                        help="CI向けに固定アーカイブの取得と検証だけを行う")
     args = parser.parse_args()
     os.umask(0o077)
     lock = json.loads((ROOT / "native/deps.lock.json").read_text())
-    run([sys.executable, ROOT / "scripts/prepare-smithay"], os.environ.copy())
-    run([sys.executable, ROOT / "scripts/prepare-wezterm"], os.environ.copy())
+    if not args.prefetch_xkeyboard_config:
+        run([sys.executable, ROOT / "scripts/prepare-smithay"], os.environ.copy())
+        run([sys.executable, ROOT / "scripts/prepare-wezterm"], os.environ.copy())
     cache = ROOT / "native/.cache"
     cache.mkdir(parents=True, exist_ok=True)
     # 同じcheckoutのGradle/host buildがsource展開やMeson setupを競合しない。
     build_lock = (cache / "build.lock").open("a")
     fcntl.flock(build_lock, fcntl.LOCK_EX)
+    if args.prefetch_xkeyboard_config:
+        source_archive("xkeyboard-config", lock["xkeyboard-config"], cache)
+        return
     for name, entry in lock["xkeyboard-config"]["keymaps"].items():
         asset = ROOT / "android/app/src/main/assets/keymaps" / (name + ".xkb")
         if not args.write_keymaps and (not entry.get("sha256") or not asset.is_file() or digest(asset) != entry["sha256"]):
