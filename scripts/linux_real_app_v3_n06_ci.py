@@ -98,6 +98,80 @@ def reject_mutations(native,env,source,variant):
             raise ValueError("N06 oracle accepted tampered "+variant+"/"+label)
 
 
+def _close_confirm_dialog_order(native):
+    """Return bounded, data-free positions for the three close-confirm events."""
+    labels=(
+        ("baseline", "n05_dialog_baseline", "phase", "open"),
+        ("delivered", "n05_step_delivered", "phase", "open_shortcut"),
+        ("created", "n05_dialog_created", "name", "open"),
+    )
+    observations=native.get("observations") if isinstance(native,dict) else None
+    trace=native.get("trace") if isinstance(native,dict) else None
+    events=trace.get("events") if isinstance(trace,dict) else None
+    if (not isinstance(observations,list) or not isinstance(events,list)
+            or len(events)>evidence.MAX_TRACE_EVENTS):
+        return None
+    if any(not isinstance(event,dict) for event in events):
+        return None
+    for index,event in enumerate(events):
+        if event.get("sequence")!=str(index+1):
+            return None
+    positions={label:[] for label,_,_,_ in labels}
+    previous=0
+    for index,event in enumerate(observations[:128]):
+        if (not isinstance(event,dict)
+                or set(event)!={"kind","data","sequence","transport_sequence"}
+                or not isinstance(event.get("data"),dict)):
+            return None
+        kind_value=event.get("kind")
+        watermark=event.get("transport_sequence")
+        if (not isinstance(kind_value,str) or not kind_value
+                or event.get("sequence")!=str(index+1)
+                or not isinstance(watermark,str)
+                or not re.fullmatch(r"0|[1-9][0-9]{0,19}",watermark)
+                or not previous<=int(watermark)<=len(events)):
+            return None
+        previous=int(watermark)
+        for label,kind,key,value in labels:
+            if kind_value==kind:
+                field=event["data"].get(key)
+                if not isinstance(field,str) or not field:
+                    return None
+                if field==value:
+                    positions[label].append(index)
+    return positions
+
+
+def _report_close_confirm_dialog_order(native):
+    positions=_close_confirm_dialog_order(native)
+    if positions is None:
+        print("N06 close_confirm dialog_order=unconfirmed reason=malformed",file=sys.stderr)
+        return
+    labels=("baseline","delivered","created")
+    if any(len(positions[label])>1 for label in labels):
+        counts=" ".join(f"{label}_count={len(positions[label])}" for label in labels)
+        print(f"N06 close_confirm dialog_order=unconfirmed duplicate {counts}",file=sys.stderr)
+        return
+    if not all(positions[label] for label in labels):
+        order=" ".join(f"{label}={positions[label][0] if positions[label] else 'missing'}"
+                       for label in labels)
+        print(f"N06 close_confirm dialog_order=unconfirmed {order}",file=sys.stderr)
+        return
+    baseline=positions["baseline"][0]
+    delivered=positions["delivered"][0]
+    created=positions["created"][0]
+    order=("baseline_before_delivered_before_created" if baseline<delivered<created
+           else "unexpected_order")
+    print(f"N06 close_confirm dialog_order={order} positions={baseline},{delivered},{created}",
+          file=sys.stderr)
+
+
+def _maybe_report_close_confirm_dialog_order(receipts):
+    native=receipts.get("n06-close_confirm-native.json") if isinstance(receipts,dict) else None
+    if isinstance(native,dict) and native.get("error")=="I6_N05_DIALOG_MISSING":
+        _report_close_confirm_dialog_order(native)
+
+
 def export_and_validate(incoming,output,image_file,head,attached,runtime,running,source_root,pr_head):
     image_id=image_file.read_text(encoding="ascii").strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}",image_id):
@@ -118,6 +192,11 @@ def export_and_validate(incoming,output,image_file,head,attached,runtime,running
         with (output/name).open("xb") as stream:
             stream.write(raw)
         (output/name).chmod(0o600)
+    try:
+        _maybe_report_close_confirm_dialog_order(receipts)
+    except (OSError,ValueError):
+        # A closed diagnostic stream must not prevent receipt verification.
+        pass
     with (output/"container.json").open("x",encoding="utf-8") as stream:
         json.dump({"schema":1,"source_commit":head,"pr_head_sha":pr_head or None,
             "image_id":image_id,"attach_exit":int(attached),"container_exit":int(runtime),
