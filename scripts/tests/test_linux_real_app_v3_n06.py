@@ -207,6 +207,37 @@ class N06NaturalCloseHeartbeatRaceTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         check(changed)
 
+    def test_stop_in_flight_preserves_natural_close_contract(self):
+        rows = self._base('stop')
+        self.assertTrue(self._validate(rows))
+
+        for request in ('5', '3', '6'):
+            with self.subTest(request=request):
+                rows = self._base('stop')
+                rows[-1]['data']['record']['request_sequence'] = request
+                with self.assertRaisesRegex(ValueError, 'I6_N06_CLOSE_CONTROL_SEQUENCE'):
+                    self._validate(rows)
+
+        for reason in ('stop', 'lease_expired'):
+            with self.subTest(reason=reason):
+                rows = self._base('stop')
+                rows[-1]['data']['record']['event']['payload']['reason'] = reason
+                with self.assertRaisesRegex(ValueError, 'I6_N06_CLOSE_CONTROL_SEQUENCE'):
+                    self._validate(rows)
+
+        for field in ('process_complete', 'pipes_eof', 'remote_cleaned', 'receipt_written'):
+            with self.subTest(field=field):
+                rows = self._base('stop')
+                rows[-1]['data']['record']['event']['payload'][field] = False
+                with self.assertRaisesRegex(ValueError, 'I6_N06_CLOSE_CONTROL_SEQUENCE'):
+                    self._validate(rows)
+
+        rows = self._base('stop')
+        rows[-1]['data']['record']['request_sequence'] = '5'
+        rows[-1]['data']['record']['event']['payload']['reason'] = 'stop'
+        with self.assertRaisesRegex(ValueError, 'I6_N06_CLOSE_CONTROL_SEQUENCE'):
+            self._validate(rows)
+
 
 class N06CloseConfirmDialogOrderTests(unittest.TestCase):
     @staticmethod
