@@ -164,6 +164,71 @@ fn inspect_stop_ack_requires_the_requested_validated_stop_and_complete_cleanup()
     assert!(!owner.requested_inspect_stop_complete());
 }
 
+#[cfg(feature = "host-acceptance")]
+#[tokio::test]
+async fn cancellation_records_first_stop_trigger_while_heartbeat_is_in_flight() {
+    use super::super::runtime::RunCapture;
+    use eidolon_model::ids::CommandSeq;
+    use std::sync::Arc;
+
+    let binding = binding();
+    let trace = Arc::new(crate::host_acceptance::Trace::default());
+    let capture = RunCapture::new(binding.clone(), evidence(), CommandSeq::new(1).unwrap(), 1)
+        .unwrap()
+        .with_host_trace(trace.clone());
+    let expected_capture = crate::host_acceptance::Capture::from_run(&capture);
+    let mut protocol = Protocol::new(binding.clone(), evidence()).unwrap();
+    let prepared = serde_json::json!({
+        "schema": 1, "protocol_revision": super::super::REVISION,
+        "context": binding.context().record(), "scope": binding.scope(),
+        "sequence": "1", "request_sequence": "0",
+        "event": {"type": "prepared", "payload": {
+            "lease_ms": 15000, "boot_id": BOOT,
+            "remote_socket": format!("/home/fixture/.eidolon-desktop-v3/s-{}/p", binding.nonce()),
+        }},
+    });
+    protocol.accept(prepared.to_string().as_bytes()).unwrap();
+    protocol.command(Action::Heartbeat, None).unwrap();
+    let now = Instant::now();
+    let ack_deadline = now + HEARTBEAT_TIMEOUT;
+    let mut owner = Owner {
+        channel: None,
+        protocol,
+        cancel: CancellationToken::new(),
+        deadline: Some(ack_deadline),
+        heartbeat: now + HEARTBEAT_INTERVAL,
+        stopping: false,
+        stop_deadline: None,
+        frames: FrameDecoder::default(),
+        boot_id: None,
+        remote_socket: None,
+        editor_available: true,
+        report: RemoteReport::default(),
+        host_capture: None,
+    };
+    owner.observe_with(Arc::new(capture));
+    owner.cancel.cancel();
+    // The owner observes cancellation before waiting on the absent channel.
+    assert!(matches!(owner.next().await, Err("STALE")));
+    let stop_deadline = owner.stop_deadline.expect("cancellation started Stop");
+    owner.stop().await.unwrap();
+    assert_eq!(owner.stop_deadline, Some(stop_deadline));
+    assert_eq!(owner.deadline, Some(ack_deadline));
+    assert_eq!(owner.protocol.in_flight(), Some(Action::Heartbeat));
+
+    let snapshot = trace.snapshot();
+    assert!(!snapshot.overflow);
+    let [_, stop] = snapshot.events.as_slice() else {
+        panic!("expected capture creation and exactly one Stop observation");
+    };
+    assert_eq!(stop.kind, "owner_stop_requested");
+    assert_eq!(stop.capture.as_ref(), Some(&expected_capture));
+    assert_eq!(
+        stop.data,
+        serde_json::json!({"trigger": "cancellation_token", "in_flight": "heartbeat"}),
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capacity_rejection_returns_without_a_pending_owner_or_catalog() {
     use super::super::runtime::{Inspection, RunCapture, serve};

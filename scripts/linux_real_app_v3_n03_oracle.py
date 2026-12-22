@@ -100,6 +100,10 @@ def capture_epochs(native, env):
     for identifier in order:
         phase = epochs[identifier]
         capture = phase["capture"]
+        n01._validate_owner_stop_requests(
+            [event for event in phase["events"] if event["kind"] == "owner_stop_requested"],
+            capture,
+        )
         created = phase["events"][0]
         require(created["kind"] == "capture_created")
         context = b1.Context.parse(evidence.canonical(created["data"]["context"]))

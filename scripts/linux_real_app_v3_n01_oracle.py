@@ -130,6 +130,7 @@ TRACE_FIELDS = {
     "catalog_published": {"selections"}, "control_send_attempt": {"action"},
     "protocol_event": {"record"}, "no_local_allocation_sealed": {"before_cancel"},
     "remote_cleanup_observed": {"remote", "channel_complete", "forward_retired", "router_drained", "start_attempted"},
+    "owner_stop_requested": {"trigger", "in_flight"},
     "journal_complete": {"stage"}, "io_retired": {"generation", "tokio_threads"},
     "journal_unlinked": {"generation", "directory_fsynced"},
     "finalizer_published": {"generation", "status"}, "controller_stop_requested": set(),
@@ -148,6 +149,20 @@ def _capture(value):
     _require(contract.hexadecimal(value["nonce"], 16))
     for field in ("scope", "context_digest", "capture_id"):
         _hash(value[field])
+
+
+def _validate_owner_stop_requests(rows, capture):
+    """Validate the optional Stop diagnostic within a single capture."""
+    _require(len(rows) <= 1, "I6_TRACE_INVALID")
+    for event in rows:
+        _require(set(event) == {"sequence", "kind", "capture", "data"}, "I6_TRACE_INVALID")
+        _same(event["capture"], capture, "I6_OWNER_MISMATCH")
+        _capture(event["capture"])
+        data = event["data"]
+        _require(type(data) is dict and set(data) == TRACE_FIELDS["owner_stop_requested"]
+                 and data["trigger"] in ("stop_call", "cancellation_token", "launch_mailbox_closed")
+                 and data["in_flight"] in (None, "inspect", "start", "heartbeat", "stop"),
+                 "I6_TRACE_INVALID")
 
 
 def _trace(native, owner, environment):
@@ -173,7 +188,8 @@ def _trace(native, owner, environment):
         by_kind.setdefault(event["kind"], []).append(event)
     missing = ["trace_overflow"] if trace["overflow"] else []
     recovering = any(k in by_kind for k in ("recovery_bound", "recovery_receipt", "recovery_durable_complete"))
-    singleton = set(TRACE_FIELDS) - {"protocol_event", "control_send_attempt", "io_retired"}
+    _validate_owner_stop_requests(by_kind.get("owner_stop_requested", []), capture)
+    singleton = set(TRACE_FIELDS) - {"protocol_event", "control_send_attempt", "io_retired", "owner_stop_requested"}
     optional = {"recovery_bound", "recovery_receipt", "recovery_durable_complete"}
     if recovering and "recovery_receipt" in by_kind:
         optional.add("journal_complete")
