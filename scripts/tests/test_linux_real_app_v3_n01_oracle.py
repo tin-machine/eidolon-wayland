@@ -128,6 +128,22 @@ def specimen():
     return copy.deepcopy(receipt), source
 
 
+def insert_owner_stop_request(native):
+    events = native["trace"]["events"]
+    index = next(i for i, event in enumerate(events)
+                 if event["kind"] == "control_send_attempt" and event["data"]["action"] == "stop")
+    diagnostic = {"kind": "owner_stop_requested", "capture": copy.deepcopy(events[index]["capture"]),
+                  "data": {"trigger": "cancellation_token", "in_flight": None}}
+    events.insert(index, diagnostic)
+    for sequence, event in enumerate(events, 1):
+        event["sequence"] = str(sequence)
+    for row in native["observations"]:
+        watermark = int(row["transport_sequence"])
+        if watermark > index:
+            row["transport_sequence"] = str(watermark + 1)
+    return diagnostic
+
+
 def recovery_specimen(*, durable=False):
     """Same live Runtime/capture, newly fenced I/O generation, no new origin."""
     receipt, source = specimen()
@@ -277,6 +293,37 @@ class N01OracleTests(unittest.TestCase):
         self.assertEqual(set(result["verified_assertions"]), oracle.ASSERTIONS)
         self.assertEqual(set(result["census"]), evidence.RESOURCES)
         self.assertNotIn("host_v3_acceptance_passed", result)
+
+    def test_optional_owner_stop_request_preserves_inspect_and_recovery_verdicts(self):
+        for factory in (specimen, recovery_specimen):
+            with self.subTest(fixture=factory.__name__):
+                self.receipt, self.source = factory()
+                self.expected_owner = copy.deepcopy(self.receipt["owner"])
+                historical = self.verify()
+                self.assertEqual(historical["status"], "pass")
+                insert_owner_stop_request(self.receipt["native"])
+                self.assertEqual(self.verify(), historical)
+
+    def test_owner_stop_request_rejects_unrecognized_or_extra_data(self):
+        invalid_data = (
+            {"trigger": "cancellation_token"},
+            {"trigger": "stop_call", "in_flight": None, "detail": "unrecognized"},
+            {"trigger": "unrecognized", "in_flight": None},
+            {"trigger": "launch_mailbox_closed", "in_flight": "unrecognized"},
+            {"trigger": "cancellation_token", "in_flight": False},
+        )
+        diagnostic = insert_owner_stop_request(self.receipt["native"])
+        for data in invalid_data:
+            with self.subTest(data=data):
+                diagnostic["data"] = data
+                with self.assertRaises(evidence.EvidenceError):
+                    self.verify()
+
+    def test_duplicate_owner_stop_request_rejected(self):
+        for _ in range(2):
+            insert_owner_stop_request(self.receipt["native"])
+        with self.assertRaisesRegex(evidence.EvidenceError, "I6_TRACE_INVALID"):
+            self.verify()
 
     def test_unknown_duplicate_types_and_raw_json_are_strict(self):
         self.receipt["native"]["extra"] = True

@@ -9,7 +9,9 @@ from __future__ import annotations
 import linux_desktop_v3_contract as b1
 import linux_desktop_v3_wire as wire
 import linux_real_app_v3_evidence as evidence
-from linux_real_app_v3_n01_oracle import _counts, _reclamation, _shutdown, _number
+from linux_real_app_v3_n01_oracle import (
+    _counts, _number, _reclamation, _shutdown, _validate_owner_stop_requests,
+)
 
 CASES = {"gtk3_desktop": b1.DEMO, "mousepad_editor": b1.EDITOR}
 ASSERTIONS = (
@@ -95,6 +97,9 @@ def transport(native, environment, variant):
     captures = [event["capture"] for event in trace["events"] if event["capture"] is not None]
     require(captures and all(c == captures[0] for c in captures), "I6_OWNER_MISMATCH")
     cap = captures[0]
+    _validate_owner_stop_requests(
+        [event for _, event in events.get("owner_stop_requested", [])], cap,
+    )
     context_event = only(events, "capture_created")[1]
     context = b1.Context.parse(evidence.canonical(context_event["data"]["context"]))
     pins = b1.Pins.parse(evidence.canonical(context_event["data"]["pins"]))

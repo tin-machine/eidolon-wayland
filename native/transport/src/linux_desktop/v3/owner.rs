@@ -390,14 +390,14 @@ impl Owner {
     }
     pub async fn inspect(&mut self) -> Result<(), &'static str> {
         if self.stopping || self.cancel.is_cancelled() {
-            self.stopping = true;
+            self.mark_stopping("cancellation_token");
             return Err("CANCELLED");
         }
         self.control(Action::Inspect, None).await
     }
     pub async fn start(&mut self, selection: &Selection) -> Result<(), &'static str> {
         if self.stopping || self.cancel.is_cancelled() {
-            self.stopping = true;
+            self.mark_stopping("cancellation_token");
             return Err("CANCELLED");
         }
         self.control(Action::Start, Some(selection)).await
@@ -405,8 +405,27 @@ impl Owner {
     /// Stop is queued behind the single outstanding request, with its original
     /// ACK deadline intact. A terminal event can retire that request instead.
     pub fn begin_stop(&mut self, observed_at: Instant) {
-        self.stopping = true;
+        self.begin_stop_from(observed_at, "stop_call");
+    }
+    fn begin_stop_from(&mut self, observed_at: Instant, trigger: &'static str) {
+        self.mark_stopping(trigger);
         self.stop_deadline.get_or_insert(observed_at + STOP_BUDGET);
+    }
+    fn mark_stopping(&mut self, _trigger: &'static str) {
+        // Inspect and Start can observe cancellation before cleanup schedules Stop.
+        #[cfg(feature = "host-acceptance")]
+        let first_stop = !self.stopping;
+        self.stopping = true;
+        #[cfg(feature = "host-acceptance")]
+        if first_stop && let Some(capture) = &self.host_capture {
+            capture.observe(
+                "owner_stop_requested",
+                serde_json::json!({
+                    "trigger": _trigger,
+                    "in_flight": self.protocol.in_flight().map(Action::as_str),
+                }),
+            );
+        }
     }
     pub fn command_idle(&self) -> bool {
         !self.closed() && !self.report.terminal_event && self.protocol.in_flight().is_none()
@@ -596,7 +615,7 @@ impl Owner {
         }
         loop {
             if self.cancel.is_cancelled() && !self.stopping {
-                self.begin_stop(Instant::now());
+                self.begin_stop_from(Instant::now(), "cancellation_token");
             }
             let now = Instant::now();
             if self.stop_deadline.is_some_and(|deadline| now >= deadline) {
@@ -627,7 +646,7 @@ impl Owner {
                 match receiver.try_recv() {
                     Ok(launch) => return Ok(OwnerTurn::Launch(launch)),
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        self.begin_stop(Instant::now());
+                        self.begin_stop_from(Instant::now(), "launch_mailbox_closed");
                         return Ok(OwnerTurn::MailboxClosed);
                     }
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
@@ -648,7 +667,7 @@ impl Owner {
             };
             match next_input {
                 Input::Cancel => {
-                    self.begin_stop(Instant::now());
+                    self.begin_stop_from(Instant::now(), "cancellation_token");
                 }
                 Input::Deadline => return Err(self.fail("DESKTOP_HELPER_TIMEOUT")),
                 Input::Heartbeat => {}
@@ -659,7 +678,7 @@ impl Owner {
                     return Ok(OwnerTurn::Launch(launch));
                 }
                 Input::Launch(None) => {
-                    self.begin_stop(Instant::now());
+                    self.begin_stop_from(Instant::now(), "launch_mailbox_closed");
                     return Ok(OwnerTurn::MailboxClosed);
                 }
                 Input::Channel(Some(ChannelMsg::Data { data })) => {

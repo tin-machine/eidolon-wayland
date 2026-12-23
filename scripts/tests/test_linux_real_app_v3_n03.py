@@ -7,6 +7,7 @@ product run, covering same-owner cleanup and source binding.
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -14,6 +15,115 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import linux_real_app_v3_evidence as evidence
 import linux_real_app_v3_n03_oracle as n03
+from test_linux_desktop_v3_wire import F as WIRE_VECTORS, inputs as wire_inputs
+from test_linux_real_app_v3_n01_oracle import insert_owner_stop_request, specimen
+
+
+class N03CaptureEpochTests(unittest.TestCase):
+    def setUp(self):
+        receipt, _ = specimen()
+        self.native = receipt["native"]
+        self.native["variant"] = "scope_changed"
+        self.env = receipt["environment"]
+        self.owner = receipt["owner"]
+
+    def verify_phase(self):
+        phase, = n03.capture_epochs(self.native, self.env)
+        return n03.phase_no_launch(self.native, self.env, self.owner, phase,
+                                   self.native["catalog"])
+
+    def test_stop_diagnostic_is_optional_and_retained(self):
+        self.assertNotIn("owner_stop_requested", self.verify_phase())
+        diagnostic = insert_owner_stop_request(self.native)
+        self.assertEqual(self.verify_phase()["owner_stop_requested"], [diagnostic])
+
+    def test_old_catalog_accepts_one_stop_diagnostic_per_capture(self):
+        self.native["variant"] = "old_catalog"
+        first = insert_owner_stop_request(self.native)
+        events = self.native["trace"]["events"]
+        created = copy.deepcopy(events[0])
+        data = created["data"]
+        data["context"]["session"] = "2"
+        context = n03.b1.Context.parse(evidence.canonical(data["context"]))
+        capture = created["capture"]
+        capture.update(session="2", io_generation="2", scope=context.scope(),
+                       context_digest=context.sha256())
+        capture["capture_id"] = n03.b1.digest({
+            "context": context.record(), "pins": data["pins"],
+            "sources": data["compiled_source_hashes"],
+            "inspect_request": capture["inspect_request"],
+            "generation": capture["io_generation"],
+        })
+        second = {**first, "capture": copy.deepcopy(capture),
+                  "data": {"trigger": "launch_mailbox_closed", "in_flight": "heartbeat"}}
+        created["sequence"] = str(len(events) + 1)
+        second["sequence"] = str(len(events) + 2)
+        events.extend((created, second))
+        phases = n03.capture_epochs(self.native, self.env)
+        self.assertEqual([phase["events"] for phase in phases], [events[:-2], [created, second]])
+
+    def test_invalid_stop_diagnostic_is_rejected_by_capture_reader(self):
+        diagnostic = insert_owner_stop_request(self.native)
+        diagnostic["data"]["trigger"] = "unexpected"
+        with self.assertRaisesRegex(evidence.EvidenceError, "I6_TRACE_INVALID"):
+            n03.capture_epochs(self.native, self.env)
+        diagnostic["data"]["trigger"] = "cancellation_token"
+        insert_owner_stop_request(self.native)
+        with self.assertRaisesRegex(evidence.EvidenceError, "I6_TRACE_INVALID"):
+            n03.capture_epochs(self.native, self.env)
+
+    def test_launch_transport_validates_optional_stop_diagnostic(self):
+        binding, expected = wire_inputs()
+        context, pins = binding.context, binding.pins
+        sources = expected.record()["source_hashes"]
+        initial = {"context": context.record(), "pins": pins.record(),
+                   "compiled_source_hashes": sources}
+        capture_id = n03.b1.digest({"context": context.record(), "pins": pins.record(),
+                                   "sources": sources, "inspect_request": "31", "generation": "1"})
+        capture = {"session": context.record()["session"], "nonce": context.record()["nonce"],
+                   "scope": context.scope(), "context_digest": context.sha256(),
+                   "capture_id": capture_id, "inspect_request": "31", "io_generation": "1"}
+        records = {row["id"]: json.loads(row["raw"]) for row in WIRE_VECTORS["records"]
+                   if row["id"] in {"prepared", "catalog", "started", "stopped"}}
+        rows = [("capture_created", initial), ("protocol_event", {"record": records["prepared"]})]
+        for request, (action, response) in enumerate(
+                (("inspect", "catalog"), ("start", "started"), ("stop", "stopped")), 1):
+            record = dict(records[response], sequence=str(request + 1), request_sequence=str(request))
+            rows.extend((("control_send_attempt", {"action": action}),
+                         ("protocol_event", {"record": record})))
+        events = [dict(sequence=str(i), kind=kind, capture=copy.deepcopy(capture), data=data)
+                  for i, (kind, data) in enumerate(rows, 1)]
+        native = dict(run_id="a" * 32, runtime="1", start_count=1, observations=[],
+                      compiled_source_hashes=sources, trace={"events": events, "overflow": False})
+        native["owner_id"] = evidence.sha(f"{native['run_id']}:1:{capture_id}".encode("ascii"))[:32]
+        env = {"app": {"uid": context.record()["uid"]}, "before": {"pins": pins.record()}}
+        app_id = records["started"]["event"]["payload"]["selection"]["app_id"]
+        variant = next(key for key, value in n03.n02.CASES.items() if value == app_id)
+
+        historical, *_ = n03.n02.transport(native, env, variant)
+        self.assertNotIn("owner_stop_requested", historical)
+        diagnostic = insert_owner_stop_request(native)
+        indexed, *_ = n03.n02.transport(native, env, variant)
+        self.assertEqual(indexed["owner_stop_requested"], [(int(diagnostic["sequence"]), diagnostic)])
+        diagnostic["data"]["in_flight"] = "unexpected"
+        with self.assertRaisesRegex(evidence.EvidenceError, "I6_TRACE_INVALID"):
+            n03.n02.transport(native, env, variant)
+
+    def test_stop_diagnostic_does_not_replace_stop_ack_or_cleanup(self):
+        insert_owner_stop_request(self.native)
+        events = self.native["trace"]["events"]
+        stopped = next(event["data"]["record"] for event in events
+                       if event["kind"] == "protocol_event"
+                       and event["data"]["record"]["event"]["type"] == "stopped")
+        stopped["request_sequence"] = "1"
+        with self.assertRaises(ValueError):
+            self.verify_phase()
+        stopped["request_sequence"] = "2"
+        cleanup = next(event["data"] for event in events
+                       if event["kind"] == "remote_cleanup_observed")
+        cleanup["channel_complete"] = False
+        with self.assertRaisesRegex(evidence.EvidenceError, "I6_N03_CLEANUP_UNPROVEN"):
+            self.verify_phase()
 
 
 class N03RequestCorrelationTests(unittest.TestCase):
