@@ -390,14 +390,14 @@ impl Owner {
     }
     pub async fn inspect(&mut self) -> Result<(), &'static str> {
         if self.stopping || self.cancel.is_cancelled() {
-            self.stopping = true;
+            self.mark_stopping("cancellation_token");
             return Err("CANCELLED");
         }
         self.control(Action::Inspect, None).await
     }
     pub async fn start(&mut self, selection: &Selection) -> Result<(), &'static str> {
         if self.stopping || self.cancel.is_cancelled() {
-            self.stopping = true;
+            self.mark_stopping("cancellation_token");
             return Err("CANCELLED");
         }
         self.control(Action::Start, Some(selection)).await
@@ -407,11 +407,15 @@ impl Owner {
     pub fn begin_stop(&mut self, observed_at: Instant) {
         self.begin_stop_from(observed_at, "stop_call");
     }
-    fn begin_stop_from(&mut self, observed_at: Instant, _trigger: &'static str) {
-        #[cfg(feature = "host-acceptance")]
-        let first_stop = self.stop_deadline.is_none();
-        self.stopping = true;
+    fn begin_stop_from(&mut self, observed_at: Instant, trigger: &'static str) {
+        self.mark_stopping(trigger);
         self.stop_deadline.get_or_insert(observed_at + STOP_BUDGET);
+    }
+    fn mark_stopping(&mut self, _trigger: &'static str) {
+        // Inspect and Start can observe cancellation before cleanup schedules Stop.
+        #[cfg(feature = "host-acceptance")]
+        let first_stop = !self.stopping;
+        self.stopping = true;
         #[cfg(feature = "host-acceptance")]
         if first_stop && let Some(capture) = &self.host_capture {
             capture.observe(

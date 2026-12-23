@@ -1,7 +1,11 @@
 use super::test_support::*;
 use super::*;
+#[cfg(feature = "host-acceptance")]
+use crate::host_acceptance::{Capture, Trace};
 use std::io::Write;
 use std::process::{Command, Stdio};
+#[cfg(feature = "host-acceptance")]
+use std::sync::Arc;
 
 fn decoded_command(command: &str) -> String {
     command
@@ -165,18 +169,16 @@ fn inspect_stop_ack_requires_the_requested_validated_stop_and_complete_cleanup()
 }
 
 #[cfg(feature = "host-acceptance")]
-#[tokio::test]
-async fn cancellation_records_first_stop_trigger_while_heartbeat_is_in_flight() {
+fn prepared_owner_with_trace() -> (Owner, Arc<Trace>, Capture) {
     use super::super::runtime::RunCapture;
     use eidolon_model::ids::CommandSeq;
-    use std::sync::Arc;
 
     let binding = binding();
-    let trace = Arc::new(crate::host_acceptance::Trace::default());
+    let trace = Arc::new(Trace::default());
     let capture = RunCapture::new(binding.clone(), evidence(), CommandSeq::new(1).unwrap(), 1)
         .unwrap()
         .with_host_trace(trace.clone());
-    let expected_capture = crate::host_acceptance::Capture::from_run(&capture);
+    let expected_capture = Capture::from_run(&capture);
     let mut protocol = Protocol::new(binding.clone(), evidence()).unwrap();
     let prepared = serde_json::json!({
         "schema": 1, "protocol_revision": super::super::REVISION,
@@ -188,15 +190,12 @@ async fn cancellation_records_first_stop_trigger_while_heartbeat_is_in_flight() 
         }},
     });
     protocol.accept(prepared.to_string().as_bytes()).unwrap();
-    protocol.command(Action::Heartbeat, None).unwrap();
-    let now = Instant::now();
-    let ack_deadline = now + HEARTBEAT_TIMEOUT;
     let mut owner = Owner {
         channel: None,
         protocol,
         cancel: CancellationToken::new(),
-        deadline: Some(ack_deadline),
-        heartbeat: now + HEARTBEAT_INTERVAL,
+        deadline: None,
+        heartbeat: Instant::now() + HEARTBEAT_INTERVAL,
         stopping: false,
         stop_deadline: None,
         frames: FrameDecoder::default(),
@@ -207,6 +206,16 @@ async fn cancellation_records_first_stop_trigger_while_heartbeat_is_in_flight() 
         host_capture: None,
     };
     owner.observe_with(Arc::new(capture));
+    (owner, trace, expected_capture)
+}
+
+#[cfg(feature = "host-acceptance")]
+#[tokio::test]
+async fn cancellation_records_first_stop_trigger_while_heartbeat_is_in_flight() {
+    let (mut owner, trace, expected_capture) = prepared_owner_with_trace();
+    owner.protocol.command(Action::Heartbeat, None).unwrap();
+    let ack_deadline = Instant::now() + HEARTBEAT_TIMEOUT;
+    owner.deadline = Some(ack_deadline);
     owner.cancel.cancel();
     // The owner observes cancellation before waiting on the absent channel.
     assert!(matches!(owner.next().await, Err("STALE")));
@@ -227,6 +236,66 @@ async fn cancellation_records_first_stop_trigger_while_heartbeat_is_in_flight() 
         stop.data,
         serde_json::json!({"trigger": "cancellation_token", "in_flight": "heartbeat"}),
     );
+}
+
+#[cfg(feature = "host-acceptance")]
+async fn assert_cancellation_recorded_before_cleanup(
+    mut owner: Owner,
+    trace: &Trace,
+    capture: &Capture,
+) {
+    assert!(owner.stopping);
+    assert_eq!(owner.stop_deadline, None);
+    let snapshot = trace.snapshot();
+    assert!(!snapshot.overflow);
+    let [_, stop] = snapshot.events.as_slice() else {
+        panic!("expected one Stop observation before cleanup");
+    };
+    assert_eq!(stop.kind, "owner_stop_requested");
+    assert_eq!(stop.capture.as_ref(), Some(capture));
+    assert_eq!(
+        stop.data,
+        serde_json::json!({"trigger": "cancellation_token", "in_flight": null}),
+    );
+
+    // There is no SSH channel in this fixture, so Stop enqueue returns STALE.
+    assert_eq!(owner.stop().await, Err("STALE"));
+    assert!(owner.stop_deadline.is_some());
+    assert_eq!(trace.snapshot().events.len(), 2);
+}
+
+#[cfg(feature = "host-acceptance")]
+#[tokio::test]
+async fn inspect_cancellation_records_first_stop_before_cleanup() {
+    let (mut owner, trace, capture) = prepared_owner_with_trace();
+    owner.cancel.cancel();
+    assert_eq!(owner.inspect().await, Err("CANCELLED"));
+    assert_cancellation_recorded_before_cleanup(owner, &trace, &capture).await;
+}
+
+#[cfg(feature = "host-acceptance")]
+#[tokio::test]
+async fn start_cancellation_records_first_stop_before_cleanup() {
+    let (mut owner, trace, capture) = prepared_owner_with_trace();
+    let binding = binding();
+    owner.protocol.command(Action::Inspect, None).unwrap();
+    let catalog = serde_json::json!({
+        "schema": 1, "protocol_revision": super::super::REVISION,
+        "context": binding.context().record(), "scope": binding.scope(),
+        "sequence": "2", "request_sequence": "1",
+        "event": {
+            "type": "catalog",
+            "payload": super::super::catalog_payload(&binding, &evidence()).unwrap(),
+        },
+    });
+    owner
+        .protocol
+        .accept(catalog.to_string().as_bytes())
+        .unwrap();
+    let selection = owner.selection("gtk3-desktop").unwrap();
+    owner.cancel.cancel();
+    assert_eq!(owner.start(&selection).await, Err("CANCELLED"));
+    assert_cancellation_recorded_before_cleanup(owner, &trace, &capture).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
