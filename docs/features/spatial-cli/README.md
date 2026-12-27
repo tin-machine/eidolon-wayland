@@ -100,8 +100,15 @@ schemaに `kind` を追加する形で拡張する。未知の `kind` や schema
 
 ## 残りの範囲（後続の作業）
 
-1. **転送**: Termux内のspoolを、既存のセッションhelper経由で
-   Eidolonアプリへ届ける経路。別Linuxホストからの依頼の認証もここで決める。
+1. **転送**: 認証済みSSH接続上の one-shot exec 方式（shelf取得と同じ型）を
+   採用する。control channel への相乗りは、付箋本文がframe上限を超えうること、
+   検証違反でセッション全体が落ちる既存契約、helper hash allowlist の更新が
+   必要なことから避ける。取得側 `scripts/termux/eidolon-spatial-fetch.py` は
+   実装済みで、spoolを検証して最大16件をJSONで返し、期限切れを削除する。
+   残りは Rust セッションループでの定期取得（fail-soft、backoffつき）と、
+   Kotlin が受け取ったIDを ack して spool から消す配線。ack が来なければ
+   再送され、受け側ストアのID重複排除で吸収する（at-least-once）。
+   別Linuxホストからの依頼は、Termux ローカルの spool とは別の経路が要る。
 2. **描画と操作**: 一覧パネルは実装済み。残りは、窓とは独立した
    空間配置（通知オーブ／付箋カードとして部屋に置く）、つかんで
    移動・捨てる操作、出現位置のルール。
