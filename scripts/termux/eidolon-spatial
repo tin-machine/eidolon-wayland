@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""空間CLI（#201）の第一歩: 通知・付箋の依頼をJSON spoolへ積む。
+
+Quest側の描画や転送はまだ実装しない。ここでは、Termux／Linuxホスト側の
+コマンドが検証済みの依頼（schema 1）を原子的に書き出すところまでを担う。
+依頼の形式と今後の転送・描画の設計は docs/features/spatial-cli/README.md を参照。
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import time
+import uuid
+
+SCHEMA = 1
+COLORS = ("teal", "violet", "yellow", "pink", "green", "gray")
+MAX_SPOOL_ENTRIES = 64
+NOTIFY_TEXT_LIMIT = 2000
+PIN_TEXT_LIMIT = 16000
+PIN_FILE_LIMIT = 16384
+
+
+class SpatialError(ValueError):
+    pass
+
+
+def spool_dir(value=None):
+    if value:
+        return Path(value)
+    env = os.environ.get("EIDOLON_SPATIAL_SPOOL")
+    if env:
+        return Path(env)
+    data_home = os.environ.get("XDG_DATA_HOME")
+    base = Path(data_home) if data_home else Path.home() / ".local" / "share"
+    return base / "eidolon" / "spatial-spool"
+
+
+def validate_text(text, limit, label):
+    if not text or not text.strip():
+        raise SpatialError(f"{label}が空です")
+    if len(text) > limit:
+        raise SpatialError(f"{label}が長すぎます（上限 {limit} 文字）")
+    for char in text:
+        if ord(char) < 0x20 and char not in "\n\t":
+            raise SpatialError(f"{label}に制御文字が含まれています")
+    return text
+
+
+def ensure_spool(directory):
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix":
+        os.chmod(directory, 0o700)
+    return directory
+
+
+def entries(directory):
+    """有効な依頼だけを古い順に返す。壊れたファイルは数だけ数える。"""
+    found = []
+    invalid = 0
+    if not directory.is_dir():
+        return found, invalid
+    for path in sorted(directory.glob("*.json")):
+        try:
+            request = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(request, dict)
+                or request.get("schema") != SCHEMA
+                or request.get("kind") not in ("notify", "pin")
+                or not isinstance(request.get("id"), str)
+                or not isinstance(request.get("text"), str)
+            ):
+                raise ValueError
+        except (OSError, ValueError):
+            invalid += 1
+            continue
+        found.append((path, request))
+    found.sort(key=lambda item: (item[1].get("created_at_ms", 0), item[1]["id"]))
+    return found, invalid
+
+
+def prune(directory, keep=MAX_SPOOL_ENTRIES):
+    found, _ = entries(directory)
+    removed = 0
+    for path, _request in found[: max(0, len(found) - keep)]:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def submit(directory, kind, text, *, color="teal", ttl_seconds=None, title=None):
+    ensure_spool(directory)
+    request = {
+        "schema": SCHEMA,
+        "id": uuid.uuid4().hex,
+        "kind": kind,
+        "text": text,
+        "color": color,
+        "ttl_seconds": ttl_seconds,
+        "created_at": int(time.time()),
+        "created_at_ms": time.time_ns() // 1_000_000,
+        "source": {"host": socket.gethostname()},
+    }
+    if title:
+        request["title"] = title
+    target = directory / f"{request['created_at_ms']}-{request['id']}.json"
+    temporary = directory / f".{request['id']}.tmp"
+    payload = json.dumps(request, ensure_ascii=False, indent=2) + "\n"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.replace(temporary, target)
+    except BaseException:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
+    prune(directory)
+    return request
+
+
+def read_pin_text(args):
+    if args.text is not None:
+        return validate_text(args.text, PIN_TEXT_LIMIT, "付箋の本文"), None
+    path = Path(args.file)
+    try:
+        data = path.read_bytes()
+    except OSError as error:
+        raise SpatialError(f"ファイルを読めません: {path}") from error
+    if len(data) > PIN_FILE_LIMIT:
+        raise SpatialError(f"ファイルが大きすぎます（上限 {PIN_FILE_LIMIT} バイト）")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise SpatialError("ファイルはUTF-8テキストにしてください") from error
+    return validate_text(text, PIN_TEXT_LIMIT, "付箋の本文"), path.name
+
+
+def command_notify(args):
+    text = validate_text(" ".join(args.text), NOTIFY_TEXT_LIMIT, "通知の本文")
+    request = submit(
+        spool_dir(args.spool_dir), "notify", text,
+        color=args.color, ttl_seconds=args.ttl,
+    )
+    print(request["id"])
+    return 0
+
+
+def command_pin(args):
+    text, title = read_pin_text(args)
+    request = submit(
+        spool_dir(args.spool_dir), "pin", text,
+        color=args.color, ttl_seconds=args.ttl, title=title,
+    )
+    print(request["id"])
+    return 0
+
+
+def command_list(args):
+    found, invalid = entries(spool_dir(args.spool_dir))
+    if args.json:
+        print(json.dumps([request for _path, request in found], ensure_ascii=False, indent=2))
+    else:
+        for _path, request in found:
+            first_line = request["text"].splitlines()[0] if request["text"] else ""
+            print(f"{request['id'][:8]}  {request['kind']:<6}  {first_line}")
+        if invalid:
+            print(f"（読めない依頼ファイルが {invalid} 件あります）", file=sys.stderr)
+    return 0
+
+
+def command_clear(args):
+    directory = spool_dir(args.spool_dir)
+    found, _invalid = entries(directory)
+    removed = 0
+    for path, request in found:
+        if args.id and not request["id"].startswith(args.id):
+            continue
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    print(removed)
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="eidolon-spatial",
+        description="EidolonのMR空間へ通知・付箋を出すための依頼を積む（#201）",
+    )
+    parser.add_argument("--spool-dir", help="依頼を積むディレクトリ（既定: $EIDOLON_SPATIAL_SPOOL）")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    notify = subparsers.add_parser("notify", help="通知オーブの依頼を積む")
+    notify.add_argument("text", nargs="+", help="通知の本文")
+    notify.add_argument("--color", choices=COLORS, default="teal")
+    notify.add_argument("--ttl", type=int, default=30, help="表示秒数（既定: 30）")
+    notify.set_defaults(handler=command_notify)
+
+    pin = subparsers.add_parser("pin", help="付箋カードの依頼を積む")
+    source = pin.add_mutually_exclusive_group(required=True)
+    source.add_argument("file", nargs="?", help="付箋にするUTF-8テキストファイル")
+    source.add_argument("--text", help="付箋の本文を直接指定する")
+    pin.add_argument("--color", choices=COLORS, default="yellow")
+    pin.add_argument("--ttl", type=int, default=None, help="表示秒数（既定: 無期限）")
+    pin.set_defaults(handler=command_pin)
+
+    listing = subparsers.add_parser("list", help="積まれている依頼を一覧する")
+    listing.add_argument("--json", action="store_true", help="JSONで出力する")
+    listing.set_defaults(handler=command_list)
+
+    clear = subparsers.add_parser("clear", help="依頼を取り消す")
+    clear.add_argument("--id", help="このIDで始まる依頼だけを取り消す")
+    clear.set_defaults(handler=command_clear)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    ttl = getattr(args, "ttl", None)
+    if ttl is not None and not 1 <= ttl <= 86400:
+        print("エラー: --ttl は 1〜86400 秒で指定してください", file=sys.stderr)
+        return 2
+    try:
+        return args.handler(args)
+    except SpatialError as error:
+        print(f"エラー: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
