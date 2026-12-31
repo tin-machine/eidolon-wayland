@@ -1,6 +1,7 @@
 package io.github.tinmachine.eidolon
 
 import androidx.compose.runtime.mutableStateOf
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -36,6 +37,8 @@ internal data class SpatialRequest(
         const val MAX_TTL_SECONDS = 86400
 
         private val ID_PATTERN = Regex("[0-9a-f]{32}")
+
+        fun isValidId(id: String): Boolean = ID_PATTERN.matches(id)
 
         /** 検証を通らない依頼は null。未知の kind・schema違いもここで落とす。 */
         fun parse(json: JSONObject): SpatialRequest? {
@@ -127,6 +130,25 @@ internal object SpatialObjects {
         version.value++
         return true
     }
+
+    /**
+     * 転送バッチをまとめて受け取り、ackすべき依頼IDを返す。
+     * 検証落ち・重複・期限切れの依頼も、IDが正しければack対象に含める。
+     * そうしないとspoolに残り続けて後続の依頼を塞ぐ（at-least-once）。
+     */
+    fun offerBatch(requests: JSONArray, nowMs: Long = System.currentTimeMillis()): List<String> {
+        val ackIds = LinkedHashSet<String>()
+        for (index in 0 until minOf(requests.length(), MAX_BATCH)) {
+            val json = requests.optJSONObject(index) ?: continue
+            val id = json.optString("id")
+            if (SpatialRequest.isValidId(id)) ackIds.add(id)
+            offer(json, nowMs)
+        }
+        return ackIds.toList()
+    }
+
+    /** 1バッチの上限。Rust側の取得上限（16件）と一致させる。 */
+    const val MAX_BATCH = 16
 
     fun remove(id: String) {
         if (store.remove(id)) version.value++

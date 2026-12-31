@@ -518,6 +518,15 @@ pub enum Command {
         session: crate::ids::SessionId,
         operation: crate::catalog::Operation,
     },
+    /// 空間CLI（#201）: catalog_uiで渡した依頼バッチを受け取ったことの確認。
+    /// Rust側はこれを受けて初めてspool側の依頼ファイルを消す（at-least-once）。
+    SpatialAck {
+        schema: u32,
+        request_id: CommandSeq,
+        session: crate::ids::SessionId,
+        batch: u64,
+        ids: Vec<String>,
+    },
     LinuxDesktopInspect {
         schema: u32,
         request_id: CommandSeq,
@@ -878,6 +887,7 @@ impl Command {
             | Self::SetKeyboardLayout { schema, .. }
             | Self::OpenTerminal { schema, .. }
             | Self::Catalog { schema, .. }
+            | Self::SpatialAck { schema, .. }
             | Self::LinuxDesktopInspect { schema, .. }
             | Self::LinuxDesktopLaunch { schema, .. }
             | Self::LinuxDesktopRecover { schema, .. }
@@ -1016,6 +1026,20 @@ impl Command {
             Self::Catalog { operation, .. } if !operation.valid() => {
                 return Err(Status::InvalidArgument);
             }
+            Self::SpatialAck { batch, ids, .. }
+                if *batch == 0
+                    || ids.is_empty()
+                    || ids.len() > 64
+                    || ids.iter().any(|id| {
+                        id.len() != 32
+                            || !id
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+                    || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() =>
+            {
+                return Err(Status::InvalidArgument);
+            }
             Self::LinuxDesktopLaunch { selection, .. } if !selection.valid() => {
                 return Err(Status::InvalidArgument);
             }
@@ -1100,6 +1124,7 @@ impl Command {
             | Self::SetKeyboardLayout { request_id, .. }
             | Self::OpenTerminal { request_id, .. }
             | Self::Catalog { request_id, .. }
+            | Self::SpatialAck { request_id, .. }
             | Self::LinuxDesktopInspect { request_id, .. }
             | Self::LinuxDesktopLaunch { request_id, .. }
             | Self::LinuxDesktopRecover { request_id, .. }
@@ -1428,6 +1453,22 @@ mod tests {
             "kind":"save","path":".config/eidolon/launcher.toml","expected_revision":null,
             "definition":{"id":"example","label":"例","mode":"terminal","executable":"scripts/run"}}});
         assert!(Command::parse(&save.to_string()).is_ok());
+    }
+    #[test]
+    fn spatial_ack_only_accepts_bounded_unique_hex_ids() {
+        let id = "0123456789abcdef".repeat(2);
+        let value = serde_json::json!({"schema":1,"request_id":"3","type":"spatial_ack",
+            "session":"7","batch":1,"ids":[id]});
+        assert!(Command::parse(&value.to_string()).is_ok());
+        for bad in [
+            serde_json::json!({"schema":1,"request_id":"3","type":"spatial_ack","session":"7","batch":0,"ids":[id]}),
+            serde_json::json!({"schema":1,"request_id":"3","type":"spatial_ack","session":"7","batch":1,"ids":[]}),
+            serde_json::json!({"schema":1,"request_id":"3","type":"spatial_ack","session":"7","batch":1,"ids":[id, id]}),
+            serde_json::json!({"schema":1,"request_id":"3","type":"spatial_ack","session":"7","batch":1,"ids":["0123456789ABCDEF0123456789ABCDEF"]}),
+            serde_json::json!({"schema":1,"request_id":"3","type":"spatial_ack","session":"7","batch":1,"ids":[format!("{id};id")]}),
+        ] {
+            assert!(Command::parse(&bad.to_string()).is_err(), "{bad}");
+        }
     }
     #[test]
     fn theme_import_only_accepts_fixed_private_tokens_and_closed_selection() {

@@ -105,9 +105,14 @@ schemaに `kind` を追加する形で拡張する。未知の `kind` や schema
    検証違反でセッション全体が落ちる既存契約、helper hash allowlist の更新が
    必要なことから避ける。取得側 `scripts/termux/eidolon-spatial-fetch.py` は
    実装済みで、spoolを検証して最大16件をJSONで返し、期限切れを削除する。
-   残りは Rust セッションループでの定期取得（fail-soft、backoffつき）と、
-   Kotlin が受け取ったIDを ack して spool から消す配線。ack が来なければ
-   再送され、受け側ストアのID重複排除で吸収する（at-least-once）。
+   Rust側の one-shot exec 関数（`launcher::spatial_fetch` / `spatial_ack`、
+   256 KiB上限・8秒timeout・ID検証つき）に加え、セッションループでの
+   定期取得（3秒間隔、同時実行1件、失敗時backoff、ack待ちの間は新規取得停止）と、
+   `catalog_ui` の `termux_spatial` バッチ経由で Kotlin が
+   `SpatialObjects.offerBatch()` して `spatial_ack` コマンドでIDを返し、
+   Rustが spool から消す配線まで実装した。ack が来なければ再送され、
+   受け側ストアのID重複排除で吸収する（at-least-once）。消費は
+   TermuxShelfSession の slot 0 のみ。Quest実機・Termux実環境では未検証。
    別Linuxホストからの依頼は、Termux ローカルの spool とは別の経路が要る。
 2. **描画と操作**: 一覧パネルは実装済み。残りは、窓とは独立した
    空間配置（通知オーブ／付箋カードとして部屋に置く）、つかんで
@@ -120,7 +125,7 @@ schemaに `kind` を追加する形で拡張する。未知の `kind` や schema
 
 | 条件 | 状態 |
 | --- | --- |
-| コマンド一発で通知と付箋が空間に現れる | CLI・依頼形式・受け側モデルと一覧パネルまで実装。転送と空間配置は後続 |
+| コマンド一発で通知と付箋が空間に現れる | CLI・依頼形式・受け側モデル・一覧パネル・転送配線まで実装。空間配置と実機確認は後続 |
 | オブジェクトの移動・削除が実機で操作できる | 削除はパネルに実装。移動と実機確認は後続 |
 | 送信元ホストが判別できる | 依頼の `source.host` と色をパネルに表示。実機確認は後続 |
 | 上限を超える依頼で空間が埋まらない | spool上限64件と古い順の削除を実装・テスト済み |

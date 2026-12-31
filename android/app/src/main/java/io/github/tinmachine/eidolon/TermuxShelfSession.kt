@@ -2,6 +2,7 @@ package io.github.tinmachine.eidolon
 
 import android.content.Context
 import android.os.SystemClock
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
@@ -40,6 +41,8 @@ internal class TermuxShelfSession(
     private var reconnectAfter = 0L
     private var helperFailure: String? = null
     private var path = ""
+    private var spatialCheckedAt = 0L
+    private var spatialAckedBatch = ""
 
     private fun update(value: LauncherUi) {
         if (view != value) { view = value; publish(value) }
@@ -328,6 +331,7 @@ internal class TermuxShelfSession(
             return
         }
         connectSent = null
+        if (slot == 0) consumeSpatial(owner, session)
         val catalogMessage = if (pending) "Termux の一覧を取得しました。前回の終了記録を確認中です。新しいアプリは別の空き枠で開きます" else "Termux のアプリ一覧を取得しました"
         if (view.connected && view.catalogComplete && !view.busy && !view.menuRefreshFailed && view.message != catalogMessage && launchRequest == null && !presentedApp)
             update(view.copy(message = catalogMessage))
@@ -380,6 +384,33 @@ internal class TermuxShelfSession(
                 fail(if (app.optString("error") == "FOOT_PRESET_UNSUPPORTED") LauncherMessages.error("FOOT_PRESET_UNSUPPORTED") else "Termux がアプリの起動を完了できませんでした", "Termux · app.error")
         }
     }
+    /**
+     * 空間CLI（#201）: catalog_uiの依頼バッチをSpatialObjectsへ渡し、
+     * 受け取ったIDをspatial_ackで返す。Rust側はack後にspoolを消す。
+     * 追加枠（slot>0）のruntimeも同じspoolを取得しうるため、消費はslot 0だけ。
+     */
+    private fun consumeSpatial(owner: Long, session: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - spatialCheckedAt < 2000) return
+        spatialCheckedAt = now
+        val batch = JSONObject(NativeBridge.nativeCatalogUi(owner))
+            .optJSONObject("catalog")?.optJSONObject("termux_spatial") ?: return
+        val batchId = batch.optLong("batch", -1L)
+        if (batchId <= 0L) return
+        val key = "$session:$batchId"
+        if (key == spatialAckedBatch) return
+        val requests = batch.optJSONArray("requests") ?: return
+        val ackIds = SpatialObjects.offerBatch(requests)
+        if (ackIds.isEmpty()) {
+            // ackできるIDがないバッチは再offerしても変わらない。
+            spatialAckedBatch = key
+            return
+        }
+        val args = JSONObject().put("session", session).put("batch", batchId)
+            .put("ids", JSONArray(ackIds))
+        if (send("spatial_ack", args) != null) spatialAckedBatch = key
+    }
+
     fun diagnostics(): JSONObject = JSONObject().apply {
         val state = snapshot ?: return@apply
         val tx = state.optJSONObject("transport")
@@ -415,6 +446,7 @@ internal class TermuxShelfSession(
         comparison = null; comparisonWindows = null; initialTerminal = false; initialBackground = null
         queuedApp = null; presentedApp = false; launchRequest = null; wantMenu = false; request = null
         handle = 0; stoppingApp = false; borrowed = false; snapshot = null; retiring = false; stopping = false
-        connectSent = null; update(LauncherUi(message = "Termux は未接続です"))
+        connectSent = null; spatialCheckedAt = 0L; spatialAckedBatch = ""
+        update(LauncherUi(message = "Termux は未接続です"))
     }
 }

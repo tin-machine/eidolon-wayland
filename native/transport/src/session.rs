@@ -228,6 +228,7 @@ struct Shared {
     catalog: CatalogUi,
     shelf_request: Option<ShelfRequest>,
     shelf_result: Option<(SessionId, serde_json::Value)>,
+    spatial: SpatialState,
     desktop_preview: Option<DesktopPreview>,
 }
 struct ShelfRequest {
@@ -236,6 +237,204 @@ struct ShelfRequest {
     path: String,
     diagnostics: bool,
     known_icons: Vec<String>,
+}
+
+/// 空間CLI（#201）の定期取得の状態。認証済みTermuxセッション上で
+/// one-shot exec（launcher::spatial_fetch / spatial_ack）を回す。
+/// 失敗してもセッションは落とさず、backoffして再試行する（fail-soft）。
+const SPATIAL_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const SPATIAL_AFTER_ACK: Duration = Duration::from_secs(2);
+const SPATIAL_MAX_BATCH: usize = 16;
+const SPATIAL_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// exec自体は8秒timeoutなので、これを超えたbusyはfuture破棄とみなして奪う。
+const SPATIAL_BUSY_STALE: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct SpatialState {
+    session: Option<SessionId>,
+    /// セッションを跨いでも単調増加させる（Kotlin側の重複判定と衝突させない）。
+    batch_seq: u64,
+    /// Kotlinへ渡してack待ちのバッチ (batch番号, {"batch":n,"requests":[...]})。
+    batch: Option<(u64, serde_json::Value)>,
+    /// ackコマンドで受け付け、spool削除のexec待ちの依頼ID。
+    ack_ids: Vec<String>,
+    busy_since: Option<std::time::Instant>,
+    failures: u32,
+    next_due: Option<std::time::Instant>,
+}
+
+enum SpatialAction {
+    Fetch,
+    Ack(Vec<String>),
+}
+
+impl SpatialState {
+    fn backoff(failures: u32) -> Duration {
+        let shift = failures.saturating_sub(1).min(3);
+        (SPATIAL_POLL_INTERVAL << shift).min(SPATIAL_BACKOFF_MAX)
+    }
+
+    /// 次に実行すべき取得/ackを1件だけ決める。同時実行はbusyで1件に絞る。
+    fn plan(
+        &mut self,
+        session: SessionId,
+        readable: bool,
+        now: std::time::Instant,
+    ) -> Option<SpatialAction> {
+        if self.session != Some(session) {
+            self.session = Some(session);
+            self.batch = None;
+            self.ack_ids.clear();
+            self.busy_since = None;
+            self.failures = 0;
+            self.next_due = None;
+        }
+        if !readable || self.batch.is_some() {
+            return None;
+        }
+        if let Some(since) = self.busy_since {
+            if now.duration_since(since) < SPATIAL_BUSY_STALE {
+                return None;
+            }
+        }
+        if let Some(due) = self.next_due {
+            if now < due {
+                return None;
+            }
+        }
+        self.busy_since = Some(now);
+        if self.ack_ids.is_empty() {
+            Some(SpatialAction::Fetch)
+        } else {
+            Some(SpatialAction::Ack(self.ack_ids.clone()))
+        }
+    }
+
+    fn complete_fetch(
+        &mut self,
+        session: SessionId,
+        result: Result<serde_json::Value, &'static str>,
+        now: std::time::Instant,
+    ) {
+        self.busy_since = None;
+        if self.session != Some(session) {
+            return;
+        }
+        let requests = result.ok().and_then(|value| {
+            if value.get("schema").and_then(|v| v.as_u64()) != Some(1) {
+                return None;
+            }
+            let requests = value.get("requests")?.as_array()?;
+            if requests.len() > SPATIAL_MAX_BATCH
+                || requests.iter().any(|request| {
+                    request
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .is_none_or(|id| !launcher::valid_spatial_id(id))
+                })
+            {
+                return None;
+            }
+            Some(requests.clone())
+        });
+        match requests {
+            Some(requests) if requests.is_empty() => {
+                self.failures = 0;
+                self.next_due = Some(now + SPATIAL_POLL_INTERVAL);
+            }
+            Some(requests) => {
+                self.failures = 0;
+                self.batch_seq += 1;
+                let batch = self.batch_seq;
+                self.batch = Some((
+                    batch,
+                    serde_json::json!({"batch": batch, "requests": requests}),
+                ));
+                self.next_due = None;
+            }
+            None => {
+                self.failures = self.failures.saturating_add(1);
+                self.next_due = Some(now + Self::backoff(self.failures));
+            }
+        }
+    }
+
+    fn complete_ack(
+        &mut self,
+        session: SessionId,
+        ids: &[String],
+        result: Result<serde_json::Value, &'static str>,
+        now: std::time::Instant,
+    ) {
+        self.busy_since = None;
+        if self.session != Some(session) {
+            return;
+        }
+        let removed = result.ok().and_then(|value| {
+            if value.get("schema").and_then(|v| v.as_u64()) != Some(1) {
+                return None;
+            }
+            value.get("removed")?.as_u64()
+        });
+        match removed {
+            Some(_) => {
+                self.ack_ids.retain(|id| !ids.contains(id));
+                self.failures = 0;
+                self.next_due = Some(now + SPATIAL_AFTER_ACK);
+            }
+            None => {
+                // ack_idsは残し、backoff後に同じ削除を再試行する。
+                self.failures = self.failures.saturating_add(1);
+                self.next_due = Some(now + Self::backoff(self.failures));
+            }
+        }
+    }
+
+    /// Kotlinからのack受付。現在のバッチに含まれるIDだけを受け付ける。
+    fn accept_ack(&mut self, session: SessionId, batch: u64, ids: &[String]) -> Status {
+        if self.session != Some(session) {
+            return Status::Stale;
+        }
+        let Some((current, value)) = &self.batch else {
+            return Status::Stale;
+        };
+        if *current != batch {
+            return Status::Stale;
+        }
+        let known: Vec<&str> = value
+            .get("requests")
+            .and_then(|requests| requests.as_array())
+            .map(|requests| {
+                requests
+                    .iter()
+                    .filter_map(|request| request.get("id").and_then(|id| id.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty()
+            || ids.len() > known.len()
+            || ids.iter().any(|id| !known.contains(&id.as_str()))
+        {
+            return Status::InvalidArgument;
+        }
+        self.ack_ids = ids.to_vec();
+        self.batch = None;
+        self.next_due = None;
+        Status::Accepted
+    }
+
+    /// セッションループが次に起きるまでの待ち時間。
+    fn wait(&self, now: std::time::Instant) -> Duration {
+        if self.batch.is_some() {
+            return SPATIAL_POLL_INTERVAL;
+        }
+        match self.next_due {
+            Some(due) => due
+                .saturating_duration_since(now)
+                .clamp(Duration::from_millis(500), SPATIAL_POLL_INTERVAL),
+            None => SPATIAL_POLL_INTERVAL,
+        }
+    }
 }
 #[derive(Clone, Copy)]
 enum DesktopWork {
@@ -272,6 +471,10 @@ pub struct CatalogUi {
     pub desktop_v3_editor_available: bool,
     pub desktop_preview: Option<DesktopPreview>,
     pub termux_shelf: Option<serde_json::Value>,
+    /// 空間CLI（#201）の依頼バッチ {"batch":n,"requests":[...]}。
+    /// Kotlinが受け取ったら spatial_ack コマンドで確認するまで保持し、
+    /// その間は新規取得を止める（at-least-once＋ID重複排除）。
+    pub termux_spatial: Option<serde_json::Value>,
 }
 #[derive(Clone, Serialize)]
 pub struct DesktopPreview {
@@ -454,6 +657,7 @@ impl Controller {
                 catalog: CatalogUi::default(),
                 shelf_request: None,
                 shelf_result: None,
+                spatial: SpatialState::default(),
                 desktop_preview: None,
             }),
             cv: Condvar::new(),
@@ -1839,7 +2043,40 @@ impl Controller {
                     && s.cancel.as_ref().is_some_and(|c| !c.is_cancelled())
             })
             .map(|(_, data)| data.clone());
+        catalog.termux_spatial = s
+            .spatial
+            .batch
+            .as_ref()
+            .filter(|_| {
+                s.spatial.session == s.report.session
+                    && s.report.termux_shelf_readable()
+                    && s.cancel.as_ref().is_some_and(|c| !c.is_cancelled())
+            })
+            .map(|(_, data)| data.clone());
         catalog
+    }
+    /// 空間CLI（#201）: Kotlinが依頼バッチを受け取った確認。
+    /// 受け付けたらセッションループがspool側の削除execを行う。
+    pub fn spatial_ack(&self, session: SessionId, batch: u64, ids: &[String]) -> Status {
+        let status = {
+            let mut s = self
+                .signals
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if s.report.session != Some(session) {
+                Status::Stale
+            } else if s.cancel.as_ref().is_none_or(|c| c.is_cancelled()) {
+                Status::NotReady
+            } else {
+                s.spatial.accept_ack(session, batch, ids)
+            }
+        };
+        if status == Status::Accepted {
+            self.signals.notify.notify_one();
+            self.signals.desktop_menu_notify.notify_one();
+        }
+        status
     }
     pub fn catalog(
         &self,
@@ -2546,6 +2783,7 @@ async fn connection(
         }
         if connect.profile.helper_supported {
             refresh_termux_shelf(signals, &client, connect).await;
+            poll_spatial(signals, &client, connect).await;
         }
         let forward = signals
             .shared
@@ -3059,7 +3297,16 @@ async fn connection(
                 loop {
                     let notified = signals.desktop_menu_notify.notified();
                     refresh_termux_shelf(signals, &client, connect).await;
-                    notified.await;
+                    poll_spatial(signals, &client, connect).await;
+                    let wait = if connect.profile.helper_supported {
+                        spatial_wait(signals)
+                    } else {
+                        Duration::from_secs(3600)
+                    };
+                    tokio::select! {
+                        _ = notified => (),
+                        _ = tokio::time::sleep(wait) => (),
+                    }
                 }
             };
             let report = {
@@ -3117,8 +3364,10 @@ async fn connection(
                 return Err(error);
             }
         } else {
+            let spatial_sleep = spatial_wait(signals);
             tokio::select! { biased;
                 _=connect.cancel.cancelled()=>return Err("CANCELLED"),
+                _=tokio::time::sleep(spatial_sleep),if connect.profile.helper_supported=>(),
                 request = pty_requests.recv(), if pty_enabled => {
                     if let Some(request) = request { crate::pty::start(&client, request).await; }
                 }
@@ -3168,6 +3417,55 @@ async fn refresh_termux_shelf<H: client::Handler>(
             s.shelf_result = Some((session, value));
         }
     });
+}
+
+fn spatial_wait(signals: &Signals) -> Duration {
+    signals
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .spatial
+        .wait(std::time::Instant::now())
+}
+
+/// 空間CLI（#201）の定期取得。refresh_termux_shelfと同じく、認証済み
+/// セッションの追加channelでone-shot execする。失敗はfail-softで、
+/// backoffはSpatialState側が管理する。ack待ちの間は新規取得しない。
+async fn poll_spatial<H: client::Handler>(
+    signals: &Signals,
+    client: &client::Handle<H>,
+    connect: &Connect,
+) {
+    if !connect.profile.helper_supported {
+        return;
+    }
+    let action = {
+        let mut s = signals
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let readable =
+            s.report.session == Some(connect.session) && s.report.termux_shelf_readable();
+        s.spatial
+            .plan(connect.session, readable, std::time::Instant::now())
+    };
+    match action {
+        Some(SpatialAction::Fetch) => {
+            let result = launcher::spatial_fetch(client, &connect.cancel).await;
+            signals.update(|s| {
+                s.spatial
+                    .complete_fetch(connect.session, result, std::time::Instant::now())
+            });
+        }
+        Some(SpatialAction::Ack(ids)) => {
+            let result = launcher::spatial_ack(client, &ids, &connect.cancel).await;
+            signals.update(|s| {
+                s.spatial
+                    .complete_ack(connect.session, &ids, result, std::time::Instant::now())
+            });
+        }
+        None => (),
+    }
 }
 
 async fn refresh_desktop_preview<H: client::Handler>(
