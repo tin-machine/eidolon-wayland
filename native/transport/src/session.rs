@@ -270,8 +270,8 @@ enum SpatialAction {
 
 impl SpatialState {
     fn backoff(failures: u32) -> Duration {
-        let shift = failures.saturating_sub(1).min(3);
-        (SPATIAL_POLL_INTERVAL << shift).min(SPATIAL_BACKOFF_MAX)
+        let shift = failures.saturating_sub(1).min(4);
+        (SPATIAL_POLL_INTERVAL * (1u32 << shift)).min(SPATIAL_BACKOFF_MAX)
     }
 
     /// 次に実行すべき取得/ackを1件だけ決める。同時実行はbusyで1件に絞る。
@@ -292,15 +292,15 @@ impl SpatialState {
         if !readable || self.batch.is_some() {
             return None;
         }
-        if let Some(since) = self.busy_since {
-            if now.duration_since(since) < SPATIAL_BUSY_STALE {
-                return None;
-            }
+        if let Some(since) = self.busy_since
+            && now.duration_since(since) < SPATIAL_BUSY_STALE
+        {
+            return None;
         }
-        if let Some(due) = self.next_due {
-            if now < due {
-                return None;
-            }
+        if let Some(due) = self.next_due
+            && now < due
+        {
+            return None;
         }
         self.busy_since = Some(now);
         if self.ack_ids.is_empty() {
