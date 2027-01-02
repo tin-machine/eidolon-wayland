@@ -2359,6 +2359,12 @@ impl Runtime {
                                     operation,
                                     ..
                                 } => io.catalog(*session, *request_id, operation.clone()),
+                                Command::SpatialAck {
+                                    session,
+                                    batch,
+                                    ids,
+                                    ..
+                                } => io.spatial_ack(*session, *batch, ids),
                                 Command::OpenTerminal {
                                     session,
                                     request_id,

@@ -123,6 +123,7 @@ internal fun LauncherSettings(
     var showYouTube by remember { mutableStateOf(false) }
     var videoUrl by remember { mutableStateOf("") }
     var clipboard by remember { mutableStateOf(false) }
+    var spatial by remember { mutableStateOf(false) }
     var detail by remember { mutableStateOf<LauncherSource?>(null) }
     DisposableEffect(Unit) { onDispose { ShelfReasonFocus.clear() } }
     LaunchedEffect(ShelfReasonFocus.request.intValue) {
@@ -133,7 +134,7 @@ internal fun LauncherSettings(
     val filter = NativeSessionHost.shelfHostFilter.value
     val only = hosts.keys.firstOrNull { it.profile == filter }
     LaunchedEffect(filter) {
-        if (filter != null) { query = ""; favoritesOnly = false; settings = false; clipboard = false; showYouTube = false }
+        if (filter != null) { query = ""; favoritesOnly = false; settings = false; clipboard = false; spatial = false; showYouTube = false }
     }
     val entriesByHost = hosts.filterKeys { only == null || it == only }.mapValues { (source, state) ->
         if (state.entries.isNotEmpty() || state.catalogComplete) state.entries
@@ -172,10 +173,18 @@ internal fun LauncherSettings(
                         focus.clearFocus(force = true)
                         showYouTube = false
                         clipboard = !clipboard
+                        spatial = false
                         settings = false
                     }) { Text(if (clipboard) "アプリ一覧" else "クリップボード") }
-                    TextButton(onClick = { focus.clearFocus(); showYouTube = !showYouTube; clipboard = false; settings = false }) { Text(if (showYouTube) "アプリ一覧" else "YouTube") }
-                    TextButton(onClick = { showYouTube = false; clipboard = false; settings = !settings }) { Text("設定") }
+                    TextButton(onClick = {
+                        focus.clearFocus(force = true)
+                        showYouTube = false
+                        clipboard = false
+                        spatial = !spatial
+                        settings = false
+                    }) { Text(if (spatial) "アプリ一覧" else "空間") }
+                    TextButton(onClick = { focus.clearFocus(); showYouTube = !showYouTube; clipboard = false; spatial = false; settings = false }) { Text(if (showYouTube) "アプリ一覧" else "YouTube") }
+                    TextButton(onClick = { showYouTube = false; clipboard = false; spatial = false; settings = !settings }) { Text("設定") }
                     TextButton(onClick = {
                         focus.clearFocus(force = true)
                         keyboard?.hide()
@@ -201,6 +210,8 @@ internal fun LauncherSettings(
                     }
                 } else if (clipboard) {
                     ClipboardShelfPanel(Modifier.weight(1f))
+                } else if (spatial) {
+                    SpatialObjectsPanel(Modifier.weight(1f))
                 } else if (settings) {
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                         if (LauncherSource.TERMUX in hosts) TermuxLastStartFailure()

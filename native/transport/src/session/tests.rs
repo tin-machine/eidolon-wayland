@@ -1398,3 +1398,107 @@ async fn v2_probe_preserves_legacy_foreign_and_same_scope_journals_without_runni
     );
     server.abort();
 }
+
+#[test]
+fn spatial_poll_waits_for_ack_and_backs_off_on_failure() {
+    let session = SessionId::new(1).unwrap();
+    let other = SessionId::new(2).unwrap();
+    let now = std::time::Instant::now();
+    let id = "0123456789abcdef".repeat(2);
+    let mut state = SpatialState::default();
+
+    // 未接続（readableでない）間は取得しない。
+    assert!(state.plan(session, false, now).is_none());
+    // 初回は即時取得し、実行中は同時実行しない。
+    assert!(matches!(state.plan(session, true, now), Some(SpatialAction::Fetch)));
+    assert!(state.plan(session, true, now).is_none());
+
+    // 空の取得結果では通常間隔で次回へ進む。
+    state.complete_fetch(
+        session,
+        Ok(serde_json::json!({"schema": 1, "requests": []})),
+        now,
+    );
+    assert!(state.plan(session, true, now).is_none());
+    let due = now + SPATIAL_POLL_INTERVAL;
+    assert!(matches!(state.plan(session, true, due), Some(SpatialAction::Fetch)));
+
+    // 失敗はfail-softでbackoffし、間隔は上限で頭打ちになる。
+    state.complete_fetch(session, Err("SPATIAL_TIMEOUT"), due);
+    assert!(state.plan(session, true, due + Duration::from_secs(2)).is_none());
+    assert_eq!(SpatialState::backoff(1), SPATIAL_POLL_INTERVAL);
+    assert_eq!(SpatialState::backoff(2), SPATIAL_POLL_INTERVAL * 2);
+    assert_eq!(SpatialState::backoff(99), SPATIAL_BACKOFF_MAX);
+
+    // 依頼が来たらバッチを保持し、ack待ちの間は新規取得しない。
+    let retry = due + SPATIAL_POLL_INTERVAL;
+    assert!(matches!(state.plan(session, true, retry), Some(SpatialAction::Fetch)));
+    state.complete_fetch(
+        session,
+        Ok(serde_json::json!({"schema": 1, "requests": [{"id": id, "kind": "notify"}]})),
+        retry,
+    );
+    let (batch, value) = state.batch.clone().unwrap();
+    assert_eq!(value["requests"][0]["id"], id);
+    assert!(state.plan(session, true, retry + SPATIAL_BACKOFF_MAX).is_none());
+
+    // バッチ外のIDや古いバッチ番号のackは受け付けない。
+    assert_eq!(
+        state.accept_ack(session, batch, &["f".repeat(32)]),
+        Status::InvalidArgument
+    );
+    assert_eq!(
+        state.accept_ack(session, batch + 1, std::slice::from_ref(&id)),
+        Status::Stale
+    );
+    assert_eq!(
+        state.accept_ack(other, batch, std::slice::from_ref(&id)),
+        Status::Stale
+    );
+
+    // 正しいackでspool削除へ進み、削除失敗時は同じIDを再試行する。
+    assert_eq!(
+        state.accept_ack(session, batch, std::slice::from_ref(&id)),
+        Status::Accepted
+    );
+    assert!(matches!(
+        state.plan(session, true, retry),
+        Some(SpatialAction::Ack(ids)) if ids == vec![id.clone()]
+    ));
+    state.complete_ack(session, std::slice::from_ref(&id), Err("SSH_IO_FAILED"), retry);
+    assert!(state.plan(session, true, retry).is_none());
+    let ack_retry = retry + SPATIAL_POLL_INTERVAL;
+    assert!(matches!(
+        state.plan(session, true, ack_retry),
+        Some(SpatialAction::Ack(ids)) if ids == vec![id.clone()]
+    ));
+    state.complete_ack(
+        session,
+        std::slice::from_ref(&id),
+        Ok(serde_json::json!({"schema": 1, "removed": 1})),
+        ack_retry,
+    );
+    assert!(state.ack_ids.is_empty());
+    assert!(matches!(
+        state.plan(session, true, ack_retry + SPATIAL_AFTER_ACK),
+        Some(SpatialAction::Fetch)
+    ));
+}
+
+#[test]
+fn spatial_poll_rejects_malformed_fetch_results() {
+    let session = SessionId::new(1).unwrap();
+    let now = std::time::Instant::now();
+    for value in [
+        serde_json::json!({"schema": 2, "requests": []}),
+        serde_json::json!({"schema": 1, "requests": [{"id": "not-an-id"}]}),
+        serde_json::json!({"schema": 1, "error": "invalid_argument"}),
+        serde_json::json!({"schema": 1, "requests": vec![serde_json::json!({"id": "a".repeat(32)}); SPATIAL_MAX_BATCH + 1]}),
+    ] {
+        let mut state = SpatialState::default();
+        assert!(matches!(state.plan(session, true, now), Some(SpatialAction::Fetch)));
+        state.complete_fetch(session, Ok(value), now);
+        assert!(state.batch.is_none());
+        assert_eq!(state.failures, 1);
+    }
+}

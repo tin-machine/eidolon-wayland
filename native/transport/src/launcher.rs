@@ -78,6 +78,74 @@ pub(crate) async fn shelf<H: russh::client::Handler>(
         result = timeout(Duration::from_secs(8), read) => result.map_err(|_| "CATALOG_TIMEOUT")?,
     }
 }
+
+const SPATIAL_SOURCE: &str = include_str!("../../../scripts/termux/eidolon-spatial-fetch.py");
+const SPATIAL_OUTPUT_BYTES: usize = 256 * 1024;
+const SPATIAL_ACK_MAX: usize = 64;
+
+// 空間CLI（#201）の依頼取得。利用者の入力はargvへ入れず、固定sourceだけを実行する。
+fn spatial_fetch_command() -> String {
+    format!(
+        "exec {PYTHON} -I -B -c '{}'",
+        SPATIAL_SOURCE.replace(char::from(39), "'\\''")
+    )
+}
+
+/// 依頼IDは32桁の小文字16進数（uuid4のhex表記）だけを受け付ける。
+pub(crate) fn valid_spatial_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+// ack対象は依頼IDだけを受け付け、それ以外はchannelを開く前に弾く。
+fn spatial_ack_command(ids: &[String]) -> Result<String, &'static str> {
+    if ids.is_empty() || ids.len() > SPATIAL_ACK_MAX || ids.iter().any(|id| !valid_spatial_id(id))
+    {
+        return Err("INVALID_ARGUMENT");
+    }
+    Ok(format!(
+        "exec {PYTHON} -I -B -c '{}' ack {}",
+        SPATIAL_SOURCE.replace(char::from(39), "'\\''"),
+        ids.join(" ")
+    ))
+}
+
+async fn spatial_exec<H: russh::client::Handler>(
+    client: &russh::client::Handle<H>,
+    command: String,
+    cancel: &CancellationToken,
+) -> Result<serde_json::Value, &'static str> {
+    let read = async {
+        let channel = client
+            .channel_open_session()
+            .await
+            .map_err(|_| "SSH_IO_FAILED")?;
+        crate::exec::json_bounded(channel, command, SPATIAL_OUTPUT_BYTES).await
+    };
+    tokio::select! { _ = cancel.cancelled() => Err("CANCELLED"),
+        result = timeout(Duration::from_secs(8), read) => result.map_err(|_| "SPATIAL_TIMEOUT")?,
+    }
+}
+
+pub(crate) async fn spatial_fetch<H: russh::client::Handler>(
+    client: &russh::client::Handle<H>,
+    cancel: &CancellationToken,
+) -> Result<serde_json::Value, &'static str> {
+    spatial_exec(client, spatial_fetch_command(), cancel).await
+}
+
+pub(crate) async fn spatial_ack<H: russh::client::Handler>(
+    client: &russh::client::Handle<H>,
+    ids: &[String],
+    cancel: &CancellationToken,
+) -> Result<serde_json::Value, &'static str> {
+    // 不正なIDではchannelを開かない。
+    let command = spatial_ack_command(ids)?;
+    spatial_exec(client, command, cancel).await
+}
+
 pub fn remote_path(nonce: &str) -> Result<String, &'static str> {
     if !valid_nonce(nonce) {
         return Err("INVALID_ARGUMENT");
@@ -1355,6 +1423,46 @@ mod tests {
         assert!(identity.valid());
         identity.group = 43;
         assert!(!identity.valid());
+    }
+
+    #[test]
+    fn spatial_fetch_command_quotes_the_fixed_source_without_breakage() {
+        let command = spatial_fetch_command();
+        let prefix = format!("exec {PYTHON} -I -B -c '");
+        let quoted = command
+            .strip_prefix(prefix.as_str())
+            .and_then(|rest| rest.strip_suffix('\''))
+            .expect("fetch command must be one single-quoted -c argument");
+        // shellの '\'' を元の単一引用符へ戻すと、埋め込みsourceと一致する。
+        // 一致しない場合は引用符の破れでargvが増えている。
+        assert_eq!(quoted.replace("'\\''", "'"), SPATIAL_SOURCE);
+        assert!(!command.ends_with(" ack"));
+    }
+
+    #[test]
+    fn spatial_ack_command_accepts_only_bounded_lowercase_hex_ids() {
+        let first = "0123456789abcdef".repeat(2);
+        let second = "f".repeat(32);
+        let command = spatial_ack_command(&[first.clone(), second.clone()]).unwrap();
+        assert!(command.ends_with(format!("' ack {first} {second}").as_str()));
+        assert!(spatial_ack_command(&vec![first.clone(); SPATIAL_ACK_MAX]).is_ok());
+
+        for invalid in [
+            Vec::new(),
+            vec![first.clone(); SPATIAL_ACK_MAX + 1],
+            vec!["0123456789ABCDEF".repeat(2)],
+            vec!["abc".to_string()],
+            vec!["g".repeat(32)],
+            vec![format!("{first};id")],
+            vec![format!("{first} {second}")],
+            vec![String::new()],
+        ] {
+            assert_eq!(
+                spatial_ack_command(&invalid),
+                Err("INVALID_ARGUMENT"),
+                "{invalid:?}"
+            );
+        }
     }
 
     fn quote(text: &str) -> String {
